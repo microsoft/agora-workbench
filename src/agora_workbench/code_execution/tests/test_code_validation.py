@@ -1,6 +1,7 @@
 """Tests for code validation / filesystem screening in CodeExecutionServer."""
 
 import ast
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -62,6 +63,17 @@ class TestBlockedModules:
             "from shutil import copytree",
             "from http.server import SimpleHTTPRequestHandler",
             "import subprocess as sp",
+            "import importlib",
+            "import importlib.util as loader",
+            "from importlib import import_module as load",
+            "from importlib.machinery import SourceFileLoader",
+            "import ctypes as native",
+            "from ctypes import CDLL as loader",
+            "import ctypes.util",
+            "import _ctypes",
+            "import _imp",
+            "import _frozen_importlib",
+            "from _frozen_importlib_external import SourceFileLoader",
         ],
     )
     def test_blocked_module_rejected(self, server, code):
@@ -82,6 +94,113 @@ class TestBlockedModules:
     def test_allowed_module_accepted(self, server, code):
         ok, msg = server.validate_code(code)
         assert ok is True
+
+
+# =====================================================================
+# Dynamic imports, native loaders, and indirect callable lookup
+# =====================================================================
+
+
+class TestDynamicCallableValidation:
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import importlib\nsp = importlib.import_module('sub' + 'process')\nsp.run(['echo', 'example'])",
+            "import ctypes\nctypes.CDLL(None).system(b'echo example')",
+            "import os\nvars(os)['system']('echo example')",
+        ],
+    )
+    async def test_rejected_before_kernel_execution(self, server, monkeypatch, code):
+        execute = AsyncMock()
+        monkeypatch.setattr(server.session_manager, "execute_code_for_session", execute)
+
+        result = await server._execute_code(code, timeout=10)
+
+        assert result.success is False
+        assert "not allowed" in result.error.lower()
+        execute.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import importlib\nsp = importlib.import_module('sub' + 'process')\nsp.run(['echo', 'example'])",
+            "import ctypes\nctypes.CDLL(None).system(b'echo example')",
+            "importlib.import_module('sub' + 'process')",
+            "loader = importlib.import_module\nloader('subprocess')",
+            "ctypes.CDLL(None).system(b'echo example')",
+            "loader = ctypes.CDLL\nloader(None).system(b'echo example')",
+            "_ctypes.dlopen(None)",
+            "import os\nvars(os)['system']('echo example')",
+            "import os as operations\nnamespace = vars(operations)\nrun = namespace['sys' + 'tem']\nrun('echo example')",
+            "import os\nnamespace = os.__dict__\nrun = namespace[name]\nrun('echo example')",
+            "import os\nvars(os).get('system')('echo example')",
+            "import os\nvars(os)['system'].__call__('echo example')",
+            "import os\nrun = vars(os)['system'].__call__\nrun('echo example')",
+            "import os\nnamespace = vars(os)\nrun = namespace.get(name)\nrun('echo example')",
+            "import os\nos.__dict__.__getitem__('system')('echo example')",
+            "import os\nnamespace = vars\nnamespace(os)['system']('echo example')",
+            "from builtins import vars as namespace\nnamespace(os)['system']('echo example')",
+            "import builtins\nbuiltins.__dict__['eval']('1 + 1')",
+            "import builtins\nbuiltins.eval('1 + 1')",
+            "import builtins\nbuiltins.eval.__call__('1 + 1')",
+            "from builtins import eval as run\nrun('1 + 1')",
+            "run = eval\nrun('1 + 1')",
+            "import os\n{'run': os.system}['run']('echo example')",
+            "import os\n{'run': os.system}.get('run')('echo example')",
+            "import os\nfunctions = [os.system]\nrun = functions[0]\nrun('echo example')",
+            "import os\n(os if enabled else other).system('echo example')",
+            "from pathlib import Path\nPath('tmp').iterdir()",
+        ],
+    )
+    def test_restricted_callable_provenance_is_not_lost(self, server, code):
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "attributes = vars(record)\nprint(attributes['name'])",
+            "{'run': lambda value: value + 1}['run'](2)",
+            "{'run': lambda value: value + 1}.get('run')(2)",
+            "handlers[name](value)",
+            "import os\nvars(os)['getenv']('HOME')",
+            "import os\nnamespace = vars(os)\nnamespace.get('getenv')('HOME')",
+            "import os\nprint(vars(os)['name'])",
+            "import os\nname = os.environ['HOME']\nprint(name.replace('_', '-'))",
+            "import os\nname = os.environ.get('HOME')\nprint(name.replace('_', '-'))",
+            "import os\nname = vars(os)['environ']['HOME']\nprint(name.replace('_', '-'))",
+            "df.rename(columns={'old': 'new'})",
+            "from pathlib import Path\nPath('tmp').glob('*.csv')",
+            "import my_module as ctypes\nctypes.CDLL(None).system(b'example')",
+            "from my_module import import_module\nimport_module('resource')",
+            "import builtins\nbuiltins.len([1, 2])",
+            "def ctypes(value):\n    return value\nctypes(1)",
+        ],
+    )
+    def test_ordinary_introspection_and_dispatch_remain_allowed(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    def test_reverse_namespace_alias_propagation_is_bounded(self, server, monkeypatch):
+        length = 128
+        code = (
+            "namespace = vars(os)\n"
+            + "\n".join(f"alias{i} = alias{i + 1}" for i in range(length))
+            + f"\nalias{length} = namespace['system']\nalias0('echo example')"
+        )
+        resolve = code_execution._resolve_rhs_sources
+        resolutions = 0
+
+        def counted_resolve(node, tainted):
+            nonlocal resolutions
+            resolutions += 1
+            return resolve(node, tainted)
+
+        monkeypatch.setattr(code_execution, "_resolve_rhs_sources", counted_resolve)
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+        assert resolutions <= 16 * (length + 1)
 
 
 # =====================================================================

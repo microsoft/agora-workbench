@@ -126,6 +126,12 @@ _BLOCKED_DANGEROUS_CALLS: set[str] = {
 }
 
 _BLOCKED_MODULES: set[str] = {
+    "importlib",
+    "_frozen_importlib",
+    "_frozen_importlib_external",
+    "_imp",
+    "ctypes",
+    "_ctypes",
     "subprocess",
     "shutil",
     "ftplib",
@@ -260,14 +266,15 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
         This implementation performs three layers of screening:
 
         1. **Blocked modules** – imports of modules listed in
-           ``_BLOCKED_MODULES`` (e.g. ``subprocess``, ``shutil``) are
-           rejected outright.
+           ``_BLOCKED_MODULES`` (including dynamic import and native-code
+           loaders) and calls through known aliases are rejected outright.
         2. **Blocked function calls** – calls to filesystem-exploration
            or destructive functions listed in ``_BLOCKED_FS_CALLS``
            (e.g. ``os.listdir``, ``Path.iterdir``) are rejected.
            Unresolved bare filesystem names remain blocked unless a
            same-cell local helper is established in the relevant scope.
            Helpers defined in earlier cells cannot establish that exception.
+           Namespace dictionary lookups retain callable provenance.
         3. **Path restriction** – string literals that look like absolute
            paths (starting with ``/``) are checked against
            ``_ALLOWED_PATH_PREFIXES``.  References to paths outside
@@ -303,7 +310,11 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
                 local_name = alias.asname or alias.name.split(".")[0]
                 canonical = alias.name if alias.asname else local_name
                 module_aliases.setdefault(local_name, set()).add(_canonical_fs_source(canonical))
-        elif isinstance(node, ast.ImportFrom) and node.module and node.module.split(".")[0] in _FS_MODULE_FAMILIES:
+        elif (
+            isinstance(node, ast.ImportFrom)
+            and node.module
+            and node.module.split(".")[0] in (_FS_MODULE_FAMILIES.keys() | blocked_modules | {"builtins"})
+        ):
             for alias in node.names:
                 if alias.name == "*":
                     for name in _FS_WILDCARD_BINDINGS.get(node.module, set()):
@@ -313,7 +324,7 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
                     module_aliases.setdefault(alias.asname or alias.name, set()).add(canonical)
 
     # Lightweight taint pass: trace variables back to dangerous sources
-    tainted_vars = _build_taint_set(tree, module_aliases)
+    tainted_vars = _build_taint_set(tree, module_aliases, blocked_modules)
     local_helper_calls = _local_helper_call_ids(tree)
 
     # Pre-collect "/" constant node IDs that are safely used as string-method
@@ -391,6 +402,20 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
         # --- 2. Blocked function calls ---
         elif isinstance(node, ast.Call):
             local_helper = id(node) in local_helper_calls
+            if not local_helper and any(
+                source == module or source.startswith(module + ".")
+                for source in _resolve_rhs_sources(node.func, tainted_vars)
+                for module in blocked_modules
+            ):
+                return False, agent_guidance.redirect(
+                    "Calls through blocked modules are not allowed in the code execution environment. "
+                    "Dynamic import and native-code loaders cannot bypass the execution policy.",
+                    intents=[
+                        agent_guidance.DISCOVER_DATA,
+                        agent_guidance.LOAD_ASSET,
+                        agent_guidance.SAVE_OUTPUT,
+                    ],
+                )
             func_names = (
                 {node.func.id}
                 if local_helper and isinstance(node.func, ast.Name)
@@ -465,26 +490,28 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
 def _resolve_call_names(
     node: ast.Call, tainted_vars: dict[str, set[str]], blocked_dangerous_calls: set[str]
 ) -> set[str]:
-    """Resolve callable names without applying another family's filesystem blocks."""
+    """Resolve callable provenance while retaining family-specific call policies."""
     func = node.func
-    if isinstance(func, ast.Name):
-        sources = tainted_vars.get(func.id)
-        if sources:
-            names = set()
-            for source in sources:
-                family = source.split(".")[0]
-                name = source.rsplit(".", 1)[-1]
-                if (
-                    name not in _BLOCKED_FS_CALLS
-                    or name in blocked_dangerous_calls
-                    or name in _BLOCKED_FS_CALLS_BY_FAMILY.get(family, set())
-                ):
-                    names.add(name)
-            return names
-        return {func.id}
-    if isinstance(func, ast.Attribute):
+    if isinstance(func, ast.Attribute) and func.attr != "__call__":
         return {func.attr}
-    return set()
+    sources = _resolve_rhs_sources(func, tainted_vars)
+    if not sources:
+        return {func.id} if isinstance(func, ast.Name) else set()
+    names = set()
+    for source in sources:
+        family = source.split(".")[0]
+        name = source.rsplit(".", 1)[-1]
+        if name == "*":
+            names.update(_BLOCKED_FS_CALLS_BY_FAMILY.get(family, set()))
+            if family == "builtins":
+                names.update(blocked_dangerous_calls)
+        elif (
+            name not in _BLOCKED_FS_CALLS
+            or name in blocked_dangerous_calls
+            or name in _BLOCKED_FS_CALLS_BY_FAMILY.get(family, set())
+        ):
+            names.add(name)
+    return names
 
 
 def _local_helper_call_ids(tree: ast.Module) -> set[int]:
@@ -667,24 +694,18 @@ def _is_safe_imported_module_call(
     module_aliases: dict[str, set[str]],
     tainted_vars: dict[str, set[str]],
 ) -> bool:
-    """Return True when an attribute call is safe (receiver does not trace back to a dangerous module).
+    """Check attribute receivers, including constructed objects and namespace lookups.
 
-    Only returns False when the receiver can be traced back to os, glob, or
-    pathlib — either via import aliases or via variable assignments
-    (e.g. ``p = Path(...)``).  Calls on unknown variables (e.g.
-    ``df.rename()``, ``network.remove()``) are assumed safe.
+    Calls on unknown domain objects (e.g. ``df.rename()``) remain allowed;
+    receivers tracing to restricted modules retain their family-specific policy.
     """
     if not func_name or not isinstance(node.func, ast.Attribute):
         return False
-    if not isinstance(node.func.value, ast.Name):
-        return True
-
-    base_name = node.func.value.id
-
-    # Check taint: did this variable trace back to a dangerous library?
-    taint_sources = tainted_vars.get(base_name)
+    taint_sources = _resolve_rhs_sources(node.func.value, tainted_vars)
     if taint_sources:
         taint_families = {source.split(".")[0] for source in taint_sources}
+        if "builtins" in taint_families:
+            return False
         if "os" in taint_families and func_name in _OS_BLOCKED_FS_CALLS:
             return False
         if "glob" in taint_families and func_name in _GLOB_BLOCKED_FS_CALLS:
@@ -692,6 +713,10 @@ def _is_safe_imported_module_call(
         if "pathlib" in taint_families and func_name in _PATHLIB_BLOCKED_FS_CALLS:
             return False
         return True
+
+    if not isinstance(node.func.value, ast.Name):
+        return True
+    base_name = node.func.value.id
 
     # Check import aliases
     canonical_modules = module_aliases.get(base_name)
@@ -714,17 +739,25 @@ def _is_safe_imported_module_call(
     return False
 
 
-def _build_taint_set(tree: ast.AST, module_aliases: dict[str, set[str]]) -> dict[str, set[str]]:
-    """Retain all filesystem module/member sources across imports and local bindings."""
-    _DANGEROUS_FAMILIES = {"os", "glob", "pathlib"}
+def _build_taint_set(
+    tree: ast.AST, module_aliases: dict[str, set[str]], blocked_modules: set[str]
+) -> dict[str, set[str]]:
+    """Retain restricted module/member sources across imports and local bindings."""
+    dangerous_families = {"os", "glob", "pathlib", "builtins"} | {
+        module for module in blocked_modules if "." not in module
+    }
     tainted = {
-        local_name: {canonical for canonical in sources if canonical.split(".")[0] in _DANGEROUS_FAMILIES}
+        local_name: {canonical for canonical in sources if canonical.split(".")[0] in dangerous_families}
         for local_name, sources in module_aliases.items()
     }
     # Only exclusively non-system imports suppress implicit module assumptions.
-    for name, family in _FS_MODULE_FAMILIES.items():
+    implicit_modules = _FS_MODULE_FAMILIES | {family: family for family in dangerous_families}
+    for name, family in implicit_modules.items():
         if name not in module_aliases or tainted.get(name):
             tainted.setdefault(name, set()).add(family)
+    for name in _BLOCKED_DANGEROUS_CALLS | {"vars"}:
+        if name not in module_aliases:
+            tainted.setdefault(name, set()).add(f"builtins.{name}")
     bindings: list[tuple[str, ast.expr]] = []
     # Loop elements and parameter defaults may be string data rather than modules.
     value_bindings: list[tuple[str, ast.expr]] = []
@@ -786,6 +819,8 @@ def _rhs_source_parts(node: ast.expr) -> list[ast.expr]:
     """Distribute source unions through member/constructor lookups into small work items."""
     if isinstance(node, (ast.Tuple, ast.List)):
         return [part for item in node.elts for part in _rhs_source_parts(item)]
+    if isinstance(node, ast.Dict):
+        return [part for value in node.values for part in _rhs_source_parts(value)]
     if isinstance(node, ast.BoolOp):
         return [part for value in node.values for part in _rhs_source_parts(value)]
     if isinstance(node, ast.IfExp):
@@ -794,8 +829,10 @@ def _rhs_source_parts(node: ast.expr) -> list[ast.expr]:
         return _rhs_source_parts(node.value)
     if isinstance(node, ast.Attribute):
         return [ast.Attribute(value=part, attr=node.attr, ctx=node.ctx) for part in _rhs_source_parts(node.value)]
+    if isinstance(node, ast.Subscript):
+        return [ast.Subscript(value=part, slice=node.slice, ctx=node.ctx) for part in _rhs_source_parts(node.value)]
     if isinstance(node, ast.Call):
-        return [ast.Call(func=part, args=[], keywords=[]) for part in _rhs_source_parts(node.func)]
+        return [ast.Call(func=part, args=node.args, keywords=node.keywords) for part in _rhs_source_parts(node.func)]
     return [node]
 
 
@@ -840,8 +877,30 @@ def _canonical_fs_source(source: str) -> str:
     return _FS_MODULE_FAMILIES.get(module, module) + separator + member
 
 
+def _resolve_lookup_sources(value: ast.AST, key: ast.AST, tainted: dict[str, set[str]]) -> set[str]:
+    """Resolve namespace members without treating an unknown key as a safe callable."""
+    sources = _resolve_rhs_sources(value, tainted)
+    namespaces = {source for source in sources if source.endswith(".__dict__")}
+    if not namespaces:
+        return sources - _FS_DATA_SOURCES
+
+    def literal_string(node: ast.AST) -> str | None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            left, right = literal_string(node.left), literal_string(node.right)
+            if left is not None and right is not None:
+                return left + right
+        return None
+
+    member = literal_string(key)
+    return sources - namespaces | {
+        _canonical_fs_source(f"{source.split('.')[0]}.{member if member is not None else '*'}") for source in namespaces
+    }
+
+
 def _resolve_rhs_sources(node: ast.AST, tainted: dict[str, set[str]]) -> set[str]:
-    """Resolve filesystem sources as a family and optional member, without growing paths."""
+    """Resolve restricted sources as a family and optional member, without growing paths."""
     if isinstance(node, ast.Name):
         if node.id in _DANGEROUS_CONSTRUCTORS:
             # Cell-wide bindings cannot prove that a known constructor was shadowed.
@@ -851,14 +910,23 @@ def _resolve_rhs_sources(node: ast.AST, tainted: dict[str, set[str]]) -> set[str
         if node.id in _FS_MODULE_FAMILIES:
             return {_FS_MODULE_FAMILIES[node.id]}
     if isinstance(node, ast.Attribute):
+        if node.attr == "__call__":
+            return _resolve_rhs_sources(node.value, tainted)
         sources = {f"{source.split('.')[0]}.{node.attr}" for source in _resolve_rhs_sources(node.value, tainted)}
         return {_canonical_fs_source(source) for source in sources}
+    if isinstance(node, ast.Subscript):
+        return _resolve_lookup_sources(node.value, node.slice, tainted)
     if isinstance(node, (ast.NamedExpr, ast.Starred)):
         return _resolve_rhs_sources(node.value, tainted)
     if isinstance(node, ast.Call):
+        if isinstance(node.func, ast.Attribute) and node.func.attr in {"get", "__getitem__"} and node.args:
+            return _resolve_lookup_sources(node.func.value, node.args[0], tainted)
+        func_sources = _resolve_rhs_sources(node.func, tainted)
+        if "builtins.vars" in func_sources and len(node.args) == 1:
+            return {f"{source.split('.')[0]}.__dict__" for source in _resolve_rhs_sources(node.args[0], tainted)}
         return {
             source
-            for source in _resolve_rhs_sources(node.func, tainted)
+            for source in func_sources
             if _DANGEROUS_CONSTRUCTORS.get(source.rsplit(".", 1)[-1]) == source.split(".")[0]
         }
     if isinstance(node, ast.IfExp):
@@ -867,6 +935,8 @@ def _resolve_rhs_sources(node: ast.AST, tainted: dict[str, set[str]]) -> set[str
         return {source for value in node.values for source in _resolve_rhs_sources(value, tainted)}
     if isinstance(node, (ast.Tuple, ast.List)):
         return {source for item in node.elts for source in _resolve_rhs_sources(item, tainted)}
+    if isinstance(node, ast.Dict):
+        return {source for value in node.values for source in _resolve_rhs_sources(value, tainted)}
     return set()
 
 
