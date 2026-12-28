@@ -308,6 +308,9 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
         not a security sandbox for hostile code. Runtime filesystem access
         is governed by the kernel's OS permissions, not these source checks.
 
+        Only syntactically valid Python is accepted. IPython magics and
+        shell escapes are not supported.
+
         This implementation performs three layers of screening:
 
         1. **Blocked modules** – imports of modules listed in
@@ -339,10 +342,10 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
     # --- AST-based analysis ---
     try:
         tree = ast.parse(code)
-    except SyntaxError:
-        # Let the kernel report the syntax error with a proper traceback;
-        # do not block execution here.
-        return True, None
+    except SyntaxError as exc:
+        return False, (
+            f"Code must be valid Python. SyntaxError: {exc}. IPython magics and shell escapes are not supported."
+        )
 
     blocked_calls = server._BLOCKED_FS_CALLS
     blocked_dangerous_calls = getattr(server, "_BLOCKED_DANGEROUS_CALLS", set())

@@ -42,10 +42,61 @@ class TestBasicValidation:
         assert ok is True
         assert msg is None
 
-    def test_syntax_error_passes_through(self, server):
-        """Syntax errors should be left for the kernel to report."""
+    def test_syntax_error_rejected(self, server):
         ok, msg = server.validate_code("print('unclosed string")
-        assert ok is True
+        assert ok is False
+        assert "SyntaxError" in msg
+        assert "line 1" in msg
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "snippet = '''!echo example\n%%bash\n%system echo example'''\nprint(snippet)",
+            "value = 5 % 2  # !echo example; %%bash; %system\nprint(value)",
+            "import asyncio\nawait asyncio.sleep(0)",
+        ],
+    )
+    def test_valid_python_remains_allowed(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            pytest.param("!echo example", id="shell-escape"),
+            pytest.param("%%bash\necho example", id="cell-magic"),
+            pytest.param("%system echo example", id="line-magic"),
+            pytest.param("output = !echo example", id="shell-capture"),
+            pytest.param("value = 1\n!echo example", id="mixed-python"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "executor,kernel_executor,kwargs",
+        [
+            pytest.param("_execute_code", "execute_code_for_session", {}, id="foreground"),
+            pytest.param("_execute_code_background", "start_background_execution_for_session", {}, id="background"),
+            pytest.param(
+                "_execute_code_with_promotion",
+                "start_promoted_execution_for_session",
+                {"promotion_threshold_s": 1.0},
+                id="promotion",
+            ),
+        ],
+    )
+    async def test_notebook_syntax_rejected_before_kernel(
+        self, server, monkeypatch, code, executor, kernel_executor, kwargs
+    ):
+        execute = AsyncMock()
+        monkeypatch.setattr(server.session_manager, kernel_executor, execute)
+
+        if executor == "_execute_code_background":
+            with pytest.raises(ValueError, match="valid Python"):
+                await server._execute_code_background(code, timeout=10)
+        else:
+            result = await getattr(server, executor)(code, timeout=10, **kwargs)
+            assert result.success is False
+            assert "valid Python" in result.error
+
+        execute.assert_not_awaited()
 
 
 # =====================================================================

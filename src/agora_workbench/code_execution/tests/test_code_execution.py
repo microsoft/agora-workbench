@@ -448,11 +448,13 @@ async def test_runtime_error(test_server, simple_code_samples):
 
 @pytest.mark.asyncio
 async def test_syntax_error(test_server, simple_code_samples):
-    """Test that syntax errors are captured."""
+    """Test that syntax errors are reported as validation errors."""
     result = await test_server.execute_code_isolated(simple_code_samples["syntax_error"], timeout=10)
 
     assert result.success is False
-    assert "SyntaxError" in result.stderr or "unterminated" in result.stderr.lower()
+    assert "SyntaxError" in result.error
+    assert "line 1" in result.error
+    assert result.stderr == ""
 
 
 @pytest.mark.asyncio
