@@ -2556,6 +2556,7 @@ else:
     async def _stage_parallel_export(self, batch: dict[str, Any], session_id: str, job_id: str) -> dict[str, Any]:
         # Serialize snapshots sequentially so concurrent writers cannot exceed the shared disk budget.
         async with self._parallel_export_lock:
+            self._require_batch_exports_enabled()
             count = sum(len(item.get("stages", {})) for item in self._parallel_batches.values())
             limit = min(
                 batch_exports.MAX_TRANSFER_SIZE_BYTES,
@@ -2807,6 +2808,15 @@ else:
             }
         return payload
 
+    def _require_batch_exports_enabled(self) -> None:
+        if self.server_config.allow_unsafe_batch_exports is not True:
+            raise ValueError(
+                "Batch object export and collection are disabled by server policy. "
+                "Use result_variable summaries or portable data files instead. "
+                "Only the server operator may enable allow_unsafe_batch_exports=True for trusted code; "
+                "dill reconstruction can execute code outside submitted-code validation."
+            )
+
     async def _parallel_execute_for_session(
         self,
         *,
@@ -2835,6 +2845,8 @@ else:
             export_variable and (not export_variable.isidentifier() or keyword.iskeyword(export_variable))
         ):
             raise ValueError("'export_variable' must be a valid Python identifier")
+        if export_variable:
+            self._require_batch_exports_enabled()
 
         # Pre-validate all inputs before creating any sessions/tasks to avoid
         # orphaned child sessions and partial batch state on validation failure.
@@ -3005,6 +3017,7 @@ else:
     async def _collect_batch_payload(
         self, batch_id: str, import_as: str, indices: list[int] | None = None, overwrite: bool = False
     ) -> dict[str, Any]:
+        self._require_batch_exports_enabled()
         if not import_as.isidentifier() or keyword.iskeyword(import_as):
             raise ValueError("'import_as' must be a valid Python identifier")
         if indices is not None and (
@@ -3058,6 +3071,7 @@ else:
         self, batch: dict[str, Any], import_as: str, indices: list[int] | None, overwrite: bool
     ) -> dict[str, Any]:
         async with batch["lifecycle_lock"]:
+            self._require_batch_exports_enabled()
             if self._parallel_batches.get(batch["batch_id"]) is not batch:
                 return self._collection_error(batch, "unavailable", False, "Relaunch the batch.")
             if any(self._parallel_jobs[jid]["status"] == "running" for jid in batch["job_ids"]):
@@ -3194,6 +3208,11 @@ else:
         check_name = f"{self.server_config.name}_check_batch"
         cancel_name = f"{self.server_config.name}_cancel_batch"
         collect_name = f"{self.server_config.name}_collect_batch"
+        export_policy = (
+            "Batch object export and collection require the server operator's trusted-code opt-in "
+            "allow_unsafe_batch_exports=True (disabled by default). dill reconstruction can execute code "
+            "outside submitted-code validation. Use result_variable summaries or portable data files otherwise. "
+        )
 
         async def parallel_execute(
             ctx: Context,
@@ -3232,6 +3251,8 @@ else:
                 Field(
                     description=(
                         "Optional top-level variable to snapshot with dill as each successful child finishes. "
+                        "Requires the server operator's trusted-code opt-in allow_unsafe_batch_exports=True; "
+                        "disabled by default because reconstruction can execute unvalidated code. "
                         "Use result_variable for small summaries and export_variable for objects to collect later. "
                         "Missing, failed, and too-large exports are reported separately from execution status. "
                         "Convert live handles to portable data inside code; children cannot run repair code later. "
@@ -3258,6 +3279,8 @@ else:
 
             try:
                 self._restore_auth_context_for_mcp_session(transport_session_id)
+                if export_variable:
+                    self._require_batch_exports_enabled()
                 if execution_session_id is not None:
                     if not execution_session_id:
                         raise ValueError("execution_session_id must be a non-empty session id.")
@@ -3367,6 +3390,7 @@ else:
                 overwrite: Explicitly allow replacing an existing parent variable.
             """
             try:
+                self._require_batch_exports_enabled()
                 await _restore_auth_and_verify_batch_access(ctx, batch_id)
                 return json.dumps(await self._collect_batch_payload(batch_id, import_as, indices, overwrite), indent=2)
             except Exception as exc:
@@ -3392,7 +3416,8 @@ else:
                 "(JSON when serializable, otherwise a repr string); results are not injected into the parent kernel. "
                 "Files in child AGORA_OUTPUT_DIR directories are deleted during cleanup; "
                 "persist needed files to durable storage within the batch code and return their references. "
-                f"To collect Python object snapshots in the parent, declare export_variable at launch, "
+                + export_policy
+                + "When enabled, to collect Python object snapshots in the parent, declare export_variable at launch, "
                 f"then read check_batch summaries and call {collect_name}. "
                 "Export-enabled terminal polls close children but retain staged data for 15 minutes after execution "
                 "finishes; repeated polls are safe. Per-object and per-batch limits are 256 MiB, with a shared "
@@ -3420,7 +3445,8 @@ else:
         self.mcp.tool(
             name=collect_name,
             description=(
-                "Collect snapshots declared by parallel_execute(export_variable=...) after batch execution finishes. "
+                export_policy
+                + "Collect snapshots declared by parallel_execute(export_variable=...) after batch execution finishes. "
                 "The recorded parent receives import_as[input_index]; target sessions cannot be redirected. "
                 "Omitted indices selects all staged exports; successful collection discards unselected exports. "
                 "Existing destination names fail unless overwrite=True. Errors preserve snapshots until expires_at; "
