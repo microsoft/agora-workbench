@@ -108,6 +108,8 @@ class TestDynamicCallableValidation:
             "import importlib\nsp = importlib.import_module('sub' + 'process')\nsp.run(['echo', 'example'])",
             "import ctypes\nctypes.CDLL(None).system(b'echo example')",
             "import os\nvars(os)['system']('echo example')",
+            "get_ipython().system('echo example')",
+            "from IPython import get_ipython as shell\nshell().system('echo example')",
         ],
     )
     async def test_rejected_before_kernel_execution(self, server, monkeypatch, code):
@@ -201,6 +203,60 @@ class TestDynamicCallableValidation:
         assert ok is False
         assert "not allowed" in message.lower()
         assert resolutions <= 16 * (length + 1)
+
+
+# =====================================================================
+# Kernel control access
+# =====================================================================
+
+
+class TestKernelControlValidation:
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "get_ipython().system('echo example')",
+            "get_ipython().getoutput('echo example')",
+            "get_ipython().run_line_magic('system', 'echo example')",
+            "get_ipython().run_cell('print(1)')",
+            "accessor = get_ipython\naccessor().system('echo example')",
+            "invoke(get_ipython)",
+            "from IPython import get_ipython as accessor\naccessor().system('echo example')",
+            "from IPython.core.getipython import get_ipython as accessor\naccessor()",
+            "import IPython as ip\nip.get_ipython().system('echo example')",
+            "import IPython\naccessor = IPython.get_ipython\ninvoke(accessor)",
+            "from builtins import get_ipython as accessor\naccessor()",
+            "import builtins\nvars(builtins)['get_ipython']().system('echo example')",
+            "import IPython\nvars(IPython)['get_ipython']().system('echo example')",
+            "import IPython\nnamespace = vars(IPython)\nnamespace.get('get_' + 'ipython')()",
+            "import IPython\nIPython.__dict__[name]().system('echo example')",
+            "import IPython\ninvoke(IPython.__dict__['get_ipython'])",
+            "import IPython\ninvoke(vars(IPython).get('get_ipython'))",
+            "import builtins\nnamespace = builtins.__dict__",
+            "import IPython\nnamespace = vars(IPython)",
+        ],
+    )
+    def test_control_access_and_references_rejected(self, server, code):
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "from IPython.display import display, HTML\ndisplay(HTML('<b>ready</b>'))",
+            "import IPython.display as rich\nrich.display(rich.HTML('ready'))",
+            "import IPython\nprint(IPython.__version__)",
+            "import builtins\nbuiltins.len([1, 2])",
+            "attributes = vars(record)\nprint(attributes['name'])",
+            "make_frame().rename(columns={'old': 'new'})",
+        ],
+    )
+    def test_public_display_and_domain_operations_remain_allowed(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    def test_operator_can_override_accessor_policy(self, server, monkeypatch):
+        monkeypatch.setattr(server, "_BLOCKED_DANGEROUS_CALLS", server._BLOCKED_DANGEROUS_CALLS - {"get_ipython"})
+        assert server.validate_code("get_ipython().system('echo example')") == (True, None)
 
 
 # =====================================================================

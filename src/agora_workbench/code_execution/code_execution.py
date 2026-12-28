@@ -117,13 +117,15 @@ _FS_DATA_SOURCES = {
 }
 
 # block calls and modules that can be used to directly circumvent the other blocks
+_BLOCKED_KERNEL_ACCESSORS: set[str] = {"get_ipython"}
+
 _BLOCKED_DANGEROUS_CALLS: set[str] = {
     "__import__",
     "eval",
     "exec",
     "compile",
     "getattr",
-}
+} | _BLOCKED_KERNEL_ACCESSORS
 
 _BLOCKED_MODULES: set[str] = {
     "importlib",
@@ -275,6 +277,7 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
            same-cell local helper is established in the relevant scope.
            Helpers defined in earlier cells cannot establish that exception.
            Namespace dictionary lookups retain callable provenance.
+           Kernel control accessors cannot be passed as callable references.
         3. **Path restriction** – string literals that look like absolute
            paths (starting with ``/``) are checked against
            ``_ALLOWED_PATH_PREFIXES``.  References to paths outside
@@ -300,6 +303,7 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
 
     blocked_calls = server._BLOCKED_FS_CALLS
     blocked_dangerous_calls = getattr(server, "_BLOCKED_DANGEROUS_CALLS", set())
+    blocked_kernel_accessors = _BLOCKED_KERNEL_ACCESSORS & blocked_dangerous_calls
     blocked_modules = server._BLOCKED_MODULES
     allowed_prefixes = server._ALLOWED_PATH_PREFIXES
 
@@ -313,7 +317,7 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
         elif (
             isinstance(node, ast.ImportFrom)
             and node.module
-            and node.module.split(".")[0] in (_FS_MODULE_FAMILIES.keys() | blocked_modules | {"builtins"})
+            and node.module.split(".")[0] in (_FS_MODULE_FAMILIES.keys() | blocked_modules | {"builtins", "IPython"})
         ):
             for alias in node.names:
                 if alias.name == "*":
@@ -365,6 +369,13 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
                     safe_slash_ids.add(id(n.func.value))
 
     for node in ast.walk(tree):
+        if blocked_kernel_accessors and _references_kernel_control(node, tainted_vars, blocked_kernel_accessors):
+            return False, agent_guidance.redirect(
+                "Access to kernel control helpers and their namespaces is not allowed in submitted code. "
+                "Use ordinary Python and the approved tools instead.",
+                intents=[agent_guidance.DISCOVER_DATA, agent_guidance.LOAD_ASSET, agent_guidance.SAVE_OUTPUT],
+            )
+
         # --- 1. Blocked imports ---
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -485,6 +496,27 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
                         return False, _absolute_path_error(val, allowed_prefixes)
 
     return True, None
+
+
+def _references_kernel_control(node: ast.AST, tainted_vars: dict[str, set[str]], accessors: set[str]) -> bool:
+    """Reject callable references and namespaces exposing the kernel control accessor."""
+    names: set[str] = set()
+    sources: set[str] = set()
+    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+        names.add(node.id)
+        sources = tainted_vars.get(node.id, set())
+    elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
+        names.add(node.attr)
+        if node.attr == "__dict__":
+            sources = _resolve_rhs_sources(node, tainted_vars)
+    elif isinstance(node, ast.alias):
+        names.add(node.name.rsplit(".", 1)[-1])
+    elif isinstance(node, (ast.Call, ast.Subscript)):
+        sources = _resolve_rhs_sources(node, tainted_vars)
+    return bool(names & accessors) or any(
+        source.rsplit(".", 1)[-1] in accessors or source in {"builtins.__dict__", "IPython.__dict__"}
+        for source in sources
+    )
 
 
 def _resolve_call_names(
@@ -699,7 +731,7 @@ def _is_safe_imported_module_call(
     Calls on unknown domain objects (e.g. ``df.rename()``) remain allowed;
     receivers tracing to restricted modules retain their family-specific policy.
     """
-    if not func_name or not isinstance(node.func, ast.Attribute):
+    if not func_name or func_name in _BLOCKED_KERNEL_ACCESSORS or not isinstance(node.func, ast.Attribute):
         return False
     taint_sources = _resolve_rhs_sources(node.func.value, tainted_vars)
     if taint_sources:
@@ -743,7 +775,7 @@ def _build_taint_set(
     tree: ast.AST, module_aliases: dict[str, set[str]], blocked_modules: set[str]
 ) -> dict[str, set[str]]:
     """Retain restricted module/member sources across imports and local bindings."""
-    dangerous_families = {"os", "glob", "pathlib", "builtins"} | {
+    dangerous_families = {"os", "glob", "pathlib", "builtins", "IPython"} | {
         module for module in blocked_modules if "." not in module
     }
     tainted = {
