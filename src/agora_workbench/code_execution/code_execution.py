@@ -32,7 +32,35 @@ LOGGER = logging.getLogger(__name__)
 _MAX_AGENT_FAILED_TOOL_CALLS = 8
 
 
-# block file system calls that agent might use to cross session isolation boundary
+# Include platform-specific APIs even when they are unavailable on the host.
+_OS_BLOCKED_PROCESS_CALLS: set[str] = {
+    "_execvpe",
+    "_spawnvef",
+    "execl",
+    "execle",
+    "execlp",
+    "execlpe",
+    "execv",
+    "execve",
+    "execvp",
+    "execvpe",
+    "fork",
+    "forkpty",
+    "popen",
+    "posix_spawn",
+    "posix_spawnp",
+    "spawnl",
+    "spawnle",
+    "spawnlp",
+    "spawnlpe",
+    "spawnv",
+    "spawnve",
+    "spawnvp",
+    "spawnvpe",
+    "startfile",
+    "system",
+}
+
 _OS_BLOCKED_FS_CALLS: set[str] = {
     "listdir",
     "scandir",
@@ -51,8 +79,7 @@ _OS_BLOCKED_FS_CALLS: set[str] = {
     "link",
     "symlink",
     "readlink",
-    "system",
-}
+} | _OS_BLOCKED_PROCESS_CALLS
 
 _GLOB_BLOCKED_FS_CALLS: set[str] = {"glob", "iglob"}
 _PATHLIB_BLOCKED_FS_CALLS: set[str] = {"iterdir", "rglob"}
@@ -84,11 +111,14 @@ _DANGEROUS_CONSTRUCTORS: dict[str, str] = {
     "PureWindowsPath": "pathlib",
 }
 
-_NATIVE_BLOCKED_FS_CALLS = _OS_BLOCKED_FS_CALLS - {"walk", "fwalk", "removedirs", "renames"}
+# Native wildcard imports do not expose Python-level os wrappers.
+_NATIVE_BLOCKED_FS_CALLS = (
+    _OS_BLOCKED_FS_CALLS - _OS_BLOCKED_PROCESS_CALLS - {"walk", "fwalk", "removedirs", "renames"}
+) | {"execv", "execve", "fork", "forkpty", "posix_spawn", "posix_spawnp", "spawnv", "spawnve", "startfile", "system"}
 _FS_WILDCARD_BINDINGS: dict[str, set[str]] = {
-    "os": _OS_BLOCKED_FS_CALLS,
-    "posix": _NATIVE_BLOCKED_FS_CALLS,
-    "nt": _NATIVE_BLOCKED_FS_CALLS - {"fchdir"},
+    "os": {name for name in _OS_BLOCKED_FS_CALLS if not name.startswith("_")},
+    "posix": _NATIVE_BLOCKED_FS_CALLS - {"startfile"},
+    "nt": _NATIVE_BLOCKED_FS_CALLS - {"fchdir", "fork", "forkpty", "posix_spawn", "posix_spawnp"},
     "glob": _GLOB_BLOCKED_FS_CALLS,
     "pathlib": set(_DANGEROUS_CONSTRUCTORS),
 }
@@ -262,8 +292,8 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
         1. **Blocked modules** – imports of modules listed in
            ``_BLOCKED_MODULES`` (e.g. ``subprocess``, ``shutil``) are
            rejected outright.
-        2. **Blocked function calls** – calls to filesystem-exploration
-           or destructive functions listed in ``_BLOCKED_FS_CALLS``
+        2. **Blocked function calls** – calls to filesystem-exploration,
+           destructive, or process-launch functions listed in ``_BLOCKED_FS_CALLS``
            (e.g. ``os.listdir``, ``Path.iterdir``) are rejected.
            Unresolved bare filesystem names remain blocked unless a
            same-cell local helper is established in the relevant scope.
@@ -408,8 +438,9 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
                     continue
                 if func_name in blocked_calls or func_name in blocked_dangerous_calls:
                     return False, agent_guidance.redirect(
-                        f"Call to '{func_name}' is not allowed — filesystem exploration/manipulation "
-                        f"and dangerous metaprogramming functions are blocked in the code execution environment.",
+                        f"Call to '{func_name}' is not allowed — filesystem exploration/manipulation, "
+                        "process creation/execution, and dangerous metaprogramming functions are blocked "
+                        "in the code execution environment.",
                         intents=[
                             agent_guidance.DISCOVER_DATA,
                             agent_guidance.LOAD_ASSET,

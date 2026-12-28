@@ -1,6 +1,7 @@
 """Tests for code validation / filesystem screening in CodeExecutionServer."""
 
 import ast
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -82,6 +83,98 @@ class TestBlockedModules:
     def test_allowed_module_accepted(self, server, code):
         ok, msg = server.validate_code(code)
         assert ok is True
+
+
+# =====================================================================
+# Blocked OS process calls
+# =====================================================================
+
+
+class TestBlockedOSProcessCalls:
+    @pytest.mark.parametrize(
+        "call",
+        [
+            "popen('echo example')",
+            "execl('echo', 'echo', 'example')",
+            "execle('echo', 'echo', 'example', {})",
+            "execlp('echo', 'echo', 'example')",
+            "execlpe('echo', 'echo', 'example', {})",
+            "execv('echo', ['echo', 'example'])",
+            "execve('echo', ['echo', 'example'], {})",
+            "execvp('echo', ['echo', 'example'])",
+            "execvpe('echo', ['echo', 'example'], {})",
+            "spawnl(0, 'echo', 'echo', 'example')",
+            "spawnle(0, 'echo', 'echo', 'example', {})",
+            "spawnlp(0, 'echo', 'echo', 'example')",
+            "spawnlpe(0, 'echo', 'echo', 'example', {})",
+            "spawnv(0, 'echo', ['echo', 'example'])",
+            "spawnve(0, 'echo', ['echo', 'example'], {})",
+            "spawnvp(0, 'echo', ['echo', 'example'])",
+            "spawnvpe(0, 'echo', ['echo', 'example'], {})",
+            "posix_spawn('echo', ['echo', 'example'], {})",
+            "posix_spawnp('echo', ['echo', 'example'], {})",
+            "fork()",
+            "forkpty()",
+            "startfile('report.txt')",
+            "_execvpe('echo', ['echo', 'example'], {})",
+            "_spawnvef(0, 'echo', ['echo', 'example'], {}, os.execve)",
+        ],
+    )
+    def test_process_call_rejected(self, server, call):
+        ok, message = server.validate_code(f"import os\nos.{call}")
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "popen('echo example')",
+            "from os import popen as launch\nlaunch('echo example')",
+            "import os as operations\nlaunch = operations.popen\nlaunch('echo example')",
+            "from os import *\npopen('echo example')",
+            "import posix\nposix.execve('echo', ['echo'], {})",
+            "from posix import fork as launch\nlaunch()",
+            "from posix import *\nposix_spawnp('echo', ['echo'], {})",
+            "import nt as operations\noperations.spawnve(0, 'echo', ['echo'], {})",
+            "from nt import *\nstartfile('report.txt')",
+            "import os\nlaunch = os._execvpe\nlaunch('echo', ['echo'], {})",
+            "import glob\nlaunch = glob.os.popen\nlaunch('echo example')",
+        ],
+    )
+    def test_aliases_and_native_modules_rejected(self, server, code):
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import os\nvalue = os.getenv('WORKBENCH_TEST')",
+            "import os\npaths = os.get_exec_path({})",
+            "import os\nname = os.path.basename('data.csv')",
+            "def popen(value):\n    return value\npopen(1)",
+            "workflow.fork()",
+            "import my_module as os\nos.popen('example')",
+            "def popen(value):\n    return value\nfrom posix import *\npopen(1)",
+            "def spawnl(value):\n    return value\nfrom nt import *\nspawnl(1)",
+            "def startfile(value):\n    return value\nfrom posix import *\nstartfile(1)",
+            "def fork(value):\n    return value\nfrom nt import *\nfork(1)",
+            "def _execvpe(value):\n    return value\nfrom os import *\n_execvpe(1)",
+        ],
+    )
+    def test_permitted_utilities_and_local_helpers_remain_allowed(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize("call", ["popen('echo example')", "fork()", "spawnvp(0, 'echo', ['echo'])"])
+    async def test_rejected_before_kernel_execution(self, server, monkeypatch, call):
+        execute = AsyncMock()
+        monkeypatch.setattr(server.session_manager, "execute_code_for_session", execute)
+
+        result = await server._execute_code(f"import os\nos.{call}", timeout=10)
+
+        assert result.success is False
+        assert "not allowed" in result.error.lower()
+        execute.assert_not_awaited()
 
 
 # =====================================================================
