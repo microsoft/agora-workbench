@@ -380,6 +380,7 @@ materialized before execution remain available to the kernel.
 | Field | Description |
 |-------|-------------|
 | `tool_search_backend` | `"bm25"` (default) or `"azure_ai_search"` |
+| `allow_unauthenticated_object_transfer` | Permit arbitrary-object receipt under no-op/open auth for trusted single-user development only (default: `False`). Authenticated owner-only transfers remain enabled. This does not replace authentication or the remote-bind acknowledgement. |
 
 ## Authentication
 
