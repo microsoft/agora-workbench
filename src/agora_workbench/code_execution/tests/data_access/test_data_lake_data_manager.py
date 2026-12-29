@@ -260,11 +260,16 @@ class TestLocalAssetPolicy:
             await manager.aclose()
 
     @pytest.mark.asyncio
-    async def test_catalog_authorization_does_not_expand_local_reference_roots(self, tmp_path):
+    @pytest.mark.parametrize("bind_catalog", [False, True])
+    async def test_catalog_authorization_does_not_expand_local_reference_roots(self, tmp_path, bind_catalog):
         source = tmp_path / "catalog.csv"
         source.write_bytes(b"catalog")
         resolver = _StubResolver({"catalog-v1:opaque": source.as_uri(), "legacy": source.as_uri()})
-        manager = _catalog_integration_data_manager(artifact_resolver=resolver)
+        if bind_catalog:
+            manager = DataLakeDataManager(artifact_resolver=resolver)
+            manager.bind_catalog_resolver(resolver)
+        else:
+            manager = _catalog_integration_data_manager(artifact_resolver=resolver)
         try:
             cached = await manager.get_cache_path("<blob>catalog-v1:opaque</blob>")
             assert cached.read_bytes() == b"catalog"
@@ -272,6 +277,41 @@ class TestLocalAssetPolicy:
                 await manager.get_cache_path(f"<local>{source.as_uri()}</local>")
             with pytest.raises(PermissionError, match="outside allowed roots"):
                 await manager.get_cache_path("<blob>legacy</blob>")
+        finally:
+            await manager.aclose()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("root_policy", ["empty", "allowed", "other"])
+    async def test_bound_catalog_resolver_honors_explicit_local_roots(self, tmp_path, root_policy):
+        source = tmp_path / "catalog.csv"
+        source.write_bytes(b"catalog")
+        (tmp_path / "other").mkdir()
+        roots = {
+            "empty": [],
+            "allowed": [str(tmp_path)],
+            "other": [str(tmp_path / "other")],
+        }
+        manager = DataLakeDataManager(allowed_local_roots=roots[root_policy])
+        manager.bind_catalog_resolver(_StubResolver({"catalog-v1:opaque": source.as_uri()}))
+        try:
+            if root_policy == "allowed":
+                cached = await manager.get_cache_path("<blob>catalog-v1:opaque</blob>")
+                assert cached.read_bytes() == b"catalog"
+            else:
+                with pytest.raises(PermissionError, match="outside allowed roots"):
+                    await manager.get_cache_path("<blob>catalog-v1:opaque</blob>")
+        finally:
+            await manager.aclose()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("artifact_id", ["legacy", "catalog-v1:opaque"])
+    async def test_unbound_resolver_does_not_expand_local_roots(self, tmp_path, artifact_id):
+        source = tmp_path / "catalog.csv"
+        source.write_bytes(b"catalog")
+        manager = DataLakeDataManager(artifact_resolver=_StubResolver({artifact_id: source.as_uri()}))
+        try:
+            with pytest.raises(PermissionError, match="outside allowed roots"):
+                await manager.get_cache_path(f"<blob>{artifact_id}</blob>")
         finally:
             await manager.aclose()
 

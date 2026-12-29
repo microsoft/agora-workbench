@@ -132,6 +132,12 @@ cache reuse or fetcher dispatch.
 
 Authorized catalog resolution and server-configured startup assets retain
 their separate access paths; they do not widen caller-supplied local references.
+This also applies to custom `DataLakeDataManager` factories when the server
+binds its catalog resolver. With `allowed_local_roots=None`, authorized catalog
+references can access local catalog artifacts outside the private cache;
+an explicit list (including `[]`) restricts local catalog reads to the private cache
+and the configured roots. Supplying only `artifact_resolver` does not grant
+this catalog-specific access.
 These controls apply to asset resolution, not general Python filesystem access.
 
 ### Custom artifact resolution

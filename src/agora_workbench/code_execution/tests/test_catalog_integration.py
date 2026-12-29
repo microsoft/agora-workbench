@@ -2790,22 +2790,32 @@ async def test_custom_data_lake_manager_composes_catalog_resolver_and_preserves_
         catalog=integration,
     )
 
-    session_id = session_manager.create_session({}, "user", "token", {})
-    session = session_manager.get_session(session_id)
-    assert session.data_manager is managers[0]
-    assert isinstance(session.data_manager, CatalogAwareDataManager)
-    assert session.data_manager._artifact_resolver is resolver
-    assert session.data_manager._catalog_artifact_resolver is session.extensions["catalog"].resolver
-    assert session.extensions["catalog"].execution_references
-    assert await session.data_manager._get_blob_url_from_artifact_id("legacy-id") == "legacy:legacy-id"
-    session.data_manager._cache_index = {
-        "catalog-v1:stale": tmp_path / "stale.txt",
-        "legacy": tmp_path / "legacy.txt",
-    }
-    session.extensions["catalog"].refresh_context(SessionContext(session_id, "user", "new-token"))
-    assert session.data_manager._cache_index == {"legacy": tmp_path / "legacy.txt"}
-    await session_manager.aclose_all_sessions()
-    await integration.shutdown()
+    await integration.startup()
+    try:
+        session_id = session_manager.create_session({}, "user", "token", {})
+        session = session_manager.get_session(session_id)
+        assert session.data_manager is managers[0]
+        assert isinstance(session.data_manager, CatalogAwareDataManager)
+        assert session.data_manager._artifact_resolver is resolver
+        binding = session.extensions["catalog"]
+        assert session.data_manager._catalog_artifact_resolver is binding.resolver
+        assert binding.execution_references
+        assert await session.data_manager._get_blob_url_from_artifact_id("legacy-id") == "legacy:legacy-id"
+        page = await binding.catalog.search(SearchRequest(""), binding.context)
+        reference = ArtifactReference("artifact", "source", page.items[0].revision)
+        cached = await session.data_manager.get_cache_path(f"<blob>{_encode_reference(reference)}</blob>")
+        assert cached.read_text() == "source-payload"
+        session.data_manager._cache_index.update(
+            {
+                "catalog-v1:stale": tmp_path / "stale.txt",
+                "legacy": tmp_path / "legacy.txt",
+            }
+        )
+        binding.refresh_context(SessionContext(session_id, "user", "new-token"))
+        assert session.data_manager._cache_index == {"legacy": tmp_path / "legacy.txt"}
+    finally:
+        await session_manager.aclose_all_sessions()
+        await integration.shutdown()
 
 
 async def test_fetcher_factory_composes_with_custom_data_lake_manager(tmp_path):

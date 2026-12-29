@@ -245,7 +245,9 @@ class DataLakeDataManager:
         Args:
             allowed_local_roots: Additional directory paths the local file
                 fetcher may read from, besides this manager's private cache.
-                If ``None`` or empty, only the private cache is permitted.
+                If ``None`` or empty, caller-supplied local references are
+                limited to the private cache. Explicit roots, including an
+                empty list, also constrain catalog-resolved local paths.
             extra_fetchers: Optional list of additional ``AssetFetcher``
                 instances to register. These are checked *before* the
                 built-in fetchers (local file, blob), allowing custom
@@ -282,7 +284,7 @@ class DataLakeDataManager:
         self._full_cache_generation = 0
         self._transfer_options = transfer_options or TransferOptions()
         self._catalog_managed_revision_access = _catalog_integration_token is _CATALOG_INTEGRATION_MANAGER_TOKEN
-        self._catalog_resolved_local_paths = self._catalog_managed_revision_access and allowed_local_roots is None
+        self._catalog_resolved_local_paths = allowed_local_roots is None
 
         self._credential_init_error: str | None = None
         self._credential: "AsyncTokenCredential | None" = None
@@ -339,6 +341,11 @@ class DataLakeDataManager:
         become session-owned and take priority over previously configured
         fetchers. Ownership transfers only after this method returns
         successfully.
+
+        Binding enables catalog-only access to provider-owned revisions and,
+        unless explicit local roots were configured, catalog-resolved local
+        paths. Legacy resolvers and caller-supplied local references retain
+        their existing restrictions.
         """
         _validate_artifact_resolver(resolver)
         if self._catalog_artifact_resolver is not None and self._catalog_artifact_resolver is not resolver:
@@ -350,6 +357,7 @@ class DataLakeDataManager:
             raise ValueError("Catalog fetchers are already registered with this data manager.")
         self._catalog_artifact_resolver = resolver
         self._fetchers[0:0] = list(fetchers)
+        self._catalog_managed_revision_access = True
 
     def _asset_tag_guidance(self) -> str:
         """Asset-tag guidance for the agent, annotated by the resolver's readiness."""
