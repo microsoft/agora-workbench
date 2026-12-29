@@ -107,6 +107,9 @@ Execution and received-object activity capture ownership after authorization,
 before further asynchronous work. Only failures before session acquisition use
 request ownership. Incoming imports retain their original session-generation
 admission across upload waits.
+Session lookups capture the manager's lifecycle generation before authorization
+awaits. Admission checks that generation, not Python object identity, so storage
+backends may return copied or deserialized sessions without weakening reuse fencing.
 Failed batch cancellations use caller ownership until the batch's parent session
 has been authorized; later failures retain that verified session's ownership.
 That ownership is captured before cancellation awaits cleanup, including when

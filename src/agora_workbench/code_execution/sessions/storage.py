@@ -21,7 +21,7 @@ class SessionStorageBackend(ABC):
 
     @abstractmethod
     def retrieve(self, session_id: str) -> Optional["Session"]:
-        """Retrieve a session by ID."""
+        """Retrieve a session snapshot; preserving Python object identity is not required."""
         pass
 
     @abstractmethod

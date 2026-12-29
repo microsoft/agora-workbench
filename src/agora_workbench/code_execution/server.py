@@ -2465,7 +2465,9 @@ else:
         publish_activity = self.activity_publisher.bind_session(session)
         try:
             # Capture admission before queuing so a reused ID cannot target another session.
-            resource_operation = self.session_manager.session_resource_operation(session_id)
+            resource_operation = self.session_manager.session_resource_operation(
+                session_id, expected_generation=session.lifecycle_generation
+            )
             if semaphore is not None:
                 # CancelledError raised here means the task was cancelled while
                 # waiting for a free slot.  We haven't acquired anything, so the
@@ -2473,8 +2475,6 @@ else:
                 await semaphore.acquire()
             try:
                 async with resource_operation:
-                    if self.session_manager.get_session(session_id) is not session:
-                        raise ValueError(f"Session {session_id} was replaced or is closing")
                     set_current_session(session)
                     await self._inject_tool_proxies(session_id)
                     result = await self._execute_code_with_tracing(code=code, timeout=timeout)
@@ -2864,8 +2864,9 @@ else:
         jobs_out: list[dict[str, Any]] = []
         try:
             async with self._parallel_state_lock:
-                if self.session_manager.get_session(parent_session.session_id) is not parent_session:
-                    raise ValueError(f"Session {parent_session.session_id} was replaced or is closing")
+                self.session_manager.validate_session_generation(
+                    parent_session.session_id, parent_session.lifecycle_generation
+                )
                 if export_variable:
                     pending = sum(
                         bool(batch.get("export_variable")) and not batch.get("receipt")
@@ -4056,7 +4057,9 @@ else:
             assert temp_path is not None
             try:
                 # Bind import admission before upload waits so it cannot target a replacement session.
-                resource_operation = self.session_manager.session_resource_operation(session.session_id)
+                resource_operation = self.session_manager.session_resource_operation(
+                    session.session_id, expected_generation=session.lifecycle_generation
+                )
                 if streaming_transfer:
                     assert expected_size is not None
                     assert expected_sha256 is not None
@@ -4125,8 +4128,6 @@ else:
                 working_dir_str = str(self.working_dir) if self.working_dir else None
                 try:
                     async with resource_operation:
-                        if self.session_manager.get_session(session.session_id) is not session:
-                            raise ValueError(f"Session {session.session_id} was replaced or is closing")
                         (
                             stdout,
                             stderr,

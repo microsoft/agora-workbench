@@ -1140,11 +1140,11 @@ def build_tool(server: "CodeExecutionServer") -> "Callable[..., Awaitable[str]]"
                 session = await server._get_or_create_session(server.get_tool_name(), session_id=session_id)
             publish_activity = server.activity_publisher.bind_session(session)
             server._validate_execution_session(session)
-            session_resource_operation = server.session_manager.session_resource_operation(session.session_id)
+            session_resource_operation = server.session_manager.session_resource_operation(
+                session.session_id, expected_generation=session.lifecycle_generation
+            )
             await session_resource_operation.__aenter__()
             session_resource_operation_entered = True
-            if server.session_manager.get_session(session.session_id) is not session:
-                raise ValueError(f"Session {session.session_id} was replaced or is closing")
             set_current_session(session)
             catalog_binding = session.extensions.get("catalog")
             bind_request_snapshot = getattr(getattr(catalog_binding, "resolver", None), "bind_request_snapshot", None)

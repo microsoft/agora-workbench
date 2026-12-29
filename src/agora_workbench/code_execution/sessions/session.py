@@ -131,6 +131,7 @@ class Session(Generic[T]):
                 rather than a shared singleton.
         """
         self.session_id = session_id
+        self._lifecycle_generation = 0
         self.data = data
         self.created_at = datetime.now()
         self.last_accessed = datetime.now()
@@ -160,6 +161,11 @@ class Session(Generic[T]):
 
         # Initialize object store for asset objects
         self.object_store = ObjectStore()
+
+    @property
+    def lifecycle_generation(self) -> int:
+        """Manager-assigned generation captured at lookup; zero before a managed lookup."""
+        return self._lifecycle_generation
 
     def touch(self):
         """Update last accessed timestamp."""

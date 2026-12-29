@@ -648,6 +648,7 @@ class SessionManager:
 
             # Update access time
             session.touch()
+            session._lifecycle_generation = self._adopt_session_generation_locked(session_id)
             self.storage.store(session_id, session)
 
         return session
@@ -2466,27 +2467,36 @@ class SessionManager:
                 self._schedule_session_cleanup_after_operations(pending_cleanup)
             self._finalize_closed_session(session_id)
 
-    def session_resource_operation(self, session_id: str) -> AsyncContextManager[None]:
-        """Keep session-owned data resources alive for one admitted operation."""
+    def validate_session_generation(self, session_id: str, expected_generation: Optional[int]) -> None:
+        """Reject admission if a captured lookup no longer belongs to this lifecycle."""
         with self._session_lifecycle_lock:
-            session_generation = self._session_generations.get(session_id)
             if (
-                session_generation is None
-                and session_id not in self._closing_session_ids
-                and self.storage.retrieve(session_id) is not None
+                expected_generation is None
+                or self._session_generations.get(session_id) != expected_generation
+                or session_id in self._closing_session_ids
+                or self.storage.retrieve(session_id) is None
             ):
-                session_generation = self._adopt_session_generation_locked(session_id)
+                raise ValueError(f"Session {session_id} not found or is closing")
+
+    def session_resource_operation(
+        self, session_id: str, *, expected_generation: Optional[int] = None
+    ) -> AsyncContextManager[None]:
+        """Keep resources alive, optionally pinning a generation captured before authorization."""
+        session_generation = expected_generation
+        if session_generation is None:
+            with self._session_lifecycle_lock:
+                session_generation = self._session_generations.get(session_id)
+                if (
+                    session_generation is None
+                    and session_id not in self._closing_session_ids
+                    and self.storage.retrieve(session_id) is not None
+                ):
+                    session_generation = self._adopt_session_generation_locked(session_id)
 
         @asynccontextmanager
         async def operation() -> AsyncIterator[None]:
             with self._session_lifecycle_lock:
-                if (
-                    session_generation is None
-                    or self._session_generations.get(session_id) != session_generation
-                    or session_id in self._closing_session_ids
-                    or self.storage.retrieve(session_id) is None
-                ):
-                    raise ValueError(f"Session {session_id} not found or is closing")
+                self.validate_session_generation(session_id, session_generation)
                 event = self._session_resources_drained.get(session_id)
                 if event is None:
                     event = asyncio.Event()

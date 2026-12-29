@@ -192,7 +192,7 @@ async def test_execute_code_does_not_exit_unentered_session_resource_operation(t
         with patch_server_method(
             test_server.session_manager,
             "session_resource_operation",
-            lambda _session_id: operation,
+            lambda _session_id, **_kwargs: operation,
         ):
             result = await execute_code_tool(
                 ctx=SimpleNamespace(session_id=None),
@@ -254,7 +254,7 @@ async def test_execute_code_does_not_exit_unentered_catalog_snapshot(test_server
         with patch_server_method(
             test_server.session_manager,
             "session_resource_operation",
-            lambda _session_id: operation,
+            lambda _session_id, **_kwargs: operation,
         ):
             result = await execute_code_tool(
                 ctx=SimpleNamespace(session_id=None),
@@ -319,7 +319,7 @@ async def test_execute_code_releases_session_resources_when_catalog_snapshot_exi
                 AsyncMock(return_value=CodeExecutionResult(success=True, stdout="ok", execution_time=0.01)),
             ),
             patch_server_method(
-                test_server.session_manager, "session_resource_operation", lambda _session_id: _operation()
+                test_server.session_manager, "session_resource_operation", lambda _session_id, **_kwargs: _operation()
             ),
             patch_server_method(test_server, "_clear_auth_context", clear_auth_context),
         ):

@@ -73,6 +73,29 @@ def identity_context():
     set_current_user_identity(previous)
 
 
+@pytest.fixture(params=["reference", "copying"])
+def session_storage(request, monkeypatch):
+    if request.param == "reference":
+        return
+
+    from copy import copy
+
+    from agora_workbench.code_execution.sessions.storage import InMemoryStorage
+
+    class CopyingStorage(InMemoryStorage):
+        def store(self, session_id, session):
+            super().store(session_id, copy(session))
+
+        def retrieve(self, session_id):
+            session = super().retrieve(session_id)
+            return copy(session) if session is not None else None
+
+        def list_all(self):
+            return {key: copy(session) for key, session in super().list_all().items()}
+
+    monkeypatch.setattr("agora_workbench.code_execution.sessions.manager.InMemoryStorage", CopyingStorage)
+
+
 @pytest.mark.parametrize("event_type", ["job_finished", "code_executed", "code_failed", "batch_cancelled"])
 @pytest.mark.parametrize("request_owner", [None, "request-owner@tenant"])
 def test_server_captures_session_owner_independently_of_request_context(monkeypatch, event_type, request_owner):
@@ -636,7 +659,7 @@ async def _assert_activity_event_visibility(monkeypatch, event, *, key="job_id")
 
 @pytest.mark.parametrize("closing", [False, True])
 @pytest.mark.parametrize("outcome", ["success", "execution_failure", "http_error", "exception", "cancelled"])
-async def test_acquired_execution_activity_retains_owner_during_close(monkeypatch, closing, outcome):
+async def test_acquired_execution_activity_retains_owner_during_close(monkeypatch, closing, outcome, session_storage):
     from fastapi import HTTPException
 
     from agora_workbench.code_execution.code_execution_models import CodeExecutionResult
@@ -716,7 +739,10 @@ async def test_acquired_execution_activity_retains_owner_during_close(monkeypatc
 
 
 @pytest.mark.parametrize("explicit_session", [False, True])
-async def test_execution_binding_rejects_replacement_during_authorization(monkeypatch, explicit_session):
+@pytest.mark.parametrize("producer", ["execution", "parallel"])
+async def test_execution_binding_rejects_replacement_during_authorization(
+    monkeypatch, explicit_session, producer, session_storage
+):
     from agora_workbench.code_execution.code_execution_models import CodeExecutionResult
     from agora_workbench.code_execution.sessions import set_current_request_token
 
@@ -740,32 +766,37 @@ async def test_execution_binding_rejects_replacement_during_authorization(monkey
     session_id = manager.create_session(data={}, user_identity="owner@tenant", user_token="old-token", token_claims={})
     execution = None
     try:
-        tool = await server.mcp.get_tool("execute_test_code")
+        tool = await server.mcp.get_tool("execute_test_code" if producer == "execution" else "test_parallel_execute")
         task_context = TaskContext()
         task_context.run(set_current_user_identity, "owner@tenant")
         task_context.run(set_current_request_token, "fresh-token")
-        execution = asyncio.create_task(
-            tool.fn(
-                ctx=SimpleNamespace(session_id=None if explicit_session else session_id),
-                code="print('owner code')",
-                timeout=10,
-                execution_session_id=session_id if explicit_session else None,
-            ),
-            context=task_context,
-        )
+        arguments = {
+            "ctx": SimpleNamespace(session_id=None if explicit_session else session_id),
+            "code": "print('owner code')",
+            "timeout": 10,
+            "execution_session_id": session_id if explicit_session else None,
+        }
+        if producer == "parallel":
+            arguments.update(inputs=[{}], result_variable="", export_variable="")
+        execution = asyncio.create_task(tool.fn(**arguments), context=task_context)
         await asyncio.wait_for(started.wait(), timeout=5)
         await manager.aclose_session(session_id)
         manager.create_session(
             data={}, user_identity="replacement@tenant", user_token="new-token", token_claims={}, session_id=session_id
         )
-        replacement = manager.get_session(session_id)
         release.set()
         result = json.loads(await asyncio.wait_for(execution, timeout=5))
         execute.assert_not_awaited()
         assert result["success"] is False
-        assert manager.get_session(session_id) is replacement
-        assert len(server.activity_publisher._queue) == 1
-        await _assert_activity_event_visibility(monkeypatch, server.activity_publisher._queue[0], key="session_id")
+        replacement = manager.get_session(session_id)
+        assert replacement.user_identity == "replacement@tenant"
+        assert replacement.user_token == "new-token"
+        if producer == "execution":
+            assert len(server.activity_publisher._queue) == 1
+            await _assert_activity_event_visibility(monkeypatch, server.activity_publisher._queue[0], key="session_id")
+        else:
+            assert not server.activity_publisher._queue
+            assert not server._parallel_jobs
     finally:
         release.set()
         if execution is not None:
@@ -775,7 +806,9 @@ async def test_execution_binding_rejects_replacement_during_authorization(monkey
 
 @pytest.mark.parametrize("transition", ["unchanged", "closed", "reused"])
 @pytest.mark.parametrize("outcome", ["success", "kernel_failure", "cancelled"])
-async def test_streamed_transfer_binds_owner_and_never_imports_into_replacement(monkeypatch, transition, outcome):
+async def test_streamed_transfer_binds_owner_and_never_imports_into_replacement(
+    monkeypatch, transition, outcome, session_storage
+):
     import base64
     import hashlib
 
@@ -889,7 +922,9 @@ async def test_streamed_transfer_binds_owner_and_never_imports_into_replacement(
 
 @pytest.mark.parametrize("transition", ["unchanged", "closed", "reused"])
 @pytest.mark.parametrize("outcome", ["success", "execution_failure", "capture_error", "cancelled"])
-async def test_parallel_activity_retains_owner_while_waiting_to_publish(monkeypatch, transition, outcome):
+async def test_parallel_activity_retains_owner_while_waiting_to_publish(
+    monkeypatch, transition, outcome, session_storage
+):
     waiting = asyncio.Event()
 
     class ObservedLock(asyncio.Lock):
@@ -997,7 +1032,9 @@ async def test_parallel_activity_retains_owner_while_waiting_to_publish(monkeypa
 
 @pytest.mark.parametrize("transition", ["closed", "reused"])
 @pytest.mark.parametrize("cancelled", [False, True])
-async def test_queued_parallel_activity_keeps_owner_without_executing_replacement(monkeypatch, transition, cancelled):
+async def test_queued_parallel_activity_keeps_owner_without_executing_replacement(
+    monkeypatch, transition, cancelled, session_storage
+):
     from agora_workbench.code_execution.code_execution_models import CodeExecutionResult
 
     waiting = asyncio.Event()
