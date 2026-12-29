@@ -2000,6 +2000,7 @@ class CodeExecutionServer(BaseMCPServer):
             except Exception as e:
                 return _json.dumps({"success": False, "error": f"Session error: {e}"}, indent=2)
 
+            publish_activity = server.activity_publisher.bind_session(session)
             effective_name = name or data_ref
             # For path-based destinations (blob/local), use path if provided
             logical_name = path or effective_name
@@ -2183,7 +2184,7 @@ class CodeExecutionServer(BaseMCPServer):
                 # Activity event types: server destinations → object_sent,
                 # file destinations → artifact_published.
                 event_type = "object_sent" if is_server_destination else "artifact_published"
-                server.activity_publisher.publish_nowait(
+                publish_activity(
                     {
                         "type": event_type,
                         "description": f"send '{data_ref}' → {to}",
@@ -2212,7 +2213,7 @@ class CodeExecutionServer(BaseMCPServer):
             except _ObjectTransferError as exc:
                 error_payload = exc.to_payload()
                 LOGGER.error("send tool failed: %s", error_payload["error"])
-                server.activity_publisher.publish_nowait(
+                publish_activity(
                     {
                         **error_payload,
                         "type": "object_sent",
@@ -2228,7 +2229,7 @@ class CodeExecutionServer(BaseMCPServer):
                 safe_error = f"{type(exc).__name__}: {safe_artifact_reference(str(exc))}"
                 LOGGER.error("send tool failed: %s", safe_error)
                 event_type = "object_sent" if is_server_destination else "artifact_published"
-                server.activity_publisher.publish_nowait(
+                publish_activity(
                     {
                         "type": event_type,
                         "description": f"send '{data_ref}' → {to} failed: {type(exc).__name__}",

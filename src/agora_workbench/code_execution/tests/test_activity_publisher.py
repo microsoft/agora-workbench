@@ -519,6 +519,104 @@ def test_bound_session_publication_ignores_event_identity_metadata():
     assert publisher._queue[0]["user_identity"] == "verified-owner@tenant"
 
 
+@pytest.mark.parametrize("transition", ["unchanged", "closed", "reused"])
+@pytest.mark.parametrize("outcome", ["success", "error", "transfer_error"])
+async def test_send_activity_retains_authorized_owner_during_publisher_await(monkeypatch, transition, outcome):
+    import activity_ui.auth as ui_auth
+    from activity_ui.server import create_app
+
+    from agora_workbench.code_execution.data_access.publishers import AssetPublisher, ObjectTransferError
+
+    publishing = asyncio.Event()
+    release = asyncio.Event()
+    captured = []
+
+    class PausingPublisher(AssetPublisher):
+        @property
+        def destination_name(self):
+            return "delayed"
+
+        def can_handle(self, destination):
+            return destination == "delayed"
+
+        async def publish(self, local_path, name, session_id):
+            captured.append(local_path.read_text())
+            publishing.set()
+            await release.wait()
+            if outcome == "error":
+                raise RuntimeError("Publication unavailable")
+            if outcome == "transfer_error":
+                raise ObjectTransferError("peer", 503, {"success": False, "error": "Publication unavailable"})
+            return "https://outputs.example/original-report.txt"
+
+    monkeypatch.setenv("ACTIVITY_UI_URL", "http://activity-ui")
+    server = CodeExecutionServer(
+        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
+        auth_config=create_noop_auth_config(default_user_id="owner", default_tenant_id="tenant"),
+        publishers=[PausingPublisher()],
+    )
+    manager = server.session_manager
+    session_id = manager.create_session(
+        data={},
+        user_identity="owner@tenant",
+        user_token="owner-token",
+        token_claims={"oid": "owner", "tid": "tenant", "exp": time.time() + 300},
+    )
+    artifact = manager._get_outputs_dir(session_id) / "report.txt"
+    artifact.write_text("original owner's artifact")
+    manager._register_artifacts_from_diff(session_id, {}, manager._snapshot_outputs_dir(session_id))
+    sending = None
+    try:
+        tool = await server.mcp.get_tool("test_send")
+        sending = asyncio.create_task(
+            tool.fn(ctx=SimpleNamespace(session_id=session_id), data_ref="report.txt", to="delayed"),
+            context=TaskContext(),
+        )
+        await asyncio.wait_for(publishing.wait(), timeout=5)
+        if transition != "unchanged":
+            await manager.aclose_session(session_id)
+            with pytest.raises(ValueError):
+                manager.get_session(session_id)
+        if transition == "reused":
+            manager.create_session(
+                data={},
+                user_identity="replacement@tenant",
+                user_token="new-token",
+                token_claims={},
+                session_id=session_id,
+            )
+        release.set()
+        result = json.loads(await asyncio.wait_for(sending, timeout=5))
+
+        assert captured == ["original owner's artifact"]
+        assert result["success"] is (outcome == "success")
+        assert len(server.activity_publisher._queue) == 1
+        event = server.activity_publisher._queue[0]
+        assert event["success"] is (outcome == "success")
+        assert event["session_id"] == session_id
+        if outcome == "success":
+            assert event["remote_uri"] == result["remote_uri"]
+        else:
+            assert event["error"] == result["error"]
+
+        monkeypatch.setattr(ui_auth, "_validator", MagicMock(validate=AsyncMock(return_value={})))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://ui") as ui:
+            ingested = await ui.post("/events", json=event, headers={"Authorization": "Bearer writer-token"})
+            assert ingested.status_code == 200
+            visible_transfers = {}
+            for reader in ["owner@tenant", "replacement@tenant"]:
+                token = ui_auth.mint_stream_token("reader", user_identity=reader)
+                feed = await ui.get("/events/recent", params={"token": token})
+                assert feed.status_code == 200
+                visible_transfers[reader] = [entry["transfer_id"] for entry in feed.json()]
+            assert visible_transfers == {"owner@tenant": [event["transfer_id"]], "replacement@tenant": []}
+    finally:
+        release.set()
+        if sending is not None:
+            await asyncio.gather(sending, return_exceptions=True)
+        await manager.aclose_session(session_id)
+
+
 @pytest.mark.parametrize("context_identity", [None, "stale-context@tenant"])
 @pytest.mark.parametrize("outcome", ["missing_batch", "access_denied", "cancellation_failed", "cancelled"])
 async def test_cancellation_activity_is_visible_only_to_its_trusted_owner(monkeypatch, context_identity, outcome):

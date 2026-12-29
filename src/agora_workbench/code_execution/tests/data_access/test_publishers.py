@@ -678,7 +678,7 @@ class TestSendTool:
             set_current_token_claims(None)
 
         assert result["remote_uri"] == "https://account.blob.core.windows.net/container/result.csv"
-        event = server.activity_publisher.publish_nowait.call_args.args[0]
+        event = server.activity_publisher.bind_session.return_value.call_args.args[0]
         assert event["remote_uri"] == result["remote_uri"]
         assert "DO_NOT_DISCLOSE" not in json.dumps(event)
 
@@ -735,7 +735,7 @@ class TestSendTool:
             set_current_request_token(None)
             set_current_token_claims(None)
 
-        event = server.activity_publisher.publish_nowait.call_args.args[0]
+        event = server.activity_publisher.bind_session.return_value.call_args.args[0]
         serialized = json.dumps({"result": result, "event": event, "logs": caplog.text})
         assert secret not in serialized
         assert "sig=" not in serialized
@@ -825,7 +825,7 @@ class TestSendTool:
             "error_code": "SESSION_NOT_FOUND",
             "status_code": 404,
         }
-        event = server.activity_publisher.publish_nowait.call_args.args[0]
+        event = server.activity_publisher.bind_session.return_value.call_args.args[0]
         serialized = json.dumps({"result": result, "event": event, "logs": caplog.text})
         assert secret not in serialized
         assert "sig=" not in serialized

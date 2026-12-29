@@ -107,6 +107,9 @@ Failed batch cancellations use caller ownership until the batch's parent session
 has been authorized; later failures retain that verified session's ownership.
 That ownership is captured before cancellation awaits cleanup, including when
 the parent session is closed or its ID is reused during cancellation.
+Send activity also captures the authorized session's ownership before awaiting
+artifact materialization or publication, retaining it through session teardown
+or reuse on both success and failure.
 Terminal background-job activity uses the job's retained owner snapshot, so
 session teardown or reuse of its ID does not change the terminal event's owner.
 Background-job trace reads are restricted to the job's original live kernel
