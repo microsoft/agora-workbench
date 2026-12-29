@@ -1,6 +1,7 @@
 """Tests for code validation / filesystem screening in CodeExecutionServer."""
 
 import ast
+import os
 from unittest.mock import AsyncMock
 
 import pytest
@@ -142,6 +143,50 @@ class TestBlockedOSProcessCalls:
         ],
     )
     def test_aliases_and_native_modules_rejected(self, server, code):
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "receiver",
+        [
+            "os if condition else workflow",
+            "workflow if condition else os",
+            "os or workflow",
+            "operations := os",
+            "glob.os",
+            "pathlib.os",
+        ],
+    )
+    def test_module_receiver_expressions_rejected(self, server, receiver):
+        code = f"import os, glob, pathlib\n({receiver}).popen('example')"
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "receiver",
+        [
+            "workflow if condition else other",
+            "workflow or other",
+            "operations := workflow",
+            "library.os",
+            "os if condition else workflow",
+        ],
+    )
+    def test_unrelated_receiver_expressions_remain_allowed(self, server, receiver):
+        code = f"import library\nimport library as os\n({receiver}).popen('example')"
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX wildcard exports")
+    @pytest.mark.parametrize("module, name", [("os", "startfile"), ("posix", "spawnv"), ("posix", "spawnve")])
+    def test_wildcard_import_preserves_nonexported_helpers(self, server, module, name):
+        code = f"def {name}(value):\n    return value\nfrom {module} import *\n{name}(1)"
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize("name", ["system", "spawnv"])
+    def test_os_wildcard_import_shadows_exported_helpers(self, server, name):
+        code = f"def {name}(value):\n    return value\nfrom os import *\n{name}(1)"
         ok, message = server.validate_code(code)
         assert ok is False
         assert "not allowed" in message.lower()

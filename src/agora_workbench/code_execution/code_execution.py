@@ -116,8 +116,9 @@ _NATIVE_BLOCKED_FS_CALLS = (
     _OS_BLOCKED_FS_CALLS - _OS_BLOCKED_PROCESS_CALLS - {"walk", "fwalk", "removedirs", "renames"}
 ) | {"execv", "execve", "fork", "forkpty", "posix_spawn", "posix_spawnp", "spawnv", "spawnve", "startfile", "system"}
 _FS_WILDCARD_BINDINGS: dict[str, set[str]] = {
-    "os": {name for name in _OS_BLOCKED_FS_CALLS if not name.startswith("_")},
-    "posix": _NATIVE_BLOCKED_FS_CALLS - {"startfile"},
+    # Kernels run locally; only actual exports can shadow same-cell helpers.
+    "os": _OS_BLOCKED_FS_CALLS.intersection(os.__all__),
+    "posix": _NATIVE_BLOCKED_FS_CALLS - {"startfile", "spawnv", "spawnve"},
     "nt": _NATIVE_BLOCKED_FS_CALLS - {"fchdir", "fork", "forkpty", "posix_spawn", "posix_spawnp"},
     "glob": _GLOB_BLOCKED_FS_CALLS,
     "pathlib": set(_DANGEROUS_CONSTRUCTORS),
@@ -701,19 +702,14 @@ def _is_safe_imported_module_call(
     """Return True when an attribute call is safe (receiver does not trace back to a dangerous module).
 
     Only returns False when the receiver can be traced back to os, glob, or
-    pathlib — either via import aliases or via variable assignments
-    (e.g. ``p = Path(...)``).  Calls on unknown variables (e.g.
+    pathlib — via import aliases, variable assignments, or receiver expressions
+    (e.g. ``Path(...).iterdir()``).  Calls on unknown variables (e.g.
     ``df.rename()``, ``network.remove()``) are assumed safe.
     """
     if not func_name or not isinstance(node.func, ast.Attribute):
         return False
-    if not isinstance(node.func.value, ast.Name):
-        return True
-
-    base_name = node.func.value.id
-
-    # Check taint: did this variable trace back to a dangerous library?
-    taint_sources = tainted_vars.get(base_name)
+    # Check taint: does this receiver trace back to a dangerous library?
+    taint_sources = _resolve_rhs_sources(node.func.value, tainted_vars)
     if taint_sources:
         taint_families = {source.split(".")[0] for source in taint_sources}
         if "os" in taint_families and func_name in _OS_BLOCKED_FS_CALLS:
@@ -723,6 +719,10 @@ def _is_safe_imported_module_call(
         if "pathlib" in taint_families and func_name in _PATHLIB_BLOCKED_FS_CALLS:
             return False
         return True
+
+    if not isinstance(node.func.value, ast.Name):
+        return True
+    base_name = node.func.value.id
 
     # Check import aliases
     canonical_modules = module_aliases.get(base_name)
