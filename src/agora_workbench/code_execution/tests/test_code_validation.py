@@ -192,6 +192,33 @@ class TestBlockedOSProcessCalls:
         assert "not allowed" in message.lower()
 
     @pytest.mark.parametrize(
+        "definition",
+        [
+            "def popen(value):\n    return value",
+            "async def popen(value):\n    return value",
+            "popen = lambda value: value",
+            "popen: object = lambda value: value",
+            "def popen(value):\n    return popen(value - 1) if value else value",
+        ],
+    )
+    def test_unconditional_helper_supersedes_earlier_wildcard(self, server, definition):
+        assert server.validate_code(f"from os import *\n{definition}\npopen(1)") == (True, None)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "from os import *\nif enabled:\n    def popen(value):\n        return value\npopen(1)",
+            "from os import *\ndef popen(value):\n    return value\nfrom os import *\npopen(1)",
+            "from os import *\ndef popen(value):\n    return value\npopen = unknown\npopen(1)",
+            "from os import *\ndef popen(value=popen(1)):\n    return value\npopen(1)",
+        ],
+    )
+    def test_wildcard_helper_override_must_be_proven(self, server, code):
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
         "code",
         [
             "import os\nvalue = os.getenv('WORKBENCH_TEST')",
@@ -648,10 +675,10 @@ collect({'cost': 1})
         resolve = code_execution._resolve_rhs_sources
         resolutions = 0
 
-        def counted_resolve(node, tainted):
+        def counted_resolve(node, tainted, *args):
             nonlocal resolutions
             resolutions += 1
-            return resolve(node, tainted)
+            return resolve(node, tainted, *args)
 
         monkeypatch.setattr(code_execution, "_resolve_rhs_sources", counted_resolve)
         ok, msg = server.validate_code(code)
@@ -668,6 +695,9 @@ collect({'cost': 1})
     @pytest.mark.parametrize(
         "code",
         [
+            "import os\nos.linesep.replace('a', 'b')",
+            "import os as source\nsource.sep.replace('a', 'b')",
+            "import os\nsource = os\nsource.linesep.replace('a', 'b')",
             "import os\nfor key in os.environ:\n    print(key.replace('_', '-'))",
             "import os\nnames = [key.replace('_', '-') for key in os.environ]",
             "import os\ndef f(name=os.sep):\n    return name.replace('a', 'b')",
@@ -703,16 +733,31 @@ collect({'cost': 1})
         resolve = code_execution._resolve_rhs_sources
         resolutions = 0
 
-        def counted_resolve(node, tainted):
+        def counted_resolve(node, tainted, *args):
             nonlocal resolutions
             resolutions += 1
-            return resolve(node, tainted)
+            return resolve(node, tainted, *args)
 
         monkeypatch.setattr(code_execution, "_resolve_rhs_sources", counted_resolve)
         ok, msg = server.validate_code(code)
         assert ok is False
         assert "not allowed" in msg.lower()
         assert resolutions <= 24 * (length + 1)
+
+    @pytest.mark.parametrize("call, budget", [("upper()", 0), ("replace('a', 'b')", 8)])
+    def test_receiver_chain_resolution_work_is_bounded(self, server, monkeypatch, call, budget):
+        length = 64
+        resolve = code_execution._resolve_rhs_sources
+        resolutions = 0
+
+        def counted_resolve(node, tainted, *args):
+            nonlocal resolutions
+            resolutions += 1
+            return resolve(node, tainted, *args)
+
+        monkeypatch.setattr(code_execution, "_resolve_rhs_sources", counted_resolve)
+        assert server.validate_code("value" + f".{call}" * length) == (True, None)
+        assert resolutions <= budget * (length + 1)
 
     @pytest.mark.parametrize("assigned_lambda", [False, True])
     @pytest.mark.parametrize("preceding", [False, True])
