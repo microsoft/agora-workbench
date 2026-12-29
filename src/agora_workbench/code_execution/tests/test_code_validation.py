@@ -113,6 +113,64 @@ class TestBlockedModules:
 
 
 # =====================================================================
+# Compound call targets
+# =====================================================================
+
+
+class TestCompoundCallTargets:
+    @pytest.mark.parametrize("selector", ["{} if enabled else helper", "{} or helper", "chosen := {}"])
+    @pytest.mark.parametrize(
+        "target, policy, blocked_name",
+        [
+            ("eval", None, None),
+            ("compile", None, None),
+            ("open", "_BLOCKED_FS_CALLS", "open"),
+            ("provider.open", "_BLOCKED_FS_CALLS", "open"),
+            ("'abc'.replace", "_BLOCKED_DANGEROUS_CALLS", "replace"),
+        ],
+    )
+    def test_explicit_prohibitions_match_direct_calls(self, server, selector, target, policy, blocked_name):
+        if policy:
+            setattr(server, policy, getattr(server, policy) | {blocked_name})
+        assert server.validate_code(f"{target}('example')")[0] is False
+        ok, message = server.validate_code(f"({selector.format(target)})('example')")
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "def walk(value):\n    return value\n(walk if enabled else helper)(1)",
+            "('abc'.replace if enabled else helper)('a', 'b')",
+            "(helper if eval else other)(1)",
+            "((lambda: eval) if enabled else helper)()",
+            "(factory(eval) if enabled else helper)()",
+            "import re\n(re.compile if enabled else helper)('example')",
+            "import re\n(chosen := re.compile)('example')",
+        ],
+    )
+    def test_supported_compound_targets_remain_allowed(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize("blocked", [False, True])
+    def test_compound_target_analysis_is_bounded(self, server, monkeypatch, blocked):
+        length = 128
+        names = [f"helper{i}" for i in range(length)] + (["eval"] if blocked else [])
+        resolve = code_execution._resolve_rhs_sources
+        resolutions = 0
+
+        def counted_resolve(node, tainted, *args):
+            nonlocal resolutions
+            resolutions += 1
+            return resolve(node, tainted, *args)
+
+        monkeypatch.setattr(code_execution, "_resolve_rhs_sources", counted_resolve)
+        ok, message = server.validate_code("(" + " or ".join(names) + ")('example')")
+        assert ok is not blocked, message
+        assert resolutions <= 4 * (length + 1)
+
+
+# =====================================================================
 # Blocked OS process calls
 # =====================================================================
 

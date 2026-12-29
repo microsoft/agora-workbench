@@ -344,6 +344,7 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
     blocked_calls = server._BLOCKED_FS_CALLS
     blocked_dangerous_calls = getattr(server, "_BLOCKED_DANGEROUS_CALLS", set())
     screened_calls = blocked_calls | blocked_dangerous_calls
+    blocked_direct_calls = (blocked_calls - _BLOCKED_FS_CALLS) | blocked_dangerous_calls
     blocked_modules = server._BLOCKED_MODULES
     allowed_prefixes = server._ALLOWED_PATH_PREFIXES
 
@@ -367,8 +368,8 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
     tainted_vars = _build_taint_set(tree, module_aliases)
     local_helper_calls = _local_helper_call_ids(tree)
     receiver_source_cache: dict[ast.AST, set[str]] = {}
-    regex_compile_calls = (
-        _stdlib_regex_compile_call_ids(tree, module_aliases)
+    regex_compile_targets = (
+        _stdlib_regex_compile_target_ids(tree, module_aliases)
         if blocked_dangerous_calls is _BLOCKED_DANGEROUS_CALLS and "compile" not in blocked_calls
         else set()
     )
@@ -451,7 +452,9 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
             func_names = (
                 {node.func.id}
                 if local_helper and isinstance(node.func, ast.Name)
-                else _resolve_call_names(node, tainted_vars, blocked_dangerous_calls, receiver_source_cache)
+                else _resolve_call_names(
+                    node, tainted_vars, blocked_direct_calls, receiver_source_cache, regex_compile_targets
+                )
             )
             if isinstance(node.func, ast.Name):
                 bare_name = node.func.id
@@ -461,7 +464,7 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
                 if local_helper:
                     func_names -= _BLOCKED_FS_CALLS - blocked_dangerous_calls
             for func_name in sorted(func_names & screened_calls):
-                if func_name == "compile" and id(node) in regex_compile_calls:
+                if func_name == "compile" and id(node.func) in regex_compile_targets:
                     continue
                 # Receiver exemptions never override custom or explicitly dangerous rules.
                 if (
@@ -531,8 +534,9 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
 def _resolve_call_names(
     node: ast.Call,
     tainted_vars: dict[str, set[str]],
-    blocked_dangerous_calls: set[str],
+    blocked_direct_calls: set[str],
     receiver_source_cache: dict[ast.AST, set[str]],
+    regex_compile_targets: set[int],
 ) -> set[str]:
     """Resolve callable names without applying another family's filesystem blocks."""
     func = node.func
@@ -543,23 +547,50 @@ def _resolve_call_names(
         if isinstance(func, ast.Name)
         else _resolve_receiver_sources(func, tainted_vars, receiver_source_cache)
     )
+    names = (
+        set()
+        if isinstance(func, ast.Name)
+        else _compound_explicit_call_names(func, blocked_direct_calls, regex_compile_targets)
+    )
     if sources:
-        names = set()
         for source in sources:
             family = source.split(".")[0]
             name = source.rsplit(".", 1)[-1]
             if (
                 name not in _BLOCKED_FS_CALLS
-                or name in blocked_dangerous_calls
+                or name in blocked_direct_calls
                 or name in _BLOCKED_FS_CALLS_BY_FAMILY.get(family, set())
             ):
                 names.add(name)
         return names
-    return {func.id} if isinstance(func, ast.Name) else set()
+    return {func.id} if isinstance(func, ast.Name) else names
 
 
-def _stdlib_regex_compile_call_ids(tree: ast.Module, module_aliases: dict[str, set[str]]) -> set[int]:
-    """Recognize regex compilation after a same-cell, module-body import.
+def _compound_explicit_call_names(
+    func: ast.expr, blocked_direct_calls: set[str], regex_compile_targets: set[int]
+) -> set[str]:
+    """Apply explicit direct-call rules to selector operands, not conditions or evaluated code."""
+    pending = [func]
+    names = set()
+    while pending:
+        target = pending.pop()
+        if isinstance(target, ast.Name):
+            if target.id in blocked_direct_calls:
+                names.add(target.id)
+        elif isinstance(target, ast.Attribute):
+            if target.attr in blocked_direct_calls and id(target) not in regex_compile_targets:
+                names.add(target.attr)
+        elif isinstance(target, ast.IfExp):
+            pending.extend((target.body, target.orelse))
+        elif isinstance(target, ast.BoolOp):
+            pending.extend(target.values)
+        elif isinstance(target, ast.NamedExpr):
+            pending.append(target.value)
+    return names
+
+
+def _stdlib_regex_compile_target_ids(tree: ast.Module, module_aliases: dict[str, set[str]]) -> set[int]:
+    """Recognize regex compile targets after a same-cell, module-body import.
 
     Persistent bindings cannot establish provenance for this exception.
     Only the unchanged default metaprogramming policy uses this narrow exception.
@@ -602,12 +633,11 @@ def _stdlib_regex_compile_call_ids(tree: ast.Module, module_aliases: dict[str, s
     return {
         id(node)
         for node in nodes
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "compile"
-        and isinstance(node.func.value, ast.Name)
-        and node.func.value.id in regex_names
-        and regex_imports[node.func.value.id] < (node.lineno, node.col_offset)
+        if isinstance(node, ast.Attribute)
+        and node.attr == "compile"
+        and isinstance(node.value, ast.Name)
+        and node.value.id in regex_names
+        and regex_imports[node.value.id] < (node.lineno, node.col_offset)
     }
 
 
