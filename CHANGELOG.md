@@ -10,6 +10,12 @@ changes that require action from existing users. Each entry there states who is 
 
 ## [Unreleased]
 
+### Changed
+
+- Kernel execution avoids recording cell history across supported execution
+  modes while retaining in-session state and expression results
+  ([#453](https://github.com/microsoft/agora-workbench/pull/453)).
+
 ## [0.4.5] - 2026-11-10
 
 ### Added
