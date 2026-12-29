@@ -1,8 +1,11 @@
 """Tests for code validation / filesystem screening in CodeExecutionServer."""
 
 import ast
+import asyncio
 import shutil
 import sys
+import threading
+from contextvars import ContextVar
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -49,6 +52,16 @@ class TestBasicValidation:
         ok, msg = server.validate_code('print("hello")')
         assert ok is True
         assert msg is None
+
+    def test_deep_valid_expression_accepted(self, server):
+        code = "value = " + " - ".join(["1"] * 600)
+        assert server.validate_code(code) == (True, None)
+
+    def test_deep_expression_preserves_policy_screening(self, server):
+        code = "value = " + " - ".join(["1"] * 599 + ["'/etc/data.csv'"])
+        ok, msg = server.validate_code(code)
+        assert ok is False
+        assert "outside the allowed" in msg
 
     def test_syntax_error_rejected(self, server):
         ok, msg = server.validate_code("print('unclosed string")
@@ -128,6 +141,54 @@ class TestBasicValidation:
             assert result.success is False
             assert "valid Python" in result.error
 
+        execute.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        "executor,kernel_executor,kwargs",
+        [
+            pytest.param("_execute_code", "execute_code_for_session", {}, id="foreground"),
+            pytest.param("_execute_code_background", "start_background_execution_for_session", {}, id="background"),
+            pytest.param(
+                "_execute_code_with_promotion",
+                "start_promoted_execution_for_session",
+                {"promotion_threshold_s": 1.0},
+                id="promotion",
+            ),
+        ],
+    )
+    async def test_validation_does_not_block_event_loop(self, server, monkeypatch, executor, kernel_executor, kwargs):
+        started = threading.Event()
+        release = threading.Event()
+        request_context = ContextVar("validation_request_context")
+        request_context.set("request")
+        execute = AsyncMock()
+        monkeypatch.setattr(server.session_manager, kernel_executor, execute)
+
+        def validate(code):
+            assert request_context.get() == "request"
+            started.set()
+            release.wait(timeout=5)
+            return False, "validation rejected"
+
+        monkeypatch.setattr(server, "validate_code", validate)
+
+        async def submit():
+            if executor == "_execute_code_background":
+                with pytest.raises(ValueError, match="validation rejected"):
+                    await server._execute_code_background("pass", timeout=10)
+            else:
+                result = await getattr(server, executor)("pass", timeout=10, **kwargs)
+                assert result.success is False
+                assert result.error == "validation rejected"
+
+        task = asyncio.create_task(submit())
+        try:
+            assert await asyncio.wait_for(asyncio.to_thread(started.wait, 5), timeout=6)
+            assert not task.done(), "The event loop was blocked until validation returned"
+            execute.assert_not_awaited()
+        finally:
+            release.set()
+            await task
         execute.assert_not_awaited()
 
 

@@ -18,50 +18,91 @@ def _parse_and_compile(code):
 
 
 def _encode_tree(value):
-    if isinstance(value, ast.AST):
-        return {
-            "node": type(value).__name__,
-            "base": "stmt" if isinstance(value, ast.stmt) else "expr" if isinstance(value, ast.expr) else "AST",
-            "fields": {name: _encode_tree(field) for name, field in ast.iter_fields(value)},
-            "attributes": {name: getattr(value, name) for name in value._attributes if hasattr(value, name)},
-        }
-    if isinstance(value, list):
-        return [_encode_tree(item) for item in value]
-    if isinstance(value, bytes):
-        return {"bytes": value.hex()}
-    if isinstance(value, complex):
-        return {"complex": [value.real, value.imag]}
-    if value is Ellipsis:
-        return {"ellipsis": True}
-    return value
+    """Keep JSON nesting independent of AST depth using a flat reference table."""
+    records = []
+    indices = {}
+    pending = []
+
+    def encode(item):
+        if isinstance(item, (ast.AST, list)):
+            key = id(item)
+            if key not in indices:
+                indices[key] = len(records)
+                records.append(None)
+                pending.append(item)
+            return {"ref": indices[key]}
+        if isinstance(item, bytes):
+            return {"bytes": item.hex()}
+        if isinstance(item, complex):
+            return {"complex": [item.real, item.imag]}
+        if item is Ellipsis:
+            return {"ellipsis": True}
+        return item
+
+    root = encode(value)
+    while pending:
+        item = pending.pop()
+        if isinstance(item, ast.AST):
+            record = {
+                "node": type(item).__name__,
+                "base": "stmt" if isinstance(item, ast.stmt) else "expr" if isinstance(item, ast.expr) else "AST",
+                "fields": {name: encode(field) for name, field in ast.iter_fields(item)},
+                "attributes": {name: getattr(item, name) for name in item._attributes if hasattr(item, name)},
+            }
+        else:
+            record = {"items": [encode(element) for element in item]}
+        records[indices[id(item)]] = record
+    return {"root": root, "nodes": records}
 
 
 def _decode_tree(value):
-    if isinstance(value, list):
-        return [_decode_tree(item) for item in value]
-    if not isinstance(value, dict):
-        return value
-    if "bytes" in value:
-        return bytes.fromhex(value["bytes"])
-    if "complex" in value:
-        return complex(*value["complex"])
-    if "ellipsis" in value:
-        return Ellipsis
+    """Rebuild children before parents without recursive Python calls."""
+    decoded = {}
 
-    fields = {name: _decode_tree(field) for name, field in value["fields"].items()}
-    if value["node"] == "arguments":
-        fields.setdefault("posonlyargs", [])
-    node_type = getattr(ast, value["node"], None)
-    if node_type is None:
-        # New grammar nodes still expose all children to the policy walker.
-        node_type = type(value["node"], (getattr(ast, value["base"]),), {"_fields": tuple(fields)})
-    node = node_type(**fields)
-    if type(node).__name__ == value["node"]:
-        # Include newer fields on existing node types (e.g. type_params).
-        node._fields = tuple(fields)
-    for name, attribute in value["attributes"].items():
-        setattr(node, name, attribute)
-    return node
+    def decode(item):
+        if not isinstance(item, dict):
+            return item
+        if "ref" in item:
+            return decoded[item["ref"]]
+        if "bytes" in item:
+            return bytes.fromhex(item["bytes"])
+        if "complex" in item:
+            return complex(*item["complex"])
+        if "ellipsis" in item:
+            return Ellipsis
+        raise ValueError("Invalid syntax-validation value")
+
+    root = value["root"]
+    pending = [(root["ref"], False)] if isinstance(root, dict) and "ref" in root else []
+    while pending:
+        index, ready = pending.pop()
+        if index in decoded:
+            continue
+        record = value["nodes"][index]
+        if not ready:
+            pending.append((index, True))
+            children = record["items"] if "items" in record else record["fields"].values()
+            pending.extend((child["ref"], False) for child in children if isinstance(child, dict) and "ref" in child)
+            continue
+        if "items" in record:
+            decoded[index] = [decode(item) for item in record["items"]]
+            continue
+
+        fields = {name: decode(field) for name, field in record["fields"].items()}
+        if record["node"] == "arguments":
+            fields.setdefault("posonlyargs", [])
+        node_type = getattr(ast, record["node"], None)
+        if node_type is None:
+            # New grammar nodes still expose all children to the policy walker.
+            node_type = type(record["node"], (getattr(ast, record["base"]),), {"_fields": tuple(fields)})
+        node = node_type(**fields)
+        if type(node).__name__ == record["node"]:
+            # Include newer fields on existing node types (e.g. type_params).
+            node._fields = tuple(fields)
+        for name, attribute in record["attributes"].items():
+            setattr(node, name, attribute)
+        decoded[index] = node
+    return decode(root)
 
 
 def parse_code(code: str, python_executable=None) -> ast.Module:

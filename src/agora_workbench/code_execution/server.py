@@ -697,7 +697,8 @@ class CodeExecutionServer(BaseMCPServer):
         in `execution_defaults.validate_code`, which expects `self` as its first
         argument.
 
-        Override to adjust behavior.
+        Override to adjust behavior. Async execution handlers invoke this
+        synchronous hook in a worker thread with the request context copied.
         """
         return execution_defaults.validate_code(self, code)
 
@@ -1341,7 +1342,7 @@ class CodeExecutionServer(BaseMCPServer):
             CodeExecutionResult with stdout, stderr, return value, etc.
         """
         # Validate code
-        is_valid, error_msg = self.validate_code(code)
+        is_valid, error_msg = await asyncio.to_thread(self.validate_code, code)
         if not is_valid:
             return CodeExecutionResult(success=False, error=error_msg)
 
@@ -1386,7 +1387,7 @@ class CodeExecutionServer(BaseMCPServer):
         Returns:
             Dict with job_id/status/session_id
         """
-        is_valid, error_msg = self.validate_code(code)
+        is_valid, error_msg = await asyncio.to_thread(self.validate_code, code)
         if not is_valid:
             raise ValueError(error_msg)
 
@@ -1409,7 +1410,7 @@ class CodeExecutionServer(BaseMCPServer):
             dict (job handle with ``promoted=True``) when promoted to background.
         """
         # Validate and preprocess, matching the sync/background paths
-        is_valid, error_msg = self.validate_code(code)
+        is_valid, error_msg = await asyncio.to_thread(self.validate_code, code)
         if not is_valid:
             return CodeExecutionResult(success=False, error=error_msg)
 
