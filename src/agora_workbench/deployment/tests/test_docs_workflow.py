@@ -55,6 +55,53 @@ def test_missing_mike_fails_in_ci_but_skips_locally(monkeypatch, ci):
         _require_mike()
 
 
+@pytest.mark.parametrize(
+    ("event_name", "changed_path", "run_tests"),
+    [
+        ("pull_request", ".github/workflows/docs.yml", True),
+        ("pull_request", ".github/workflows/tests.yaml", True),
+        ("pull_request", "src/example.py", True),
+        ("pull_request", "docs/guide.md", False),
+        ("pull_request", ".github/workflows/docs.yml.bak", False),
+        ("workflow_dispatch", "docs/guide.md", True),
+    ],
+)
+def test_ci_change_detection_runs_docs_workflow_regressions(tmp_path, event_name, changed_path, run_tests):
+    source = tmp_path / "source"
+    source.mkdir()
+    remote = tmp_path / "remote.git"
+    _git(tmp_path, "init", "--bare", "--template=", str(remote))
+    _git(source, "init", "--initial-branch=main", "--template=")
+    _git(source, "config", "user.name", "Documentation test")
+    _git(source, "config", "user.email", "docs@example.com")
+    _git(source, "remote", "add", "origin", str(remote))
+    changed = source / changed_path
+    changed.parent.mkdir(parents=True, exist_ok=True)
+    changed.write_text("before\n")
+    _git(source, "add", ".")
+    _git(source, "commit", "-m", "Base")
+    _git(source, "push", "origin", "main")
+    _git(source, "switch", "-c", "topic")
+    changed.write_text("after\n")
+    _git(source, "add", ".")
+    _git(source, "commit", "-m", "Change one file")
+
+    tests_workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/tests.yaml").read_text())
+    script = _step(tests_workflow, "changes", "Detect changes")["run"]
+    script = script.replace("${{ github.event_name }}", event_name).replace("${{ github.base_ref }}", "main")
+    output = tmp_path / "outputs"
+    result = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", script],
+        cwd=source,
+        env=os.environ | GIT_ENV | {"GITHUB_OUTPUT": str(output)},
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+    assert output.read_text().strip() == f"tests={str(run_tests).lower()}"
+
+
 def test_ref_controlled_build_has_no_publishing_authority(workflow):
     jobs = workflow["jobs"]
     assert workflow["permissions"] == {"contents": "read"}
