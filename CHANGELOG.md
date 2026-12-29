@@ -10,6 +10,13 @@ changes that require action from existing users. Each entry there states who is 
 
 ## [Unreleased]
 
+### Breaking
+
+- Activity feeds and artifact downloads enforce user-scoped access. Update
+  publishers and Activity UI together, and use token-aware clients for
+  authenticated downloads
+  ([#452](https://github.com/microsoft/agora-workbench/pull/452)).
+
 ## [0.4.5] - 2026-11-10
 
 ### Added
