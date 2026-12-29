@@ -458,6 +458,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#submitted-code-screening-and-trust" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Submitted-code screening and trust
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#environment-types" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1683,6 +1694,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#submitted-code-screening-and-trust" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Submitted-code screening and trust
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#environment-types" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1946,7 +1968,7 @@
 <a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a><span class="k">if</span> <span class="vm">__name__</span> <span class="o">==</span> <span class="s2">&quot;__main__&quot;</span><span class="p">:</span>
 <a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a>    <span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">server</span><span class="o">.</span><span class="n">run_http</span><span class="p">(</span><span class="n">host</span><span class="o">=</span><span class="s2">&quot;127.0.0.1&quot;</span><span class="p">,</span> <span class="n">port</span><span class="o">=</span><span class="mi">8000</span><span class="p">))</span>
 </code></pre></div>
-<p>This gives you an MCP server with an <code>execute_myserver_code</code> tool that runs Python in an isolated environment with numpy and pandas available.</p>
+<p>This gives you an MCP server with an <code>execute_myserver_code</code> tool that runs Python in a separate kernel with numpy and pandas available.</p>
 <div class="admonition warning">
 <p class="admonition-title">No-op authentication is local-only</p>
 <p><code>create_noop_auth_config()</code> accepts requests without validating the caller.
@@ -1954,6 +1976,30 @@ Keep code-execution servers on loopback. Use production authentication for
 remote access; a non-loopback bind in no-op mode is rejected unless an
 explicit external-network-boundary acknowledgement is provided.</p>
 </div>
+<h2 id="submitted-code-screening-and-trust">Submitted-code screening and trust<a class="headerlink" href="#submitted-code-screening-and-trust" title="Permanent link">&para;</a></h2>
+<p>Workbench is intended to execute authorized, agent-written Python. That code
+runs with the permissions of the kernel's operating-system account, just like
+an interactive Python process.</p>
+<p>The default <code>validate_code()</code> applies best-effort AST guardrails for common
+policy violations. Its import/call deny lists and recognized path checks are
+not a security sandbox and do not enforce permissions on runtime filesystem
+access. Normal <code>open()</code> calls and file I/O through installed libraries remain
+supported.</p>
+<p>Screening tracks supported callable aliases and namespace lookups, including
+fallback values and namespaces or their accessors stored in or unpacked from
+containers. Mapping-key, value, and item iteration, starred expansion, and supported
+submodule inspection remain available for ordinary data processing. Unknown namespace
+members are treated conservatively, while known data values, string-valued module
+metadata, and ordinary built-in data types remain available for string and
+collection operations.</p>
+<p>Detailed source unions are conservatively summarized by module family once
+their per-binding limit is reached, constraining growth from mixed container
+roles rather than discarding their restrictions.</p>
+<p>If a deployment must resist intentionally hostile code, provide an external
+OS-enforced boundary, such as per-kernel containers with restricted mounts or
+distinct OS identities with restrictive filesystem permissions. Authentication,
+session ownership, separate Python environments, and optional IP network
+isolation do not by themselves provide a filesystem boundary.</p>
 <h2 id="environment-types">Environment types<a class="headerlink" href="#environment-types" title="Permanent link">&para;</a></h2>
 <p>The <code>type</code> field on <code>ServerConfig</code> controls how the Python environment is managed:</p>
 <table>
@@ -1983,7 +2029,7 @@ explicit external-network-boundary acknowledgement is provided.</p>
 </tbody>
 </table>
 <h3 id="environment-model">Environment model<a class="headerlink" href="#environment-model" title="Permanent link">&para;</a></h3>
-<p><code>CodeExecutionServer</code> always runs code in an isolated kernel environment built from <code>ServerConfig.dependency_file</code>, regardless of <code>type</code> (<code>uv</code>, <code>conda</code>, or <code>pip</code>).</p>
+<p><code>CodeExecutionServer</code> runs code in a session-backed kernel using an environment built from <code>ServerConfig.dependency_file</code>, regardless of <code>type</code> (<code>uv</code>, <code>conda</code>, or <code>pip</code>).</p>
 <ul>
 <li>For <code>type="uv"</code> and <code>type="pip"</code>, <code>dependency_file</code> contains <code>requirements.txt</code> content</li>
 <li>For <code>type="conda"</code>, <code>dependency_file</code> contains <code>environment.yml</code> content</li>
