@@ -265,6 +265,10 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
     """
     Validate code before execution.
 
+        This is best-effort screening of authorized agent-written Python,
+        not a security sandbox for hostile code. Runtime filesystem access
+        is governed by the kernel's OS permissions, not these source checks.
+
         This implementation performs three layers of screening:
 
         1. **Blocked modules** – imports of modules listed in
@@ -790,6 +794,8 @@ def _build_taint_set(
     for name in _BLOCKED_DANGEROUS_CALLS | {"vars"}:
         if name not in module_aliases:
             tainted.setdefault(name, set()).add(f"builtins.{name}")
+    # Python supplies this module/dict namespace without an explicit import.
+    tainted.setdefault("__builtins__", set()).add("builtins.__dict__")
     bindings: list[tuple[str, ast.expr]] = []
     # Loop elements and parameter defaults may be string data rather than modules.
     value_bindings: list[tuple[str, ast.expr]] = []

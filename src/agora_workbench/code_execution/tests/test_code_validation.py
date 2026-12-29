@@ -110,6 +110,7 @@ class TestDynamicCallableValidation:
             "import os\nvars(os)['system']('echo example')",
             "get_ipython().system('echo example')",
             "from IPython import get_ipython as shell\nshell().system('echo example')",
+            "__builtins__['exec']('print(1)')",
         ],
     )
     async def test_rejected_before_kernel_execution(self, server, monkeypatch, code):
@@ -233,6 +234,10 @@ class TestKernelControlValidation:
             "import IPython\ninvoke(vars(IPython).get('get_ipython'))",
             "import builtins\nnamespace = builtins.__dict__",
             "import IPython\nnamespace = vars(IPython)",
+            "__builtins__['exec']('print(1)')",
+            "__builtins__.eval('1 + 1')",
+            "namespace = __builtins__\ninvoke(namespace['exec'])",
+            "namespace = __builtins__\nnamespace.get('compile')('1 + 1', '<input>', 'eval')",
         ],
     )
     def test_control_access_and_references_rejected(self, server, code):
@@ -257,6 +262,15 @@ class TestKernelControlValidation:
     def test_operator_can_override_accessor_policy(self, server, monkeypatch):
         monkeypatch.setattr(server, "_BLOCKED_DANGEROUS_CALLS", server._BLOCKED_DANGEROUS_CALLS - {"get_ipython"})
         assert server.validate_code("get_ipython().system('echo example')") == (True, None)
+
+    @pytest.mark.parametrize(
+        "code", ["__builtins__['exec']('print(1)')", "alias = __builtins__\nalias['eval']('1 + 1')"]
+    )
+    def test_interpreter_builtins_restricted_without_accessor_policy(self, server, monkeypatch, code):
+        monkeypatch.setattr(server, "_BLOCKED_DANGEROUS_CALLS", server._BLOCKED_DANGEROUS_CALLS - {"get_ipython"})
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
 
 
 # =====================================================================
