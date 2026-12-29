@@ -1820,6 +1820,14 @@
 </code></pre></div>
 <p>Refresh the browser — the event appears in a session block.</p>
 <h2 id="design-choices">Design choices<a class="headerlink" href="#design-choices" title="Permanent link">&para;</a></h2>
+<p>For remote browser access, stream-token issuance requires
+<code>ACTIVITY_UI_TRUST_PROXY_IDENTITY=true</code>. Enable it only behind an authenticating
+proxy that authorizes readers on <code>POST /stream-token</code>, strips client-supplied
+<code>X-MS-CLIENT-PRINCIPAL-ID</code> headers, and supplies the verified identity instead.
+Block direct access to the backend. The setting is disabled by default and is
+not a substitute for proxy authentication; existing proxy deployments must opt
+in explicitly. Bearer-token validation on <code>POST /events</code> alone does not provide
+browser authentication.</p>
 <p>These are intentional:</p>
 <ul>
 <li><strong>No persistence</strong> — the buffer is in-memory (200 events by default, configurable via <code>ACTIVITY_UI_BUFFER</code>). Restarting the UI clears history.</li>
