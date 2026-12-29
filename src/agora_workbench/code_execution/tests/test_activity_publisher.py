@@ -617,7 +617,7 @@ async def test_send_activity_retains_authorized_owner_during_publisher_await(mon
         await manager.aclose_session(session_id)
 
 
-async def _assert_parallel_event_visibility(monkeypatch, event):
+async def _assert_activity_event_visibility(monkeypatch, event, *, key="job_id"):
     import activity_ui.auth as ui_auth
     from activity_ui.server import create_app
 
@@ -625,13 +625,266 @@ async def _assert_parallel_event_visibility(monkeypatch, event):
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://ui") as ui:
         response = await ui.post("/events", json=event, headers={"Authorization": "Bearer writer-token"})
         assert response.status_code == 200
-        visible_jobs = {}
+        visible_events = {}
         for reader in ["owner@tenant", "replacement@tenant"]:
             token = ui_auth.mint_stream_token("reader", user_identity=reader)
             feed = await ui.get("/events/recent", params={"token": token})
             assert feed.status_code == 200
-            visible_jobs[reader] = [entry["job_id"] for entry in feed.json()]
-        assert visible_jobs == {"owner@tenant": [event["job_id"]], "replacement@tenant": []}
+            visible_events[reader] = [entry[key] for entry in feed.json()]
+        assert visible_events == {"owner@tenant": [event[key]], "replacement@tenant": []}
+
+
+@pytest.mark.parametrize("closing", [False, True])
+@pytest.mark.parametrize("outcome", ["success", "execution_failure", "http_error", "exception", "cancelled"])
+async def test_acquired_execution_activity_retains_owner_during_close(monkeypatch, closing, outcome):
+    from fastapi import HTTPException
+
+    from agora_workbench.code_execution.code_execution_models import CodeExecutionResult
+
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def execute(code, timeout):
+        started.set()
+        await release.wait()
+        if outcome == "http_error":
+            raise HTTPException(status_code=502, detail="Provider unavailable")
+        if outcome == "exception":
+            raise RuntimeError("Provider failed")
+        return CodeExecutionResult(
+            success=outcome != "execution_failure",
+            stdout="owner-output",
+            execution_time=0.1,
+            error="Execution failed" if outcome == "execution_failure" else None,
+        )
+
+    monkeypatch.setenv("ACTIVITY_UI_URL", "http://activity-ui")
+    server = CodeExecutionServer(
+        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
+        auth_config=create_noop_auth_config(default_user_id="owner", default_tenant_id="tenant"),
+    )
+    monkeypatch.setattr(server, "_execute_code_with_tracing", execute)
+    manager = server.session_manager
+    session_id = manager.create_session(
+        data={},
+        user_identity="owner@tenant",
+        user_token="owner-token",
+        token_claims={"oid": "owner", "tid": "tenant", "exp": time.time() + 300},
+    )
+    execution = close = None
+    try:
+        tool = await server.mcp.get_tool("execute_test_code")
+        execution = asyncio.create_task(
+            tool.fn(ctx=SimpleNamespace(session_id=session_id), code="print('owner code')", timeout=10),
+            context=TaskContext(),
+        )
+        await asyncio.wait_for(started.wait(), timeout=5)
+        if closing:
+            manager.close_session(session_id)
+            close = asyncio.create_task(manager.aclose_session(session_id))
+            with pytest.raises(ValueError, match="still closing"):
+                manager.create_session(
+                    data={},
+                    user_identity="replacement@tenant",
+                    user_token="new-token",
+                    token_claims={},
+                    session_id=session_id,
+                )
+        if outcome == "cancelled":
+            execution.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await execution
+            assert not server.activity_publisher._queue
+        else:
+            release.set()
+            result = json.loads(await asyncio.wait_for(execution, timeout=5))
+            assert result["success"] is (outcome == "success" and not closing)
+            assert result["session_id"] == session_id
+            assert len(server.activity_publisher._queue) == 1
+            event = server.activity_publisher._queue[0]
+            assert event["success"] is result["success"]
+            assert event["code"] == "print('owner code')"
+            await _assert_activity_event_visibility(monkeypatch, event, key="session_id")
+        if close is not None:
+            await asyncio.wait_for(close, timeout=5)
+    finally:
+        release.set()
+        if execution is not None:
+            await asyncio.gather(execution, return_exceptions=True)
+        if close is not None:
+            await asyncio.gather(close, return_exceptions=True)
+        await manager.aclose_session(session_id)
+
+
+@pytest.mark.parametrize("explicit_session", [False, True])
+async def test_execution_binding_rejects_replacement_during_authorization(monkeypatch, explicit_session):
+    from agora_workbench.code_execution.code_execution_models import CodeExecutionResult
+    from agora_workbench.code_execution.sessions import set_current_request_token
+
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def validate(token):
+        assert token == "fresh-token"
+        started.set()
+        await release.wait()
+        return {"oid": "owner", "tid": "tenant", "exp": time.time() + 300}
+
+    monkeypatch.setenv("ACTIVITY_UI_URL", "http://activity-ui")
+    server = CodeExecutionServer(
+        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
+        auth_config=create_noop_auth_config(),
+    )
+    monkeypatch.setattr(server, "validate_token", validate)
+    execute = AsyncMock(return_value=CodeExecutionResult(success=True, stdout="replacement output", execution_time=0.1))
+    monkeypatch.setattr(server, "_execute_code_with_tracing", execute)
+    manager = server.session_manager
+    session_id = manager.create_session(data={}, user_identity="owner@tenant", user_token="old-token", token_claims={})
+    execution = None
+    try:
+        tool = await server.mcp.get_tool("execute_test_code")
+        task_context = TaskContext()
+        task_context.run(set_current_user_identity, "owner@tenant")
+        task_context.run(set_current_request_token, "fresh-token")
+        execution = asyncio.create_task(
+            tool.fn(
+                ctx=SimpleNamespace(session_id=None if explicit_session else session_id),
+                code="print('owner code')",
+                timeout=10,
+                execution_session_id=session_id if explicit_session else None,
+            ),
+            context=task_context,
+        )
+        await asyncio.wait_for(started.wait(), timeout=5)
+        await manager.aclose_session(session_id)
+        manager.create_session(
+            data={}, user_identity="replacement@tenant", user_token="new-token", token_claims={}, session_id=session_id
+        )
+        replacement = manager.get_session(session_id)
+        release.set()
+        result = json.loads(await asyncio.wait_for(execution, timeout=5))
+        execute.assert_not_awaited()
+        assert result["success"] is False
+        assert manager.get_session(session_id) is replacement
+        assert len(server.activity_publisher._queue) == 1
+        await _assert_activity_event_visibility(monkeypatch, server.activity_publisher._queue[0], key="session_id")
+    finally:
+        release.set()
+        if execution is not None:
+            await asyncio.gather(execution, return_exceptions=True)
+        await manager.aclose_session(session_id)
+
+
+@pytest.mark.parametrize("transition", ["unchanged", "closed", "reused"])
+@pytest.mark.parametrize("outcome", ["success", "kernel_failure", "cancelled"])
+async def test_streamed_transfer_binds_owner_and_never_imports_into_replacement(monkeypatch, transition, outcome):
+    import base64
+    import hashlib
+
+    import dill
+
+    from agora_workbench.code_execution.object_transfer import (
+        STREAMING_TRANSFER_INFO_HEADER,
+        STREAMING_TRANSFER_VERSION,
+        STREAMING_TRANSFER_VERSION_HEADER,
+        encode_streaming_transfer_info,
+    )
+
+    started, release = asyncio.Event(), asyncio.Event()
+    monkeypatch.setenv("ACTIVITY_UI_URL", "http://activity-ui")
+    server = CodeExecutionServer(
+        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
+        auth_config=create_noop_auth_config(default_user_id="owner", default_tenant_id="tenant"),
+    )
+    manager = server.session_manager
+    session_id = manager.create_session(
+        data={}, user_identity="owner@tenant", user_token="owner-token", token_claims={}
+    )
+    original_client = _register_trace_kernel(manager, session_id, [])
+    if outcome == "kernel_failure":
+        original_client.get_shell_msg.return_value["content"] = {
+            "status": "error",
+            "ename": "ValueError",
+            "evalue": "Import failed",
+        }
+    data = dill.dumps({"owner": "original"})
+    metadata = {"source_server": "source", "transfer_id": "transfer-1", "user_identity": "replacement@tenant"}
+    body = json.dumps(
+        {
+            "variable_name": "received",
+            "data": base64.b64encode(data).decode(),
+            "metadata": metadata,
+            "session_id": session_id,
+        },
+        separators=(",", ":"),
+    ).encode()
+
+    async def stream():
+        started.set()
+        await release.wait()
+        yield body
+
+    app = Starlette()
+    server._add_custom_endpoints(app)
+    for middleware, options in server._create_middleware():
+        app.add_middleware(middleware, **options)
+    request = None
+    replacement_client = None
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://server") as client:
+            request = asyncio.create_task(
+                client.post(
+                    "/object-transfer/receive",
+                    content=stream(),
+                    headers={
+                        "Authorization": "Bearer owner-token",
+                        "Content-Type": "application/json",
+                        STREAMING_TRANSFER_VERSION_HEADER: STREAMING_TRANSFER_VERSION,
+                        STREAMING_TRANSFER_INFO_HEADER: encode_streaming_transfer_info(
+                            variable_name="received",
+                            session_id=session_id,
+                            metadata=metadata,
+                            size_bytes=len(data),
+                            checksum_sha256=hashlib.sha256(data).hexdigest(),
+                        ),
+                    },
+                )
+            )
+            await asyncio.wait_for(started.wait(), timeout=5)
+            if transition != "unchanged":
+                await asyncio.wait_for(manager.aclose_session(session_id), timeout=5)
+            if transition == "reused":
+                manager.create_session(
+                    data={},
+                    user_identity="replacement@tenant",
+                    user_token="new-token",
+                    token_claims={},
+                    session_id=session_id,
+                )
+                replacement_client = _register_trace_kernel(manager, session_id, [])
+            if outcome == "cancelled":
+                request.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await request
+                assert not server.activity_publisher._queue
+            else:
+                release.set()
+                response = await asyncio.wait_for(request, timeout=5)
+                success = outcome == "success" and transition == "unchanged"
+                assert response.status_code == (200 if success else 500), response.text
+                assert response.json()["success"] is success
+                assert len(server.activity_publisher._queue) == 1
+                event = server.activity_publisher._queue[0]
+                assert event["success"] is success
+                assert event["variable_name"] == "received"
+                await _assert_activity_event_visibility(monkeypatch, event, key="transfer_id")
+            if transition != "unchanged" or outcome == "cancelled":
+                original_client.execute.assert_not_called()
+            if replacement_client is not None:
+                replacement_client.execute.assert_not_called()
+    finally:
+        release.set()
+        if request is not None:
+            await asyncio.gather(request, return_exceptions=True)
+        await manager.aclose_session(session_id)
 
 
 @pytest.mark.parametrize("transition", ["unchanged", "closed", "reused"])
@@ -732,7 +985,7 @@ async def test_parallel_activity_retains_owner_while_waiting_to_publish(monkeypa
             assert event["error"] == "cancelled"
         else:
             assert event["error"] == "capture failed"
-        await _assert_parallel_event_visibility(monkeypatch, event)
+        await _assert_activity_event_visibility(monkeypatch, event)
     finally:
         if holding_lock:
             state_lock.release()
@@ -800,7 +1053,7 @@ async def test_queued_parallel_activity_keeps_owner_without_executing_replacemen
         event = server.activity_publisher._queue[0]
         assert event["success"] is False
         assert event["session_id"] == child_id
-        await _assert_parallel_event_visibility(monkeypatch, event)
+        await _assert_activity_event_visibility(monkeypatch, event)
     finally:
         if worker is not None and not worker.done():
             worker.cancel()

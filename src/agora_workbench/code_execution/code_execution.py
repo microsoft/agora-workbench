@@ -1108,6 +1108,7 @@ def build_tool(server: "CodeExecutionServer") -> "Callable[..., Awaitable[str]]"
                 pass
 
         session = None
+        publish_activity = server.activity_publisher.publish_nowait
         catalog_resolution = None
         catalog_resolution_entered = False
         catalog_resolution_suspension = None
@@ -1137,10 +1138,13 @@ def build_tool(server: "CodeExecutionServer") -> "Callable[..., Awaitable[str]]"
                 session = await server._get_existing_session(execution_session_id)
             else:
                 session = await server._get_or_create_session(server.get_tool_name(), session_id=session_id)
+            publish_activity = server.activity_publisher.bind_session(session)
             server._validate_execution_session(session)
             session_resource_operation = server.session_manager.session_resource_operation(session.session_id)
             await session_resource_operation.__aenter__()
             session_resource_operation_entered = True
+            if server.session_manager.get_session(session.session_id) is not session:
+                raise ValueError(f"Session {session.session_id} was replaced or is closing")
             set_current_session(session)
             catalog_binding = session.extensions.get("catalog")
             bind_request_snapshot = getattr(getattr(catalog_binding, "resolver", None), "bind_request_snapshot", None)
@@ -1228,7 +1232,7 @@ def build_tool(server: "CodeExecutionServer") -> "Callable[..., Awaitable[str]]"
                 server.session_manager.update_session(session.session_id, session)
                 bg_session_id = session.session_id
                 bg_job_id = job_result.get("job_id")
-                server.activity_publisher.publish_nowait(
+                publish_activity(
                     {
                         "type": "job_started",
                         "description": description,
@@ -1262,7 +1266,7 @@ def build_tool(server: "CodeExecutionServer") -> "Callable[..., Awaitable[str]]"
                     server.session_manager.update_session(session.session_id, session)
                     bg_session_id = session.session_id
                     bg_job_id = adaptive_result.get("job_id")
-                    server.activity_publisher.publish_nowait(
+                    publish_activity(
                         {
                             "type": "job_started",
                             "description": description,
@@ -1292,7 +1296,7 @@ def build_tool(server: "CodeExecutionServer") -> "Callable[..., Awaitable[str]]"
             # Publish activity event (best-effort; no-op when ACTIVITY_UI_URL is unset).
             # Artifact download URLs are no longer emitted here — agents use the
             # send tool with to="user" to explicitly surface files.
-            server.activity_publisher.publish_nowait(
+            publish_activity(
                 {
                     "type": "code_executed" if result.success else "code_failed",
                     "description": description,
@@ -1344,7 +1348,7 @@ def build_tool(server: "CodeExecutionServer") -> "Callable[..., Awaitable[str]]"
             error_dict = _agent_execution_payload(error_result)
             if session:
                 error_dict["session_id"] = session.session_id
-            server.activity_publisher.publish_nowait(
+            publish_activity(
                 {
                     "type": "code_failed",
                     "description": description,
@@ -1361,7 +1365,7 @@ def build_tool(server: "CodeExecutionServer") -> "Callable[..., Awaitable[str]]"
             error_dict = _agent_execution_payload(error_result)
             if session:
                 error_dict["session_id"] = session.session_id
-            server.activity_publisher.publish_nowait(
+            publish_activity(
                 {
                     "type": "code_failed",
                     "description": description,

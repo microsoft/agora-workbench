@@ -103,6 +103,10 @@ context variables.
 For this activity, validated request metadata takes precedence over an
 inherited identity; context variables are used only when that metadata is absent.
 Session-bound execution activity continues to use the session owner instead.
+Execution and received-object activity capture ownership after authorization,
+before further asynchronous work. Only failures before session acquisition use
+request ownership. Incoming imports retain their original session-generation
+admission across upload waits.
 Failed batch cancellations use caller ownership until the batch's parent session
 has been authorized; later failures retain that verified session's ownership.
 That ownership is captured before cancellation awaits cleanup, including when

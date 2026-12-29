@@ -661,7 +661,7 @@ def test_streaming_receive_endpoint_uses_versioned_incremental_path(tmp_path, mo
     assert response.status_code == 200
     assert response.json()["size_bytes"] == len(data)
     server.session_manager.execute_code_for_session.assert_awaited_once()
-    activity = server.activity_publisher.publish_nowait.call_args.args[0]
+    activity = server.activity_publisher.bind_session.return_value.call_args.args[0]
     assert activity["source_server"] == "source"
     assert activity["transfer_id"] == "transfer-1"
 

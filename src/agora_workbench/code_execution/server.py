@@ -4049,11 +4049,14 @@ else:
                     status_code=403,
                 )
 
+            publish_activity = self.activity_publisher.bind_session(session)
             # Inject the object into the kernel namespace via temp file
             if temp_path is None:
                 create_transfer_stage()
             assert temp_path is not None
             try:
+                # Bind import admission before upload waits so it cannot target a replacement session.
+                resource_operation = self.session_manager.session_resource_operation(session.session_id)
                 if streaming_transfer:
                     assert expected_size is not None
                     assert expected_sha256 is not None
@@ -4120,9 +4123,24 @@ else:
                     raise RuntimeError("Object transfer staging file identity is unavailable.")
                 deserialize_code = build_kernel_object_load_code(variable_name, temp_path, stage_file_identity)
                 working_dir_str = str(self.working_dir) if self.working_dir else None
-                stdout, stderr, success, _displays, _artifacts = await self.session_manager.execute_code_for_session(
-                    session_id=session.session_id, code=deserialize_code, timeout=60, working_dir=working_dir_str
-                )
+                try:
+                    async with resource_operation:
+                        if self.session_manager.get_session(session.session_id) is not session:
+                            raise ValueError(f"Session {session.session_id} was replaced or is closing")
+                        (
+                            stdout,
+                            stderr,
+                            success,
+                            _displays,
+                            _artifacts,
+                        ) = await self.session_manager.execute_code_for_session(
+                            session_id=session.session_id,
+                            code=deserialize_code,
+                            timeout=60,
+                            working_dir=working_dir_str,
+                        )
+                except ValueError as exc:
+                    stderr, success = str(exc), False
 
                 if not success:
                     error_msg = stderr.strip() or "Failed to inject variable into kernel"
@@ -4135,7 +4153,7 @@ else:
                         transfer_id,
                         error_msg,
                     )
-                    self.activity_publisher.publish_nowait(
+                    publish_activity(
                         {
                             "type": "object_received",
                             "description": (
@@ -4168,7 +4186,7 @@ else:
                         )
                     return JSONResponse(response_body, status_code=500)
 
-                self.activity_publisher.publish_nowait(
+                publish_activity(
                     {
                         "type": "object_received",
                         "description": (f"Received '{variable_name}' from {source_server or 'another server'}"),
