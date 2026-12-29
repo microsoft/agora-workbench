@@ -89,7 +89,7 @@ def _app(server):
     return app
 
 
-def _request(data, session_id="target-session", *, streaming=False):
+def _request(data, session_id="target-session", *, streaming=True):
     metadata = {"source_server": "source", "transfer_id": "transfer-1"}
     headers = {"Content-Type": "application/json"}
     if streaming:
@@ -188,10 +188,9 @@ def test_invalid_authentication_rejects_receipt_before_body_or_staging(tmp_path,
     server.session_manager.execute_code_for_session.assert_not_awaited()
 
 
-@pytest.mark.parametrize("streaming", [False, True])
-def test_authenticated_receipt_rejects_a_different_session_owner(tmp_path, streaming):
+def test_authenticated_receipt_rejects_a_different_session_owner(tmp_path):
     server = _server(tmp_path, _validating_auth())
-    headers, body = _request(dill.dumps({"value": 1}), streaming=streaming)
+    headers, body = _request(dill.dumps({"value": 1}))
     headers["Authorization"] = f"Bearer {_token('another-user')}"
 
     with TestClient(_app(server)) as client:
@@ -216,17 +215,14 @@ def test_development_opt_in_uses_only_the_fixed_shared_identity(tmp_path, owner,
     assert server.session_manager.execute_code_for_session.await_count == int(expected_status == 200)
 
 
-@pytest.mark.parametrize("streaming", [False, True])
-async def test_authenticated_receipt_preserves_arbitrary_objects_in_the_owned_kernel(
-    test_server, monkeypatch, streaming
-):
+async def test_authenticated_receipt_preserves_arbitrary_objects_in_the_owned_kernel(test_server, monkeypatch):
     monkeypatch.setattr(test_server, "auth_config", _validating_auth())
     token = _token()
     session_id = test_server.session_manager.create_session(
         data={}, user_identity="owner@tenant", user_token=token, token_claims=_claims()
     )
     data = dill.dumps({"values": {2, 3}, "double": lambda value: value * 2}, recurse=True)
-    headers, body = _request(data, session_id, streaming=streaming)
+    headers, body = _request(data, session_id)
     headers["Authorization"] = f"Bearer {token}"
     monkeypatch.setattr(
         dill, "load", Mock(side_effect=AssertionError("The hosting process must not deserialize objects"))

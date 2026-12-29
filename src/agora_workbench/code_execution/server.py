@@ -3752,7 +3752,8 @@ else:
         async def object_transfer_receive(request: Request):
             """Receive a serialized object from another MCP server.
 
-            Expects a JSON body with:
+            Requires protocol v2 headers with the transfer metadata, decoded size,
+            and checksum, plus a compact streaming JSON body with:
                 - variable_name (str): Python variable name to assign in the kernel namespace
                 - data (str): Base64-encoded serialized object bytes
                 - session_id (str, optional): Target session ID (uses first active
@@ -3813,20 +3814,18 @@ else:
 
             from .object_transfer import (
                 MAX_TRANSFER_SIZE_BYTES,
-                MAX_TRANSFER_BODY_BYTES,
                 STREAMING_TRANSFER_INFO_HEADER,
                 STREAMING_TRANSFER_VERSION_HEADER,
                 decode_streaming_transfer_info,
-                parse_object_transfer_version,
+                validate_object_transfer_version,
                 parse_transfer_correlation_metadata,
-                receive_legacy_streaming_transfer,
                 receive_streaming_transfer,
                 build_kernel_object_load_code,
             )
 
             transfer_version = request.headers.get(STREAMING_TRANSFER_VERSION_HEADER)
             try:
-                streaming_transfer = parse_object_transfer_version(transfer_version)
+                validate_object_transfer_version(transfer_version)
             except ValueError as exc:
                 return JSONResponse(
                     {"success": False, "error": str(exc)},
@@ -3838,8 +3837,6 @@ else:
             stage_file_fd: int | None = None
             stage_file_identity: tuple[int, int] | None = None
             temp_path: str | None = None
-            expected_size: int | None = None
-            expected_sha256: str | None = None
 
             def create_transfer_stage() -> Path:
                 nonlocal stage_directory, stage_directory_fd, stage_directory_identity, temp_path
@@ -3931,93 +3928,36 @@ else:
                     except OSError:
                         LOGGER.warning("Could not safely remove object transfer staging directory.", exc_info=True)
 
-            if streaming_transfer:
-                try:
-                    transfer_info = decode_streaming_transfer_info(
-                        request.headers.get(STREAMING_TRANSFER_INFO_HEADER, "")
-                    )
-                except ValueError as exc:
-                    return JSONResponse({"success": False, "error": str(exc)}, status_code=400)
-                variable_name = transfer_info.get("variable_name")
-                session_id = transfer_info.get("session_id")
-                transfer_metadata = transfer_info.get("metadata") or {}
-                expected_size = transfer_info.get("size_bytes")
-                expected_sha256 = transfer_info.get("checksum_sha256")
-                if (
-                    not isinstance(variable_name, str)
-                    or not isinstance(session_id, str)
-                    or not isinstance(transfer_metadata, dict)
-                    or isinstance(expected_size, bool)
-                    or not isinstance(expected_size, int)
-                    or expected_size < 0
-                    or expected_size > MAX_TRANSFER_SIZE_BYTES
-                    or not isinstance(expected_sha256, str)
-                ):
-                    return JSONResponse(
-                        {"success": False, "error": "Invalid streaming transfer metadata."},
-                        status_code=400,
-                    )
-                try:
-                    TransferOptions(expected_sha256=expected_sha256)
-                except ValueError:
-                    return JSONResponse(
-                        {"success": False, "error": "Invalid streaming transfer metadata."},
-                        status_code=400,
-                    )
-            else:
-                content_length = request.headers.get("content-length")
-                try:
-                    declared_length = int(content_length) if content_length is not None else None
-                except ValueError:
-                    return JSONResponse({"success": False, "error": "Invalid Content-Length header"}, status_code=400)
-                if declared_length is not None and (declared_length < 0 or declared_length > MAX_TRANSFER_BODY_BYTES):
-                    return JSONResponse(
-                        {"success": False, "error": "Payload exceeds maximum transfer size"},
-                        status_code=413,
-                    )
-                legacy_destination = create_transfer_stage()
-                try:
-                    legacy_envelope = await receive_legacy_streaming_transfer(
-                        request.stream(),
-                        legacy_destination,
-                        options=TransferOptions(
-                            max_bytes=MAX_TRANSFER_SIZE_BYTES,
-                            quota_bytes=MAX_TRANSFER_SIZE_BYTES,
-                        ),
-                        context=RequestContext(),
-                        _destination_parent_fd=stage_directory_fd,
-                    )
-                    pin_transfer_stage()
-                except TransferLimitError:
-                    discard_transfer_stage()
-                    return JSONResponse(
-                        {"success": False, "error": "Payload exceeds maximum transfer size"},
-                        status_code=413,
-                    )
-                except ClientDisconnect:
-                    discard_transfer_stage()
-                    return JSONResponse(
-                        {"success": False, "error": "Object transfer client disconnected"},
-                        status_code=499,
-                    )
-                except (TransferTimeoutError, TransferCancelledError):
-                    discard_transfer_stage()
-                    return JSONResponse(
-                        {"success": False, "error": "Object transfer receive was interrupted"},
-                        status_code=408,
-                    )
-                except (ValueError, RuntimeError, OSError) as exc:
-                    discard_transfer_stage()
-                    error_message = str(exc)
-                    if error_message == "Invalid legacy object transfer envelope.":
-                        error_message = "Invalid JSON body"
-                    return JSONResponse(
-                        {"success": False, "error": error_message},
-                        status_code=400,
-                    )
-                variable_name = legacy_envelope.variable_name
-                session_id = legacy_envelope.session_id
-                transfer_metadata = legacy_envelope.metadata
+            try:
+                transfer_info = decode_streaming_transfer_info(request.headers.get(STREAMING_TRANSFER_INFO_HEADER, ""))
+            except ValueError as exc:
+                return JSONResponse({"success": False, "error": str(exc)}, status_code=400)
+            variable_name = transfer_info.get("variable_name")
+            session_id = transfer_info.get("session_id")
+            transfer_metadata = transfer_info.get("metadata") or {}
+            expected_size = transfer_info.get("size_bytes")
+            expected_sha256 = transfer_info.get("checksum_sha256")
+            if (
+                not isinstance(variable_name, str)
+                or not isinstance(session_id, str)
+                or not isinstance(transfer_metadata, dict)
+                or isinstance(expected_size, bool)
+                or not isinstance(expected_size, int)
+                or expected_size < 0
+                or expected_size > MAX_TRANSFER_SIZE_BYTES
+                or not isinstance(expected_sha256, str)
+            ):
+                return JSONResponse(
+                    {"success": False, "error": "Invalid streaming transfer metadata."},
+                    status_code=400,
+                )
+            try:
+                TransferOptions(expected_sha256=expected_sha256)
+            except ValueError:
+                return JSONResponse(
+                    {"success": False, "error": "Invalid streaming transfer metadata."},
+                    status_code=400,
+                )
 
             try:
                 source_server, transfer_id = parse_transfer_correlation_metadata(transfer_metadata)
@@ -4093,66 +4033,59 @@ else:
                 create_transfer_stage()
             assert temp_path is not None
             try:
-                if streaming_transfer:
-                    assert expected_size is not None
-                    assert expected_sha256 is not None
-                    try:
-                        await receive_streaming_transfer(
-                            request.stream(),
-                            Path(temp_path),
-                            expected_size=expected_size,
+                try:
+                    await receive_streaming_transfer(
+                        request.stream(),
+                        Path(temp_path),
+                        expected_size=expected_size,
+                        expected_sha256=expected_sha256,
+                        options=TransferOptions(
+                            max_bytes=MAX_TRANSFER_SIZE_BYTES,
+                            quota_bytes=MAX_TRANSFER_SIZE_BYTES,
                             expected_sha256=expected_sha256,
-                            options=TransferOptions(
-                                max_bytes=MAX_TRANSFER_SIZE_BYTES,
-                                quota_bytes=MAX_TRANSFER_SIZE_BYTES,
-                                expected_sha256=expected_sha256,
-                            ),
-                            context=RequestContext(
-                                request_id=transfer_id,
-                                caller_id=caller_identity,
-                                attributes={"session_id": session.session_id},
-                            ),
-                            _destination_parent_fd=stage_directory_fd,
-                            expected_variable_name=variable_name,
-                            expected_session_id=session_id,
-                            expected_metadata=transfer_metadata,
-                        )
-                        pinned_stat = pin_transfer_stage()
-                    except TransferLimitError:
-                        return JSONResponse(
-                            {"success": False, "error": "Decoded payload exceeds maximum transfer size"},
-                            status_code=413,
-                        )
-                    except TransferChecksumError:
-                        return JSONResponse(
-                            {"success": False, "error": "Decoded payload checksum did not match"},
-                            status_code=400,
-                        )
-                    except TransferTimeoutError:
-                        return JSONResponse(
-                            {"success": False, "error": "Object transfer receive timed out"},
-                            status_code=408,
-                        )
-                    except TransferCancelledError:
-                        return JSONResponse(
-                            {"success": False, "error": "Object transfer receive was cancelled"},
-                            status_code=499,
-                        )
-                    except ClientDisconnect:
-                        return JSONResponse(
-                            {"success": False, "error": "Object transfer client disconnected"},
-                            status_code=499,
-                        )
-                    except ValueError as exc:
-                        return JSONResponse(
-                            {"success": False, "error": str(exc)},
-                            status_code=400,
-                        )
-                    received_size = pinned_stat.st_size
-                else:
-                    if stage_file_fd is None:
-                        raise RuntimeError("Object transfer staging file is unavailable.")
-                    received_size = os.fstat(stage_file_fd).st_size
+                        ),
+                        context=RequestContext(
+                            request_id=transfer_id,
+                            caller_id=caller_identity,
+                            attributes={"session_id": session.session_id},
+                        ),
+                        _destination_parent_fd=stage_directory_fd,
+                        expected_variable_name=variable_name,
+                        expected_session_id=session_id,
+                        expected_metadata=transfer_metadata,
+                    )
+                    pinned_stat = pin_transfer_stage()
+                except TransferLimitError:
+                    return JSONResponse(
+                        {"success": False, "error": "Decoded payload exceeds maximum transfer size"},
+                        status_code=413,
+                    )
+                except TransferChecksumError:
+                    return JSONResponse(
+                        {"success": False, "error": "Decoded payload checksum did not match"},
+                        status_code=400,
+                    )
+                except TransferTimeoutError:
+                    return JSONResponse(
+                        {"success": False, "error": "Object transfer receive timed out"},
+                        status_code=408,
+                    )
+                except TransferCancelledError:
+                    return JSONResponse(
+                        {"success": False, "error": "Object transfer receive was cancelled"},
+                        status_code=499,
+                    )
+                except ClientDisconnect:
+                    return JSONResponse(
+                        {"success": False, "error": "Object transfer client disconnected"},
+                        status_code=499,
+                    )
+                except ValueError as exc:
+                    return JSONResponse(
+                        {"success": False, "error": str(exc)},
+                        status_code=400,
+                    )
+                received_size = pinned_stat.st_size
 
                 # Deserialize and assign in the kernel
                 if stage_file_identity is None:
