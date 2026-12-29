@@ -10,6 +10,13 @@ changes that require action from existing users. Each entry there states who is 
 
 ## [Unreleased]
 
+### Breaking
+
+- Activity UI uses browser-based Entra sign-in. Existing deployments must rerun
+  app-registration setup and redeploy to configure the SPA callback and
+  `Activity.Read` scope and replace prior EasyAuth interception
+  ([#446](https://github.com/microsoft/agora-workbench/pull/446)).
+
 ## [0.4.5] - 2026-11-10
 
 ### Added
