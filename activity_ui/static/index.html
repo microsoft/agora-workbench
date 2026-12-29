@@ -853,8 +853,11 @@
       async function acquireStreamToken() {
         if (!streamAuth) streamAuth = await createStreamAuth();
         let resp = await fetch("/stream-token", { method: "POST", headers: await streamAuth.headers() });
-        if (resp.status === 401) {
+        if (resp.status === 401 || resp.status === 403) {
           resp = await fetch("/stream-token", { method: "POST", headers: await streamAuth.headers(true) });
+        }
+        if (resp.status === 403) {
+          throw new SignInRequired("Access denied: ask an administrator for reader access, then sign in again.");
         }
         if (!resp.ok) {
           throw new Error(`Stream authorization failed (${resp.status})`);

@@ -186,14 +186,19 @@ For existing registrations, setup upgrades `Activity.Read` to administrator
 consent, briefly disabling it before changing its consent type. It preserves
 the scope ID, other scopes, existing redirects, and publisher roles/assignments.
 Existing viewers must receive the reader-role assignment even if they already
-consented to the scope. After assignment, close and reopen the dashboard tab to
-sign in and acquire a fresh token. To revoke reader access, remove the role
-assignment; already issued access tokens and stream cookies remain valid until
-they expire.
+consented to the scope. After assignment, use **sign in** to acquire a fresh
+token. To revoke reader access, remove the role assignment; already issued access
+tokens and stream cookies remain valid until they expire.
 
 If silent token renewal times out, the UI offers the **sign in** button again.
 Interactive sign-in remains user-triggered; transient network failures continue
 to retry without redirecting the browser.
+
+An authorization denial refreshes the access token once. If access remains
+forbidden, the UI stops automatic retries, explains that administrator approval
+is needed, and offers **sign in**. That action starts a new authorization-code
+request rather than reusing the cached token, so newly assigned reader roles
+can take effect after sign-in completes.
 
 `POST /stream-token` independently checks the Entra signature, tenant issuer,
 audience, expiry, user identity, `Activity.Read` scope, and `ActivityEventReader`
