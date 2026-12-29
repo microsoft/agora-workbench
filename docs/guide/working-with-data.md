@@ -110,6 +110,8 @@ data = pd.read_parquet("<blob>abc123</blob>")
 not remote storage URLs. A colon in a relative filename does not make it a URI;
 non-local fetcher locators use an explicit `scheme://` prefix. Discovery and
 resolution use this same distinction when applying local-path policies.
+The built-in local fetcher accepts bare relative filenames as well as explicitly
+prefixed paths; approved roots are still required for caller-supplied paths.
 A default `DataLakeDataManager` permits local reads
 only inside its own private cache. To expose additional directories, configure
 them on the server's per-session data-manager factory:

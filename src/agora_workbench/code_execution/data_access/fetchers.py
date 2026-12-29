@@ -560,12 +560,7 @@ class LocalFileFetcher(AssetFetcher):
 
     def can_handle(self, qualified_name: str) -> bool:
         """Check if this is a local filesystem path."""
-        return (
-            qualified_name.startswith("/")
-            or qualified_name.startswith("./")
-            or qualified_name.startswith("../")
-            or qualified_name.startswith("file://")
-        )
+        return self.is_local_reference(qualified_name)
 
     @staticmethod
     def is_local_reference(qualified_name: str) -> bool:

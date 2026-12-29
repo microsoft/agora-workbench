@@ -159,19 +159,19 @@ async def test_legacy_discovery_load_path_resolves_through_catalog(
     manager = DataLakeDataManager(
         artifact_resolver=None if local else ctx.artifact_resolver,
         allowed_local_roots=[str(tmp_path)] if local else [],
-        extra_fetchers=[CatalogFetcher()],
+        extra_fetchers=[] if local else [CatalogFetcher()],
         credential=MagicMock(),
     )
     try:
         cached = await manager.get_cache_path(hit["load_path"])
         assert cached.read_bytes() == b"payload"
-        assert fetched == [storage_uri]
+        assert fetched == ([] if local else [storage_uri])
         if not local:
             with pytest.raises(InvalidRequestError, match="filesystem paths or file://"):
                 await manager.get_cache_path(f"<local>{storage_uri}</local>")
             with pytest.raises(ValueError, match="Artifact not found"):
                 await manager.get_cache_path("<blob>not-in-catalog</blob>")
-        assert fetched == [storage_uri]
+        assert fetched == ([] if local else [storage_uri])
     finally:
         await manager.aclose()
     assert ctx.db.get_artifact("roundtrip") is not None

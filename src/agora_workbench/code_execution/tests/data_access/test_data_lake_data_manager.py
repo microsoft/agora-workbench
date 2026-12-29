@@ -333,14 +333,21 @@ class TestLocalAssetPolicy:
             "prefixed-colon": f"./{filename}",
         }[locator_kind]
         monkeypatch.chdir(tmp_path)
+
+        class LocalRecordingFetcher(RecordingFetcher):
+            def can_handle(self, qualified_name):
+                return qualified_name == locator
+
         fetcher = (
-            LocalFileFetcher(allowed_roots=[str(tmp_path)]) if fetcher_kind == "local" else RecordingFetcher(b"custom")
+            LocalFileFetcher(allowed_roots=[str(tmp_path)])
+            if fetcher_kind == "local"
+            else LocalRecordingFetcher(b"custom")
         )
         roots = {"omitted": None, "empty": [], "allowed": [str(tmp_path)]}
         manager = DataLakeDataManager(allowed_local_roots=roots[root_policy], extra_fetchers=[fetcher])
         manager.bind_catalog_resolver(_StubResolver({"catalog-v1:opaque": locator}))
         try:
-            with patch.object(fetcher, "can_handle", return_value=True) as can_handle:
+            with patch.object(fetcher, "can_handle", wraps=fetcher.can_handle) as can_handle:
                 if root_policy == "empty":
                     with pytest.raises(PermissionError, match="outside allowed roots"):
                         await manager.get_cache_path("<blob>catalog-v1:opaque</blob>")
@@ -349,6 +356,29 @@ class TestLocalAssetPolicy:
                     cached = await manager.get_cache_path("<blob>catalog-v1:opaque</blob>")
                     assert cached.read_bytes() == (b"catalog" if fetcher_kind == "local" else b"custom")
                     can_handle.assert_called_once_with(locator)
+        finally:
+            await manager.aclose()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("filename", ["catalog.csv", "catalog-v1:local-file"])
+    @pytest.mark.parametrize("root_policy", ["omitted", "empty", "allowed"])
+    @pytest.mark.parametrize("reference_kind", ["catalog", "local"])
+    async def test_builtin_fetcher_resolves_bare_filenames(
+        self, tmp_path, monkeypatch, filename, root_policy, reference_kind
+    ):
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / filename).write_bytes(b"catalog")
+        roots = {"omitted": None, "empty": [], "allowed": [str(tmp_path)]}
+        manager = DataLakeDataManager(allowed_local_roots=roots[root_policy])
+        manager.bind_catalog_resolver(_StubResolver({"catalog-v1:opaque": filename}))
+        reference = "<blob>catalog-v1:opaque</blob>" if reference_kind == "catalog" else f"<local>{filename}</local>"
+        try:
+            if root_policy == "allowed" or (root_policy == "omitted" and reference_kind == "catalog"):
+                cached = await manager.get_cache_path(reference)
+                assert cached.read_bytes() == b"catalog"
+            else:
+                with pytest.raises(PermissionError, match="outside allowed roots"):
+                    await manager.get_cache_path(reference)
         finally:
             await manager.aclose()
 

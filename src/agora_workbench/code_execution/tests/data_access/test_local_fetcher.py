@@ -38,9 +38,10 @@ class TestLocalFileFetcherCanHandle:
         fetcher = LocalFileFetcher()
         assert fetcher.can_handle("abfss://container@storage.dfs.core.windows.net/path") is False
 
-    def test_rejects_bare_relative_path(self):
+    @pytest.mark.parametrize("path", ["data/weather/obs.csv", "catalog.csv", "catalog-v1:local-file"])
+    def test_handles_bare_relative_path(self, path):
         fetcher = LocalFileFetcher()
-        assert fetcher.can_handle("data/weather/obs.csv") is False
+        assert fetcher.can_handle(path) is True
 
     def test_credential_is_none(self):
         fetcher = LocalFileFetcher()
