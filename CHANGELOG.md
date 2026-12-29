@@ -28,6 +28,12 @@ changes that require action from existing users. Each entry there states who is 
 - Development-mode deployments must explicitly enable object receipt;
   authenticated, owner-only object transfers remain supported
   ([#439](https://github.com/microsoft/agora-workbench/pull/439)).
+- Server-to-server object transfers now require protocol v2; unversioned v1
+  requests are no longer accepted. Upgrade older sending servers before
+  receivers, and migrate custom senders to the current `ServerPublisher`, which
+  already supplies the required headers and streaming body. Current peer
+  configurations do not require changes. This change belongs in the next minor
+  release, not a backward-compatible patch release.
 
 ### Fixed
 
