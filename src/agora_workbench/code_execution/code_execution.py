@@ -142,6 +142,7 @@ _BUILTIN_DATA_TYPES = {
 }
 
 _MAX_NAMESPACE_CONTAINER_DEPTH = 8
+_MAX_PROVENANCE_SOURCES = 32
 _MAPPING_ACCESSORS = {
     "get": ".__lookup__",
     "__getitem__": ".__lookup__",
@@ -151,7 +152,8 @@ _MAPPING_ACCESSORS = {
 }
 _CONTAINER_TAGS = ("[]", "{}", ".__key__", "[0]", "[1]")
 _COMPLEX_SOURCE_SUFFIXES = (".__dict__", *_CONTAINER_TAGS, *_MAPPING_ACCESSORS.values())
-_KERNEL_CONTROL_WILDCARDS = {"IPython.*", "IPython.core.getipython.*"}
+_KERNEL_CONTROL_WILDCARDS = {"builtins.*", "IPython.*", "IPython.core.getipython.*"}
+_IPYTHON_SUBMODULES = {"IPython.core", "IPython.core.getipython", "IPython.core.display", "IPython.display"}
 
 # block calls and modules that can be used to directly circumvent the other blocks
 _BLOCKED_KERNEL_ACCESSORS: set[str] = {"get_ipython"}
@@ -862,6 +864,9 @@ def _build_taint_set(
             tainted.setdefault(name, set()).add(f"builtins.{name}")
     # Python supplies this module/dict namespace without an explicit import.
     tainted.setdefault("__builtins__", set()).add("builtins.__dict__")
+    coalesced = {name for name, sources in tainted.items() if len(sources) > _MAX_PROVENANCE_SOURCES}
+    for name in coalesced:
+        tainted[name] = _namespace_wildcard_sources({source.split(".")[0] for source in tainted[name]})
     bindings: list[tuple[str, ast.expr]] = []
     # Loop elements and parameter defaults may be string data rather than modules.
     value_bindings: list[tuple[str, ast.expr]] = []
@@ -905,7 +910,7 @@ def _build_taint_set(
 
     pending = deque(range(len(work_bindings)))
     queued = set(pending)
-    # Sources only accumulate; revisit only bindings whose inputs gained sources.
+    # Revisit only bindings whose input provenance changed.
     while pending:
         index = pending.popleft()
         queued.remove(index)
@@ -914,9 +919,14 @@ def _build_taint_set(
         if data_value:
             sources = sources - _DATA_SOURCES
         previous = tainted.setdefault(name, set())
-        if not sources - previous:
+        updated = previous | sources
+        if name in coalesced or len(updated) > _MAX_PROVENANCE_SOURCES:
+            # Keep saturation absorbing; otherwise mixed container roles regenerate alternatives.
+            coalesced.add(name)
+            updated = _namespace_wildcard_sources({source.split(".")[0] for source in updated})
+        if updated == previous:
             continue
-        previous.update(sources)
+        tainted[name] = updated
         for dependent in dependents.get(name, []):
             if dependent not in queued:
                 pending.append(dependent)
@@ -1027,6 +1037,12 @@ def _namespace_wildcard_sources(modules: set[str]) -> set[str]:
     }
 
 
+def _member_source(source: str, member: str) -> str:
+    """Preserve known submodule paths without growing arbitrary attribute chains."""
+    qualified = f"{source}.{member}"
+    return _canonical_fs_source(qualified if qualified in _IPYTHON_SUBMODULES else f"{source.split('.')[0]}.{member}")
+
+
 def _resolve_lookup_sources(sources: set[str], key: ast.AST) -> set[str]:
     """Resolve namespace members without treating an unknown key as a safe callable."""
     contained = {source for source in sources if source.endswith(("[]", "{}"))}
@@ -1045,7 +1061,7 @@ def _resolve_lookup_sources(sources: set[str], key: ast.AST) -> set[str]:
 
     member = literal_string(key)
     members = (
-        {_canonical_fs_source(f"{source.split('.')[0]}.{member}") for source in namespaces}
+        {_member_source(source.removesuffix(".__dict__"), member) for source in namespaces}
         if member is not None
         else _namespace_wildcard_sources({source.removesuffix(".__dict__") for source in namespaces})
     )
@@ -1156,8 +1172,7 @@ def _resolve_rhs_sources(node: ast.AST, tainted: dict[str, set[str]]) -> set[str
                 else f"{source}{_MAPPING_ACCESSORS[node.attr]}"
                 for source in value_sources
             }
-        sources = {f"{source.split('.')[0]}.{node.attr}" for source in value_sources}
-        return {_canonical_fs_source(source) for source in sources} - _DATA_SOURCES - _BUILTIN_DATA_TYPES
+        return {_member_source(source, node.attr) for source in value_sources} - _DATA_SOURCES - _BUILTIN_DATA_TYPES
     if isinstance(node, ast.Subscript):
         return _resolve_lookup_sources(_resolve_rhs_sources(node.value, tainted), node.slice)
     if isinstance(node, (ast.NamedExpr, ast.Starred)):

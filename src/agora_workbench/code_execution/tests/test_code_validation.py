@@ -378,6 +378,33 @@ class TestDynamicCallableValidation:
         assert server.validate_code(code) == (True, None)
 
     @pytest.mark.parametrize(
+        ("setup", "module"),
+        [
+            ("import IPython.core.getipython", "IPython.core.getipython"),
+            ("import IPython as ip", "ip.core.getipython"),
+            ("from IPython import core", "core.getipython"),
+            ("import IPython.core as core\napi = vars(core)['getipython']", "api"),
+            ("import IPython.core as core\napi = vars(core).get('getipython')", "api"),
+        ],
+    )
+    def test_qualified_control_module_identity_is_preserved(self, server, setup, module):
+        code = setup + f"\nkey = 'get_ipython'\ninvoke(vars({module})[key])"
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "setup",
+        [
+            "import IPython.core.display\napi = IPython.core.display",
+            "import IPython.core as core\napi = vars(core)['display']",
+        ],
+    )
+    def test_qualified_public_module_inspection_remains_allowed(self, server, setup):
+        code = setup + "\nkey = 'HTML'\ninspect(vars(api)[key])\nprint(api.__name__.replace('_', '-'))"
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize(
         "code",
         [
             "import os\nvars(os).get.__call__('system')('example')",
@@ -500,6 +527,7 @@ class TestDynamicCallableValidation:
             "import os\nwrapper = vars(os)\nwrapper = {'namespace': wrapper}.values()\nfor namespace in wrapper:\n    namespace['system']('example')",
             "import os\nwrapper = {'run': os.system}\nwrapper = {'run': wrapper['run']}.items()\nfor key, handler in wrapper:\n    handler('example')",
             "import IPython.core.getipython as api\nkey = 'get_ipython'\nwrapper = api\nwrapper = vars(wrapper)[key]\ninvoke(wrapper)",
+            "import IPython.core as core\nwrapper = core\nwrapper = wrapper.getipython\nwrapper = vars(wrapper)['getipython']\nkey = 'get_ipython'\ninvoke(vars(wrapper)[key])",
         ],
     )
     def test_self_referential_namespace_container_propagation_is_bounded(self, server, monkeypatch, code):
@@ -513,6 +541,34 @@ class TestDynamicCallableValidation:
             return resolve(node, tainted)
 
         monkeypatch.setattr(code_execution, "_resolve_rhs_sources", bounded_resolve)
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        ("module", "use"),
+        [
+            ("os", "for handler in wrapper:\n    handler('example')"),
+            ("builtins", "for handler in wrapper:\n    handler('example')"),
+            ("IPython.core.getipython", "for handler in wrapper:\n    handler('example')"),
+            ("os", "import builtins\nwrapper = builtins\nwrapper.eval('1 + 1')"),
+        ],
+    )
+    def test_mixed_role_namespace_propagation_has_bounded_work(self, server, monkeypatch, module, use):
+        container_sources = code_execution._container_sources
+        visits = 0
+
+        def bounded_sources(sources, *args, **kwargs):
+            nonlocal visits
+            visits += len(sources)
+            assert visits < 4096
+            return container_sources(sources, *args, **kwargs)
+
+        monkeypatch.setattr(code_execution, "_container_sources", bounded_sources)
+        code = (
+            f"import {module} as api\nwrapper = vars(api)\nwrapper = [wrapper]\n"
+            "wrapper = {'value': wrapper}\nwrapper = {wrapper: 1}\nwrapper = wrapper.items()\n" + use
+        )
         ok, message = server.validate_code(code)
         assert ok is False
         assert "not allowed" in message.lower()

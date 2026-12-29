@@ -55,6 +55,10 @@ members are treated conservatively, while known data values, string-valued modul
 metadata, and ordinary built-in data types remain available for string and
 collection operations.
 
+Detailed source unions are conservatively summarized by module family once
+their per-binding limit is reached, constraining growth from mixed container
+roles rather than discarding their restrictions.
+
 If a deployment must resist intentionally hostile code, provide an external
 OS-enforced boundary, such as per-kernel containers with restricted mounts or
 distinct OS identities with restrictive filesystem permissions. Authentication,
