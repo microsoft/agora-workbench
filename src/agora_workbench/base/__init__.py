@@ -11,6 +11,7 @@ import os
 from abc import ABC, abstractmethod
 from ipaddress import ip_address
 from typing import TYPE_CHECKING, Any, Optional
+from urllib.parse import urlsplit
 
 import uvicorn
 from fastapi import HTTPException
@@ -24,6 +25,29 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 ALLOW_UNAUTHENTICATED_REMOTE_ENV_VAR = "AGORA_ALLOW_UNAUTHENTICATED_REMOTE"
+
+
+def _is_same_origin(request: Request, source: str, *, is_referer: bool = False) -> bool:
+    try:
+        parsed = urlsplit(source)
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or (not is_referer and (parsed.path or parsed.query or parsed.fragment))
+        ):
+            return False
+        default_ports = {"http": 80, "https": 443}
+        source_port = parsed.port if parsed.port is not None else default_ports[parsed.scheme]
+        target_port = request.url.port if request.url.port is not None else default_ports[request.url.scheme]
+        return (parsed.scheme, parsed.hostname, source_port) == (
+            request.url.scheme,
+            request.url.hostname,
+            target_port,
+        )
+    except (ValueError, KeyError):
+        return False
 
 
 def _is_loopback_bind_host(host: str) -> bool:
@@ -403,6 +427,38 @@ class BaseMCPServer(ABC):
                 if not requires_auth:
                     await self.app(scope, receive, send)
                     return
+
+                # No-op identities cannot distinguish a trusted client from a
+                # browser submitting a request on behalf of an unrelated site.
+                if self.server_instance._allows_unauthenticated_access():
+                    request = Request(scope)
+                    browser_headers = request.headers
+                    fetch_sites = browser_headers.getlist("sec-fetch-site")
+                    if (
+                        any(site not in {"same-origin", "none"} for site in fetch_sites)
+                        or any(not _is_same_origin(request, origin) for origin in browser_headers.getlist("origin"))
+                        or any(
+                            not _is_same_origin(request, referer, is_referer=True)
+                            for referer in browser_headers.getlist("referer")
+                        )
+                    ):
+                        await JSONResponse(
+                            {"error": "Cross-origin requests are not allowed with unauthenticated access."},
+                            status_code=403,
+                        )(scope, receive, send)
+                        return
+
+                    if scope.get("method", "POST") == "POST":
+                        content_types = browser_headers.getlist("content-type")
+                        if (
+                            len(content_types) != 1
+                            or content_types[0].split(";", 1)[0].strip().lower() != "application/json"
+                        ):
+                            await JSONResponse(
+                                {"error": "Unauthenticated requests require Content-Type: application/json."},
+                                status_code=415,
+                            )(scope, receive, send)
+                            return
 
                 headers = dict(scope.get("headers", []))
                 auth_header = headers.get(b"authorization", b"").decode("utf-8")

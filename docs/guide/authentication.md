@@ -26,7 +26,7 @@ class AuthConfig:
 
 ### No-op (local development)
 
-Disables authentication entirely — requests share a synthetic development identity:
+Disables token validation — accepted requests use a synthetic identity:
 
 ```python
 from agora_workbench.code_execution.auth import create_noop_auth_config
@@ -50,11 +50,19 @@ single-user development. This separate acknowledgement does not authenticate
 callers and does not replace the remote-bind acknowledgement below.
 
 !!! warning
-    Never use no-op auth in production. It accepts any request without validation.
+    Never use no-op auth in production. It does not validate client identity.
     Servers using it default to loopback and refuse non-loopback binds. If a
     loopback-only container port mapping or authenticated reverse proxy provides
     the external security boundary, set `AGORA_ALLOW_UNAUTHENTICATED_REMOTE=1`
     (or pass `allow_unauthenticated_remote=True`) to acknowledge that responsibility.
+
+Protected endpoints in no-op/open mode reject cross-origin browser requests,
+including opaque (`null`) origins and same-site requests from a different origin.
+POST requests must use `Content-Type: application/json` (optionally with
+a charset). Native MCP and server-to-server JSON clients can still omit the
+Authorization header. These checks also apply when an arbitrary bearer token is
+supplied; such a token does not authenticate a no-op client. Health, catalog, and
+OAuth discovery endpoints remain available without these restrictions.
 
 ### Azure Entra ID
 
