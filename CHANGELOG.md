@@ -10,6 +10,12 @@ changes that require action from existing users. Each entry there states who is 
 
 ## [Unreleased]
 
+### Fixed
+
+- Code validation now handles supported Python workflows more consistently,
+  with bounded provenance tracking and clearer execution trust documentation
+  ([#440](https://github.com/microsoft/agora-workbench/pull/440)).
+
 ## [0.4.5] - 2026-11-10
 
 ### Added
