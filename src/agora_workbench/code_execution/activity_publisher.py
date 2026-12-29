@@ -30,12 +30,15 @@ import collections
 import logging
 import os
 import time
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, TYPE_CHECKING
 
 import httpx
 from fastmcp.server.dependencies import get_http_request
 
 from agora_workbench.code_execution.sessions.context import AUTHENTICATED_USER_SCOPE_KEY, get_current_user_identity
+
+if TYPE_CHECKING:
+    from agora_workbench.code_execution.sessions import Session
 
 LOGGER = logging.getLogger(__name__)
 
@@ -109,7 +112,6 @@ class ActivityPublisher:
         """Enqueue an event for delivery. Always safe; never raises."""
         if not self.enabled:
             return
-        event = dict(event)
         user_identity = get_current_user_identity()
         # Discovery can precede an execution session and belongs to the caller.
         request_scoped = event.get("type") in {"tool_search", "data_searched", "skill_loaded", "workflow_planned"}
@@ -130,6 +132,21 @@ class ActivityPublisher:
             except Exception:  # noqa: BLE001 - observability must not affect execution
                 user_identity = None
                 LOGGER.debug("ActivityPublisher could not resolve event owner", exc_info=True)
+        self._enqueue_owned(event, user_identity)
+
+    def bind_session(self, session: "Session") -> Callable[[dict[str, Any]], None]:
+        """Capture ownership for delayed activity from an already-authorized session."""
+        session_id, user_identity = session.session_id, session.user_identity
+
+        def publish(event: dict[str, Any]) -> None:
+            self._enqueue_owned({**event, "session_id": session_id}, user_identity)
+
+        return publish
+
+    def _enqueue_owned(self, event: dict[str, Any], user_identity: Optional[str]) -> None:
+        if not self.enabled:
+            return
+        event = dict(event)
         # Capture ownership in the producing task, not the shared drain task.
         event["user_identity"] = user_identity
         event.setdefault("server", self.server_name)

@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+import queue
 import time
+from contextlib import asynccontextmanager
 from contextvars import Context as TaskContext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -32,6 +34,35 @@ from agora_workbench.code_execution.skills import Skill
 from agora_workbench.code_execution.tool_registry import StateTransition
 
 pytestmark = pytest.mark.unit
+
+
+def _register_trace_kernel(manager, session_id, trace):
+    client = MagicMock()
+    client.execute.return_value = "trace-msg"
+    client.get_iopub_msg = AsyncMock(
+        side_effect=[
+            {
+                "msg_type": "stream",
+                "parent_header": {"msg_id": "trace-msg"},
+                "content": {"name": "stdout", "text": json.dumps(trace)},
+            },
+            {"msg_type": "status", "parent_header": {"msg_id": "trace-msg"}, "content": {"execution_state": "idle"}},
+            queue.Empty(),
+        ]
+    )
+    client.get_shell_msg = AsyncMock(
+        return_value={
+            "msg_type": "execute_reply",
+            "parent_header": {"msg_id": "trace-msg"},
+            "content": {"status": "ok"},
+        }
+    )
+    kernel = MagicMock(shutdown_kernel=AsyncMock(), cleanup_resources=AsyncMock())
+    manager._kernels[session_id] = (kernel, client)
+    manager._kernel_last_used[session_id] = time.time()
+    manager._assign_kernel_generation(session_id)
+    manager._kernel_session_generations[session_id] = manager._session_generations[session_id]
+    return client
 
 
 @pytest.fixture(autouse=True)
@@ -231,7 +262,10 @@ async def test_pre_session_execution_failure_uses_validated_request_owner(monkey
 
 @pytest.mark.parametrize("observer_started", [False, True])
 @pytest.mark.parametrize("replacement_owner", [None, "replacement@tenant"])
-async def test_closed_session_job_retains_terminal_activity_owner(monkeypatch, observer_started, replacement_owner):
+@pytest.mark.parametrize("tracing", [False, True])
+async def test_closed_session_job_retains_terminal_activity_owner(
+    monkeypatch, observer_started, replacement_owner, tracing
+):
     import activity_ui.auth as ui_auth
     from activity_ui.server import create_app
 
@@ -245,6 +279,9 @@ async def test_closed_session_job_retains_terminal_activity_owner(monkeypatch, o
     )
     manager = server.session_manager
     session_id = manager.create_session(data={}, user_identity="owner@tenant", user_token="token", token_claims={})
+    if tracing:
+        _register_trace_kernel(manager, session_id, [])
+        monkeypatch.setattr(server, "_tool_tracing_active", lambda _sid: True)
     job = _BackgroundJob(
         job_id="job-1",
         session_id=session_id,
@@ -252,6 +289,7 @@ async def test_closed_session_job_retains_terminal_activity_owner(monkeypatch, o
         timeout=600,
         start_time=time.monotonic(),
         user_identity="owner@tenant",
+        kernel_generation=manager.get_kernel_generation(session_id),
     )
     job.task = asyncio.create_task(asyncio.Event().wait())
     manager._background_jobs[job.job_id] = job
@@ -293,6 +331,10 @@ async def test_closed_session_job_retains_terminal_activity_owner(monkeypatch, o
             manager.create_session(
                 data={}, user_identity=replacement_owner, user_token="new-token", token_claims={}, session_id=session_id
             )
+            if tracing:
+                _register_trace_kernel(
+                    manager, session_id, [{"tool_name": "replacement_tool", "args": {"private": "replacement data"}}]
+                )
         if observer is None:
             observer = asyncio.create_task(
                 _publish_job_finished_when_done(server, session_id, job.job_id), context=task_context
@@ -306,6 +348,7 @@ async def test_closed_session_job_retains_terminal_activity_owner(monkeypatch, o
         assert event["type"] == "job_finished"
         assert event["success"] is False
         assert "was closed while job" in event["error"]
+        assert event["tool_calls"] == []
         monkeypatch.setattr(ui_auth, "_validator", MagicMock(validate=AsyncMock(return_value={})))
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://ui") as ui:
             ingested = await ui.post("/events", json=event, headers={"Authorization": "Bearer writer-token"})
@@ -321,6 +364,107 @@ async def test_closed_session_job_retains_terminal_activity_owner(monkeypatch, o
             job.task.cancel()
         await asyncio.gather(job.task, *([observer] if observer is not None else []), return_exceptions=True)
         await manager.aclose_session(session_id)
+
+
+@pytest.mark.parametrize("replace_while_queued", [False, True])
+async def test_terminal_trace_is_fenced_after_waiting_for_kernel_lock(monkeypatch, replace_while_queued):
+    from agora_workbench.code_execution.code_execution import _publish_job_finished_when_done
+    from agora_workbench.code_execution.sessions.manager import _BackgroundJob
+
+    monkeypatch.setenv("ACTIVITY_UI_URL", "http://activity-ui")
+    server = CodeExecutionServer(
+        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
+        auth_config=create_noop_auth_config(),
+    )
+    manager = server.session_manager
+    session_id = manager.create_session(data={}, user_identity="owner@tenant", user_token="token", token_claims={})
+    client = _register_trace_kernel(manager, session_id, [{"tool_name": "original_tool"}])
+    job = _BackgroundJob(
+        job_id="job-1",
+        session_id=session_id,
+        msg_id="job-msg",
+        timeout=60,
+        start_time=time.monotonic(),
+        user_identity="owner@tenant",
+        kernel_generation=manager.get_kernel_generation(session_id),
+        status="completed",
+    )
+    job.task = asyncio.create_task(asyncio.sleep(0))
+    manager._background_jobs[job.job_id] = job
+    monkeypatch.setattr(server, "_tool_tracing_active", lambda _sid: True)
+    entered = asyncio.Event()
+    kernel_lock = manager._kernel_execution_lock
+
+    @asynccontextmanager
+    async def observed_lock(sid):
+        entered.set()
+        async with kernel_lock(sid):
+            yield
+
+    observer = None
+    replacement = None
+    try:
+        async with kernel_lock(session_id):
+            monkeypatch.setattr(manager, "_kernel_execution_lock", observed_lock)
+            observer = asyncio.create_task(_publish_job_finished_when_done(server, session_id, job.job_id))
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            if replace_while_queued:
+                await manager._shutdown_kernel(session_id, cleanup_artifacts=False)
+                replacement = _register_trace_kernel(manager, session_id, [{"tool_name": "replacement_tool"}])
+        await asyncio.wait_for(observer, timeout=5)
+        calls = server.activity_publisher._queue[0]["tool_calls"]
+        assert [call["tool_name"] for call in calls] == ([] if replace_while_queued else ["original_tool"])
+        if replacement is not None:
+            replacement.execute.assert_not_called()
+        else:
+            client.execute.assert_called_once()
+    finally:
+        if observer is not None:
+            await asyncio.gather(observer, return_exceptions=True)
+        await manager.aclose_session(session_id)
+
+
+@pytest.mark.parametrize("replace_parent", [False, True])
+@pytest.mark.parametrize("cancel_fails", [False, True])
+async def test_cancel_retains_verified_owner_across_parent_teardown(monkeypatch, replace_parent, cancel_fails):
+    monkeypatch.setenv("ACTIVITY_UI_URL", "http://activity-ui")
+    server = CodeExecutionServer(
+        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
+        auth_config=create_noop_auth_config(),
+    )
+    manager = server.session_manager
+    parent_id = manager.create_session(data={}, user_identity="owner@tenant", user_token="token", token_claims={})
+    parent = manager.get_session(parent_id)
+    monkeypatch.setattr(server, "_get_batch_parent_session_id", AsyncMock(return_value=parent_id))
+    monkeypatch.setattr(server, "_verify_session_ownership", AsyncMock(return_value=True))
+
+    async def cancel_payload(_batch_id):
+        await manager.aclose_session(parent_id)
+        parent.user_identity = "changed-after-verification@tenant"
+        if replace_parent:
+            manager.create_session(
+                data={},
+                user_identity="replacement@tenant",
+                user_token="new-token",
+                token_claims={},
+                session_id=parent_id,
+            )
+        if cancel_fails:
+            raise RuntimeError("Cancellation unavailable")
+        return {"status": "cancelled", "parent_session_id": parent_id}
+
+    monkeypatch.setattr(server, "_cancel_batch_payload", cancel_payload)
+    set_current_user_identity("ambient@tenant")
+    try:
+        tool = await server.mcp.get_tool("test_cancel_batch")
+        result = json.loads(await tool.fn(ctx=SimpleNamespace(session_id=None), batch_id="test-batch"))
+        assert (result.get("success") is False) is cancel_fails
+        event = server.activity_publisher._queue[0]
+        assert event["success"] is (not cancel_fails)
+        assert event["session_id"] == parent_id
+        assert event["user_identity"] == "owner@tenant"
+    finally:
+        await manager.aclose_session(parent_id)
 
 
 @pytest.mark.parametrize("record_state", ["missing", "wrong_session", "unowned"])
@@ -353,6 +497,28 @@ async def test_terminal_job_cannot_borrow_unverified_ownership(monkeypatch, reco
         await manager.aclose_session(session_id)
 
 
+def test_bound_session_publication_ignores_event_identity_metadata():
+    from agora_workbench.code_execution.sessions import Session
+
+    publisher = ActivityPublisher(server_name="test", ui_url="http://activity-ui")
+    session = Session(
+        session_id="verified-session",
+        data={},
+        session_type="test",
+        user_identity="verified-owner@tenant",
+        user_token="token",
+        token_claims={},
+    )
+    publish = publisher.bind_session(session)
+    session.user_identity = "changed-after-binding@tenant"
+    set_current_user_identity("ambient@tenant")
+
+    publish({"type": "batch_cancelled", "session_id": "forged-session", "user_identity": "forged@tenant"})
+
+    assert publisher._queue[0]["session_id"] == "verified-session"
+    assert publisher._queue[0]["user_identity"] == "verified-owner@tenant"
+
+
 @pytest.mark.parametrize("context_identity", [None, "stale-context@tenant"])
 @pytest.mark.parametrize("outcome", ["missing_batch", "access_denied", "cancellation_failed", "cancelled"])
 async def test_cancellation_activity_is_visible_only_to_its_trusted_owner(monkeypatch, context_identity, outcome):
@@ -378,7 +544,7 @@ async def test_cancellation_activity_is_visible_only_to_its_trusted_owner(monkey
         else AsyncMock(side_effect=RuntimeError("Cancellation unavailable"))
     )
     monkeypatch.setattr(server, "_cancel_batch_payload", cancel_payload)
-    parent = SimpleNamespace(user_identity="session-owner@tenant")
+    parent = SimpleNamespace(session_id="parent-session", user_identity="session-owner@tenant")
     server.session_manager = MagicMock()
 
     def get_session(session_id):

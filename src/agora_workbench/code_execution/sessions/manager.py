@@ -2364,6 +2364,30 @@ class SessionManager:
             return None
         return job.user_identity or None
 
+    async def execute_code_for_job_kernel(
+        self, job_id: str, *, session_id: str, code: str, timeout: float
+    ) -> Optional[Tuple[str, str, bool, list[dict], list[dict]]]:
+        """Execute only in a retained job's live kernel, never starting a replacement."""
+        job = self._background_jobs.get(job_id)
+        if job is None or job.session_id != session_id or job.kernel_generation is None:
+            return None
+        generation = job.kernel_generation
+        try:
+            async with self.session_resource_operation(session_id):
+                async with self._kernel_execution_lock(session_id):
+                    if self._get_running_job_for_session(session_id):
+                        return None
+                    return await self._execute_code_locked(
+                        session_id=session_id,
+                        code=code,
+                        timeout=timeout,
+                        working_dir=None,
+                        user_identity=job.user_identity,
+                        expected_kernel_generation=generation,
+                    )
+        except ValueError:
+            return None
+
     async def await_background_job(self, job_id: str) -> Optional[dict[str, Any]]:
         """Wait for a background job's task to reach a terminal state, then return its status.
 
@@ -2613,10 +2637,23 @@ class SessionManager:
         timeout: float,
         working_dir: Optional[str],
         user_identity: Optional[str],
+        expected_kernel_generation: Optional[int] = None,
     ) -> Tuple[str, str, bool, list[dict], list[dict]]:
         """Inner kernel-execution body; runs under :meth:`_get_kernel_execute_lock`."""
-        km, kc = await self._get_or_create_kernel(session_id, working_dir, user_identity=user_identity)
-        kernel_generation = self.get_kernel_generation(session_id)
+        if expected_kernel_generation is None:
+            km, kc = await self._get_or_create_kernel(session_id, working_dir, user_identity=user_identity)
+            kernel_generation = self.get_kernel_generation(session_id)
+        else:
+            with self._session_lifecycle_lock:
+                if (
+                    self.get_kernel_generation(session_id) != expected_kernel_generation
+                    or session_id not in self._kernels
+                    or session_id in self._closing_session_ids
+                    or self._kernel_session_generations.get(session_id) != self._session_generations.get(session_id)
+                ):
+                    return "", "Original background-job kernel is no longer available.", False, [], []
+                km, kc = self._kernels[session_id]
+                kernel_generation = expected_kernel_generation
         code = self._prepare_outputs_preamble(session_id) + code
 
         # Snapshot the outputs dir before executing so we can diff against

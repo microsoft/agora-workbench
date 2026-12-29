@@ -3290,7 +3290,7 @@ else:
             finally:
                 self._clear_auth_context()
 
-        async def _restore_auth_and_verify_batch_access(ctx: Context, batch_id: str) -> str:
+        async def _restore_auth_and_verify_batch_access(ctx: Context, batch_id: str) -> "Session":
             transport_session_id = None
             if ctx:
                 try:
@@ -3306,7 +3306,7 @@ else:
             request_token = get_current_request_token()
             if not await self._verify_session_ownership(parent_session, request_token):
                 raise HTTPException(status_code=403, detail="Not authorized to access this batch")
-            return parent_session_id
+            return parent_session
 
         async def check_batch(ctx: Context, batch_id: str) -> str:
             try:
@@ -3321,10 +3321,13 @@ else:
 
         async def cancel_batch(ctx: Context, batch_id: str) -> str:
             parent_session_id = None
+            publish_activity = self.activity_publisher.publish_nowait
             try:
-                parent_session_id = await _restore_auth_and_verify_batch_access(ctx, batch_id)
+                parent_session = await _restore_auth_and_verify_batch_access(ctx, batch_id)
+                parent_session_id = parent_session.session_id
+                publish_activity = self.activity_publisher.bind_session(parent_session)
                 payload = await self._cancel_batch_payload(batch_id)
-                self.activity_publisher.publish_nowait(
+                publish_activity(
                     {
                         "type": "batch_cancelled",
                         "description": f"cancel_batch {batch_id} ({payload.get('status')})",
@@ -3336,7 +3339,7 @@ else:
                 return json.dumps(payload, indent=2)
             except Exception as e:
                 LOGGER.error(f"cancel_batch failed for {batch_id}: {e}", exc_info=True)
-                self.activity_publisher.publish_nowait(
+                publish_activity(
                     {
                         "type": "batch_cancelled",
                         "description": f"cancel_batch {batch_id} failed: {type(e).__name__}",
