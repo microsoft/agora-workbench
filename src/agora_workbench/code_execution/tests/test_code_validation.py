@@ -72,6 +72,30 @@ class TestBasicValidation:
         assert actual == values
         assert [type(value) for value in actual] == [type(value) for value in values]
 
+    def test_unknown_node_kinds_reuse_decode_local_classes(self):
+        future_type = type("FutureExpression", (ast.expr,), {"_fields": ("value",)})
+        future_statement = type("FutureStatement", (ast.stmt,), {"_fields": ("value",)})
+        tree = ast.Module(body=[], type_ignores=[])
+        for value in range(64):
+            tree.body.append(future_statement(value=future_type(value=ast.Constant(value=value))))
+        payload = syntax_validation._encode_tree(tree)
+
+        restored = syntax_validation._decode_tree(payload)
+        assert isinstance(restored, ast.Module)
+        nodes = [node for node in ast.walk(restored) if type(node).__name__ == "FutureExpression"]
+
+        assert len(nodes) == 64
+        assert len({type(node) for node in nodes}) == 1
+        assert isinstance(nodes[0], ast.expr)
+        assert len({type(node) for node in restored.body}) == 1
+        assert isinstance(restored.body[0], ast.stmt)
+        assert type(restored.body[0]) is not type(nodes[0])
+        assert [node.value.value for node in nodes] == list(range(64))
+        repeated = syntax_validation._decode_tree(payload)
+        assert isinstance(repeated, ast.Module)
+        other = next(node for node in ast.walk(repeated) if type(node).__name__ == "FutureExpression")
+        assert type(other) is not type(nodes[0])
+
     def test_deep_valid_expression_accepted(self, server):
         code = "value = " + " - ".join(["1"] * 600)
         assert server.validate_code(code) == (True, None)
@@ -116,6 +140,10 @@ class TestBasicValidation:
             '"λ docs"; from __future__ import annotations; π = "<blob>example</blob>"',
             '"""module\ndocs"""\r\nfrom __future__ import (\r\n annotations,\r\n)\r\n'
             'path = ("<blob>" # comment\r\n "example</blob>")',
+            "path = f\"{'<blob>example</blob>'}\"",
+            "π = f\"λ {str('<blob>example</blob>')}\"",
+            'path = f"""{(\n\'<blob>\'\n\'example</blob>\'\n)}"""',
+            'path = f"""{f"{\'<blob>example</blob>\'}"}"""',
         ],
     )
     def test_legacy_source_ranges_preserved(self, monkeypatch, code):
@@ -511,6 +539,28 @@ class TestPublicExecutionValidation:
         assert payload["success"] is True
         session.data_manager.get_cache_path.assert_awaited_once_with("<blob>example</blob>")
         assert "<blob>example</blob>" not in kernel.await_args.kwargs["code"]
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "path = f\"{'<blob>example</blob>'}\"",
+            "π = f\"λ {str('<blob>example</blob>')}\"",
+            'path = f"""{(\n\'<blob>\'\n\'example</blob>\'\n)}"""',
+        ],
+    )
+    @pytest.mark.parametrize("python_version", ["python3.6", "python3.7"])
+    async def test_legacy_fstring_assets(self, server, public_execution, code, python_version):
+        python = shutil.which(python_version)
+        if python is None:
+            pytest.skip(f"{python_version} is not installed")
+        server._python_executable = Path(python)
+        execute, session, kernel = public_execution
+
+        payload = json.loads(await execute(None, code))
+
+        assert payload["success"] is True, payload.get("error")
+        session.data_manager.get_cache_path.assert_awaited_once_with("<blob>example</blob>")
+        assert "<blob>" not in kernel.await_args.kwargs["code"]
 
     @pytest.mark.parametrize("execution_mode", ["sync", "async_only", "adaptive"])
     async def test_invalid_future_import_does_not_resolve_assets(self, server, public_execution, execution_mode):

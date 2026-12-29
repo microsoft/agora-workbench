@@ -95,6 +95,47 @@ def _add_legacy_end_locations(tree, code):
             elif token.type not in (tokenize.NL, tokenize.COMMENT):
                 statement_end = end
 
+    # Legacy tokenize treats f-strings as one token; use the AST's inner starts.
+    missing = [
+        (position, nodes) for position, nodes in literals.items() if getattr(nodes[0], "end_lineno", None) is None
+    ]
+    if not missing:
+        return
+
+    import bisect
+    import re
+
+    source = "".join(lines).encode("utf-8")
+    line_offsets = [0] + [match.end() for match in re.finditer(b"\n", source)]
+    literal_prefix = re.compile(b"[rRuUbBfF]{0,2}(\"\"\"|'''|\"|')")
+
+    def literal_end(match):
+        quote = match.group(1)
+        cursor = match.end()
+        while cursor < len(source):
+            if source.startswith(b"\\", cursor):
+                cursor += 2
+            elif source.startswith(quote, cursor):
+                return cursor + len(quote)
+            else:
+                cursor += 1
+        raise ValueError("Unable to recover string literal source range")
+
+    for (line, column), nodes in missing:
+        match = literal_prefix.match(source, line_offsets[line - 1] + column)
+        if match is None:
+            raise ValueError("Unable to locate string literal source range")
+        while True:
+            end = literal_end(match)
+            cursor = end
+            while cursor < len(source) and source[cursor] in b" \t\r\n\f":
+                cursor += 1
+            match = literal_prefix.match(source, cursor)
+            if match is None:
+                break
+        end_line = bisect.bisect_right(line_offsets, end) - 1
+        set_end(nodes, (end_line + 1, end - line_offsets[end_line]))
+
 
 def _encode_tree(value):
     """Keep JSON nesting independent of AST depth using a flat reference table."""
@@ -139,6 +180,7 @@ def _encode_tree(value):
 def _decode_tree(value):
     """Rebuild children before parents without recursive Python calls."""
     decoded = {}
+    fallback_types = {}
     legacy_literal_fields = {"Str": "s", "Bytes": "s", "Num": "n", "NameConstant": "value"}
 
     def decode(item):
@@ -186,7 +228,10 @@ def _decode_tree(value):
         node_type = getattr(ast, node_name, None)
         if node_type is None:
             # New grammar nodes still expose all children to the policy walker.
-            node_type = type(record["node"], (getattr(ast, record["base"]),), {"_fields": tuple(fields)})
+            node_type = fallback_types.get(node_name)
+            if node_type is None:
+                node_type = type(node_name, (getattr(ast, record["base"]),), {"_fields": tuple(fields)})
+                fallback_types[node_name] = node_type
         node = node_type(**fields)
         if type(node).__name__ == record["node"]:
             # Include newer fields on existing node types (e.g. type_params).
