@@ -617,6 +617,197 @@ async def test_send_activity_retains_authorized_owner_during_publisher_await(mon
         await manager.aclose_session(session_id)
 
 
+async def _assert_parallel_event_visibility(monkeypatch, event):
+    import activity_ui.auth as ui_auth
+    from activity_ui.server import create_app
+
+    monkeypatch.setattr(ui_auth, "_validator", MagicMock(validate=AsyncMock(return_value={})))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://ui") as ui:
+        response = await ui.post("/events", json=event, headers={"Authorization": "Bearer writer-token"})
+        assert response.status_code == 200
+        visible_jobs = {}
+        for reader in ["owner@tenant", "replacement@tenant"]:
+            token = ui_auth.mint_stream_token("reader", user_identity=reader)
+            feed = await ui.get("/events/recent", params={"token": token})
+            assert feed.status_code == 200
+            visible_jobs[reader] = [entry["job_id"] for entry in feed.json()]
+        assert visible_jobs == {"owner@tenant": [event["job_id"]], "replacement@tenant": []}
+
+
+@pytest.mark.parametrize("transition", ["unchanged", "closed", "reused"])
+@pytest.mark.parametrize("outcome", ["success", "execution_failure", "capture_error", "cancelled"])
+async def test_parallel_activity_retains_owner_while_waiting_to_publish(monkeypatch, transition, outcome):
+    waiting = asyncio.Event()
+
+    class ObservedLock(asyncio.Lock):
+        async def acquire(self):
+            if self.locked():
+                waiting.set()
+            return await super().acquire()
+
+    monkeypatch.setenv("ACTIVITY_UI_URL", "http://activity-ui")
+    server = CodeExecutionServer(
+        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
+        auth_config=create_noop_auth_config(default_user_id="owner", default_tenant_id="tenant"),
+    )
+    manager = server.session_manager
+    server._parallel_state_lock = state_lock = ObservedLock()
+    parent_id = manager.create_session(
+        data={},
+        user_identity="owner@tenant",
+        user_token="owner-token",
+        token_claims={"oid": "owner", "tid": "tenant", "exp": time.time() + 300},
+    )
+    display_data = "<svg xmlns='http://www.w3.org/2000/svg'><text>owner-display</text></svg>"
+    code = f"print('owner-output')\nfrom IPython.display import SVG, display\ndisplay(SVG({display_data!r}))"
+    if outcome == "execution_failure":
+        code += "\nraise ValueError('owner-error')"
+    if outcome == "capture_error":
+        monkeypatch.setattr(server, "_capture_result_variable", AsyncMock(side_effect=RuntimeError("capture failed")))
+    worker = None
+    holding_lock = False
+    try:
+        tool = await server.mcp.get_tool("test_parallel_execute")
+        launched = json.loads(
+            await tool.fn(
+                ctx=SimpleNamespace(session_id=parent_id),
+                code=code,
+                inputs=[{}],
+                timeout=10,
+                result_variable="result" if outcome == "capture_error" else "",
+                export_variable="",
+            )
+        )
+        job = server._parallel_jobs[launched["jobs"][0]["job_id"]]
+        child_id = job["session_id"]
+        worker = job["task"]
+        client = _register_trace_kernel(manager, child_id, [])
+        messages = [
+            {"msg_type": "stream", "content": {"name": "stdout", "text": "owner-output\n"}},
+            {"msg_type": "display_data", "content": {"data": {"image/svg+xml": display_data}, "metadata": {}}},
+        ]
+        if outcome == "execution_failure":
+            messages.append({"msg_type": "error", "content": {"traceback": ["ValueError: owner-error"]}})
+        messages.append({"msg_type": "status", "content": {"execution_state": "idle"}})
+        client.get_iopub_msg.side_effect = [
+            {**message, "parent_header": {"msg_id": "trace-msg"}} for message in messages
+        ] + [queue.Empty()]
+
+        await state_lock.acquire()
+        holding_lock = True
+        await asyncio.wait_for(waiting.wait(), timeout=5)
+        if transition != "unchanged":
+            await asyncio.wait_for(manager.aclose_session(child_id), timeout=5)
+        if transition == "reused":
+            manager.create_session(
+                data={},
+                user_identity="replacement@tenant",
+                user_token="new-token",
+                token_claims={},
+                session_id=child_id,
+            )
+        if outcome == "cancelled":
+            worker.cancel()
+        holding_lock = False
+        state_lock.release()
+        if outcome == "cancelled":
+            with pytest.raises(asyncio.CancelledError):
+                await worker
+        else:
+            await asyncio.wait_for(worker, timeout=5)
+
+        assert job["status"] == (
+            "completed" if outcome == "success" else "cancelled" if outcome == "cancelled" else "failed"
+        )
+        assert len(server.activity_publisher._queue) == 1
+        event = server.activity_publisher._queue[0]
+        assert event["session_id"] == child_id
+        assert event["job_id"] == job["job_id"]
+        assert event["code"] == code
+        assert event["success"] is (outcome == "success")
+        if outcome in {"success", "execution_failure"}:
+            assert event["stdout"] == "owner-output\n"
+            assert event["displays"][0]["data"] == display_data
+        elif outcome == "cancelled":
+            assert event["error"] == "cancelled"
+        else:
+            assert event["error"] == "capture failed"
+        await _assert_parallel_event_visibility(monkeypatch, event)
+    finally:
+        if holding_lock:
+            state_lock.release()
+        if worker is not None and not worker.done():
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+        await manager.aclose_session(parent_id)
+
+
+@pytest.mark.parametrize("transition", ["closed", "reused"])
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_queued_parallel_activity_keeps_owner_without_executing_replacement(monkeypatch, transition, cancelled):
+    from agora_workbench.code_execution.code_execution_models import CodeExecutionResult
+
+    waiting = asyncio.Event()
+
+    class ObservedSemaphore(asyncio.Semaphore):
+        async def acquire(self):
+            waiting.set()
+            return await super().acquire()
+
+    monkeypatch.setenv("ACTIVITY_UI_URL", "http://activity-ui")
+    server = CodeExecutionServer(
+        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
+        auth_config=create_noop_auth_config(),
+    )
+    manager = server.session_manager
+    server._parallel_semaphore = semaphore = ObservedSemaphore(0)
+    execute = AsyncMock(return_value=CodeExecutionResult(success=True, stdout="replacement output"))
+    monkeypatch.setattr(server, "_execute_code_with_tracing", execute)
+    parent_id = manager.create_session(data={}, user_identity="owner@tenant", user_token="owner-token", token_claims={})
+    worker = None
+    try:
+        launched = await server._parallel_execute_for_session(
+            parent_session=manager.get_session(parent_id),
+            code="print('owner code')",
+            inputs=[{}],
+            timeout=10,
+            result_variable="",
+        )
+        job = server._parallel_jobs[launched["jobs"][0]["job_id"]]
+        child_id = job["session_id"]
+        worker = job["task"]
+        await asyncio.wait_for(waiting.wait(), timeout=5)
+        await manager.aclose_session(child_id)
+        if transition == "reused":
+            manager.create_session(
+                data={},
+                user_identity="replacement@tenant",
+                user_token="new-token",
+                token_claims={},
+                session_id=child_id,
+            )
+        if cancelled:
+            worker.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await worker
+        else:
+            semaphore.release()
+            await asyncio.wait_for(worker, timeout=5)
+        execute.assert_not_awaited()
+        assert job["status"] == ("cancelled" if cancelled else "failed")
+        assert semaphore.locked() is cancelled
+        assert len(server.activity_publisher._queue) == 1
+        event = server.activity_publisher._queue[0]
+        assert event["success"] is False
+        assert event["session_id"] == child_id
+        await _assert_parallel_event_visibility(monkeypatch, event)
+    finally:
+        if worker is not None and not worker.done():
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+        await manager.aclose_session(parent_id)
+
+
 @pytest.mark.parametrize("context_identity", [None, "stale-context@tenant"])
 @pytest.mark.parametrize("outcome", ["missing_batch", "access_denied", "cancellation_failed", "cancelled"])
 async def test_cancellation_activity_is_visible_only_to_its_trusted_owner(monkeypatch, context_identity, outcome):

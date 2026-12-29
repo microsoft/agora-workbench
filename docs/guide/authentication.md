@@ -110,6 +110,9 @@ the parent session is closed or its ID is reused during cancellation.
 Send activity also captures the authorized session's ownership before awaiting
 artifact materialization or publication, retaining it through session teardown
 or reuse on both success and failure.
+Parallel jobs bind their child session's owner before concurrency waits and
+retain it through terminal publication, including failures and cancellation.
+Their execution and result extraction share a generation-bound session lease.
 Terminal background-job activity uses the job's retained owner snapshot, so
 session teardown or reuse of its ID does not change the terminal event's owner.
 Background-job trace reads are restricted to the job's original live kernel

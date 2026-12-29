@@ -2447,7 +2447,7 @@ else:
         self,
         *,
         job_id: str,
-        session_id: str,
+        session: "Session",
         code: str,
         timeout: int,
         result_variable: str,
@@ -2461,28 +2461,36 @@ else:
         is only released if it was successfully acquired, so a CancelledError
         raised while waiting does not release a slot that was never taken.
         """
+        session_id = session.session_id
+        publish_activity = self.activity_publisher.bind_session(session)
         try:
+            # Capture admission before queuing so a reused ID cannot target another session.
+            resource_operation = self.session_manager.session_resource_operation(session_id)
             if semaphore is not None:
                 # CancelledError raised here means the task was cancelled while
                 # waiting for a free slot.  We haven't acquired anything, so the
                 # except block below handles the status update and we propagate.
                 await semaphore.acquire()
             try:
-                session = self.session_manager.get_session(session_id)
-                set_current_session(session)
-                await self._inject_tool_proxies(session_id)
-                result = await self._execute_code_with_tracing(code=code, timeout=timeout)
-                self.session_manager.update_session(session_id, session)
+                async with resource_operation:
+                    if self.session_manager.get_session(session_id) is not session:
+                        raise ValueError(f"Session {session_id} was replaced or is closing")
+                    set_current_session(session)
+                    await self._inject_tool_proxies(session_id)
+                    result = await self._execute_code_with_tracing(code=code, timeout=timeout)
+                    self.session_manager.update_session(session_id, session)
 
-                payload = await self._capture_result_variable(session_id, result_variable) if result.success else None
-                export = None
-                batch = self._parallel_batches[batch_id]
-                if batch.get("export_variable"):
-                    export = (
-                        await self._stage_parallel_export(batch, session_id, job_id)
-                        if result.success
-                        else {"status": "skipped", "reason": "execution_failed"}
+                    payload = (
+                        await self._capture_result_variable(session_id, result_variable) if result.success else None
                     )
+                    export = None
+                    batch = self._parallel_batches[batch_id]
+                    if batch.get("export_variable"):
+                        export = (
+                            await self._stage_parallel_export(batch, session_id, job_id)
+                            if result.success
+                            else {"status": "skipped", "reason": "execution_failed"}
+                        )
                 status = "completed" if result.success else "failed"
                 async with self._parallel_state_lock:
                     self._parallel_jobs[job_id].update(
@@ -2494,7 +2502,7 @@ else:
                             "export": export,
                         }
                     )
-                self.activity_publisher.publish_nowait(
+                publish_activity(
                     {
                         "type": "code_executed" if result.success else "code_failed",
                         "description": f"Parallel job {job_id} {status}",
@@ -2518,7 +2526,7 @@ else:
         except asyncio.CancelledError:
             async with self._parallel_state_lock:
                 self._parallel_jobs[job_id].update({"status": "cancelled", "completed_at": time.monotonic()})
-            self.activity_publisher.publish_nowait(
+            publish_activity(
                 {
                     "type": "code_failed",
                     "description": f"Parallel job {job_id} cancelled",
@@ -2541,7 +2549,7 @@ else:
                         "result": CodeExecutionResult(success=False, error=str(exc)).model_dump(),
                     }
                 )
-            self.activity_publisher.publish_nowait(
+            publish_activity(
                 {
                     "type": "code_failed",
                     "description": f"Parallel job {job_id} failed",
@@ -2924,7 +2932,7 @@ else:
                     task = asyncio.create_task(
                         self._run_parallel_job(
                             job_id=job_id,
-                            session_id=child_session_id,
+                            session=self.session_manager.get_session(child_session_id),
                             code=full_code,
                             timeout=timeout,
                             result_variable=result_variable,
