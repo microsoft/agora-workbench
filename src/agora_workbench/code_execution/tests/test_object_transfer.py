@@ -617,7 +617,13 @@ def test_streaming_receive_endpoint_uses_versioned_incremental_path(tmp_path, mo
     from .. import server as server_module
 
     server = CodeExecutionServer(
-        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
+        server_config=ServerConfig(
+            name="test",
+            type="uv",
+            description="Test",
+            dependency_file="# Test",
+            allow_unauthenticated_object_transfer=True,
+        ),
         auth_config=create_noop_auth_config(),
         working_dir=tmp_path,
     )
@@ -680,7 +686,13 @@ def test_receive_endpoint_rejects_unsafe_correlation_metadata_without_disclosure
     from .. import server as server_module
 
     server = CodeExecutionServer(
-        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
+        server_config=ServerConfig(
+            name="test",
+            type="uv",
+            description="Test",
+            dependency_file="# Test",
+            allow_unauthenticated_object_transfer=True,
+        ),
         auth_config=create_noop_auth_config(),
         working_dir=tmp_path,
     )
@@ -753,7 +765,13 @@ def test_receive_endpoint_rejects_unknown_explicit_protocol_version_before_legac
 
     monkeypatch.setattr(Request, "json", fail_if_json_called)
     server = CodeExecutionServer(
-        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
+        server_config=ServerConfig(
+            name="test",
+            type="uv",
+            description="Test",
+            dependency_file="# Test",
+            allow_unauthenticated_object_transfer=True,
+        ),
         auth_config=create_noop_auth_config(),
         working_dir=tmp_path,
     )
@@ -788,7 +806,13 @@ def test_receive_endpoint_without_version_header_streams_legacy_without_request_
 
     monkeypatch.setattr(Request, "json", fail_if_json_called)
     server = CodeExecutionServer(
-        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
+        server_config=ServerConfig(
+            name="test",
+            type="uv",
+            description="Test",
+            dependency_file="# Test",
+            allow_unauthenticated_object_transfer=True,
+        ),
         auth_config=create_noop_auth_config(),
         working_dir=tmp_path,
     )
@@ -834,7 +858,13 @@ def test_receive_endpoint_rejects_staging_replacement_before_kernel_read(
     from .. import server as server_module
 
     server = CodeExecutionServer(
-        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
+        server_config=ServerConfig(
+            name="test",
+            type="uv",
+            description="Test",
+            dependency_file="# Test",
+            allow_unauthenticated_object_transfer=True,
+        ),
         auth_config=create_noop_auth_config(),
         working_dir=tmp_path,
     )
@@ -948,7 +978,13 @@ def test_legacy_endpoint_rejects_declared_oversized_body_before_streaming(tmp_pa
 
     monkeypatch.setattr(Request, "stream", fail_if_streamed)
     server = CodeExecutionServer(
-        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
+        server_config=ServerConfig(
+            name="test",
+            type="uv",
+            description="Test",
+            dependency_file="# Test",
+            allow_unauthenticated_object_transfer=True,
+        ),
         auth_config=create_noop_auth_config(),
         working_dir=tmp_path,
     )
@@ -1012,7 +1048,13 @@ def test_receive_endpoint_cleans_private_stage_when_initialization_fails(tmp_pat
     monkeypatch.setattr(server_module.os, "open", fail_open)
     monkeypatch.setattr(server_module.os, "fstat", fail_fstat)
     server = CodeExecutionServer(
-        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
+        server_config=ServerConfig(
+            name="test",
+            type="uv",
+            description="Test",
+            dependency_file="# Test",
+            allow_unauthenticated_object_transfer=True,
+        ),
         auth_config=create_noop_auth_config(),
         working_dir=tmp_path,
     )

@@ -17,6 +17,18 @@ changes that require action from existing users. Each entry there states who is 
   default-page behavior
   ([#444](https://github.com/microsoft/agora-workbench/pull/444)).
 
+### Breaking
+
+- Authenticated-proxy Activity UI deployments must explicitly set
+  `ACTIVITY_UI_TRUST_PROXY_IDENTITY=true` to use proxy-provided identities
+  ([#437](https://github.com/microsoft/agora-workbench/pull/437)).
+- Batch Python-object export and collection now require explicit server opt-in;
+  data-only batch summaries remain available
+  ([#438](https://github.com/microsoft/agora-workbench/pull/438)).
+- Development-mode deployments must explicitly enable object receipt;
+  authenticated, owner-only object transfers remain supported
+  ([#439](https://github.com/microsoft/agora-workbench/pull/439)).
+
 ## [0.4.5] - 2026-11-10
 
 ### Added

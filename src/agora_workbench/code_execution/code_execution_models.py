@@ -277,10 +277,10 @@ class ServerConfig(BaseModel):
 
     **Execution** — code execution policy:
         max_timeout, default_timeout, output_truncation_threshold,
-        parallel_max_concurrency, kernel_network_mode
+        parallel_max_concurrency, allow_unsafe_batch_exports, kernel_network_mode
 
     **Features** — optional server capabilities:
-        tool_search_backend, peer_registry
+        tool_search_backend, peer_registry, allow_unauthenticated_object_transfer
 
     For fields that also have an environment variable counterpart (e.g.,
     output_truncation_threshold / CODE_OUTPUT_TRUNCATION_THRESHOLD), the
@@ -449,6 +449,16 @@ class ServerConfig(BaseModel):
             "PARALLEL_EXECUTE_MAX_CONCURRENCY env var (default: 0)."
         ),
     )
+    allow_unsafe_batch_exports: bool = Field(
+        default=False,
+        strict=True,
+        description=(
+            "Server-operator opt-in for trusted-code-only batch object export and collection. "
+            "dill serialization and reconstruction can execute code outside submitted-code validation, "
+            "including in the parent kernel. Disabled by default; untrusted workloads must use "
+            "result_variable summaries or portable data files instead. Not an agent-controlled option."
+        ),
+    )
     kernel_network_mode: Optional[Literal["inherit", "isolated", "seccomp"]] = Field(
         default=None,
         description=(
@@ -519,6 +529,18 @@ class ServerConfig(BaseModel):
             "Only names in this allow-list are reachable — the agent cannot send to arbitrary URLs. "
             "A plain-HTTP registry peer is trusted as configured (the operator chose the scheme "
             "in the URL), so it need not also appear in ``OBJECT_TRANSFER_TRUSTED_HTTP_HOSTS``."
+        ),
+    )
+    allow_unauthenticated_object_transfer: bool = Field(
+        default=False,
+        strict=True,
+        description=(
+            "Operator acknowledgement for arbitrary-object receipt without validating authentication, "
+            "for trusted single-user development only. Disabled by default for no-op/open auth, "
+            "including validators that accept unvalidated tokens. Authenticated owner-only transfers "
+            "remain enabled. Object reconstruction executes trusted code in the receiving kernel "
+            "outside submitted-code validation. This is not an agent-controlled option or a substitute "
+            "for authentication, process isolation, or the remote-bind acknowledgement."
         ),
     )
 
