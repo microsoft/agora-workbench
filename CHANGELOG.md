@@ -10,6 +10,13 @@ changes that require action from existing users. Each entry there states who is 
 
 ## [Unreleased]
 
+### Changed
+
+- Release package builds and candidate-installation checks no longer reuse a
+  shared dependency cache; candidate refs, approval gates, and artifact handoffs
+  remain unchanged
+  ([#455](https://github.com/microsoft/agora-workbench/pull/455)).
+
 ## [0.4.5] - 2026-11-10
 
 ### Added
