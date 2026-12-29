@@ -10,6 +10,13 @@ changes that require action from existing users. Each entry there states who is 
 
 ## [Unreleased]
 
+### Changed
+
+- Documentation deployment separates preparation from publication, including
+  reusable-workflow handoffs, while preserving version history, aliases, and
+  default-page behavior
+  ([#444](https://github.com/microsoft/agora-workbench/pull/444)).
+
 ### Breaking
 
 - Authenticated-proxy Activity UI deployments must explicitly set
