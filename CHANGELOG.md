@@ -10,6 +10,12 @@ changes that require action from existing users. Each entry there states who is 
 
 ## [Unreleased]
 
+### Changed
+
+- Documentation builds and publishing run in separate jobs, with repository
+  write permissions limited to the final publishing step
+  ([#454](https://github.com/microsoft/agora-workbench/pull/454)).
+
 ## [0.4.5] - 2026-11-10
 
 ### Added
