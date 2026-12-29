@@ -14,10 +14,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from agora_workbench.data_lake import ResourceOwnership
+from agora_workbench.data_lake.errors import InvalidRequestError
 
 from ...data_access.artifact_resolvers import SearchIndexArtifactResolver
 from ...data_access.fetchers import AssetFetcher, BlobFetcher
-from ...data_access.manager import DataLakeDataManager
+from ...data_access.manager import DataLakeDataManager, _catalog_integration_data_manager
+from ...sessions import Session
 
 
 @pytest.fixture(autouse=True)
@@ -171,6 +173,109 @@ class TestDataLakeDataManagerInit:
         assert _get_blob_fetcher(manager).credential is injected_credential
 
 
+class TestLocalAssetPolicy:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "reference",
+        [
+            "<local>az://account/container/file.csv</local>",
+            "<local>abfss://container@account.dfs.core.windows.net/file.csv</local>",
+            "<local>https://account.blob.core.windows.net/container/file.csv</local>",
+            "<local>https://example.com/file.csv",
+            "<local>file://remote-host/shared/file.csv</local>",
+        ],
+    )
+    @pytest.mark.parametrize("cached", [False, True])
+    async def test_remote_local_reference_cannot_reach_a_backend(self, reference, cached, mock_storage_credential):
+        manager = DataLakeDataManager(extra_fetchers=[RecordingFetcher()])
+        try:
+            if cached:
+                cached_path = manager._cache_dir / "cached.csv"
+                cached_path.write_bytes(b"cached")
+                artifact_id = reference.removeprefix("<local>").removesuffix("</local>")
+                manager._cache_index[artifact_id] = cached_path
+            with patch.object(manager, "_fetch_asset_to_file", new_callable=AsyncMock) as fetch:
+                with pytest.raises((InvalidRequestError, ValueError)):
+                    await manager.get_cache_path(reference)
+                fetch.assert_not_awaited()
+            mock_storage_credential.get_token.assert_not_awaited()
+        finally:
+            await manager.aclose()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("roots", [None, []])
+    async def test_default_scope_is_only_the_private_cache(self, tmp_path, roots):
+        source = tmp_path / "outside.csv"
+        source.write_bytes(b"outside")
+        manager = DataLakeDataManager(allowed_local_roots=roots)
+        try:
+            owned = manager._cache_dir / "owned.csv"
+            owned.write_bytes(b"owned")
+            manager._cache_index[str(source)] = owned
+            with pytest.raises(PermissionError, match="outside allowed roots"):
+                await manager.get_cache_path(f"<local>{source}</local>")
+            cached = await manager.get_cache_path(f"<local>{owned}</local>")
+            assert cached.read_bytes() == b"owned"
+        finally:
+            await manager.aclose()
+
+    @pytest.mark.asyncio
+    async def test_default_session_cannot_read_another_session_cache(self):
+        sessions = [Session(str(index), {}, "python", "user", "token", {}) for index in range(2)]
+        try:
+            source = sessions[0].data_manager._cache_dir / "private.csv"
+            source.write_bytes(b"private")
+            with pytest.raises(PermissionError, match="outside allowed roots"):
+                await sessions[1].data_manager.get_cache_path(f"<local>{source}</local>")
+        finally:
+            for session in sessions:
+                await session.data_manager.aclose()
+
+    @pytest.mark.asyncio
+    async def test_allowed_local_file_uri_remains_cached_after_source_removal(self, tmp_path):
+        source = tmp_path / "approved.csv"
+        source.write_bytes(b"approved")
+        reference = f"<local>{source.as_uri()}</local>"
+        manager = DataLakeDataManager(allowed_local_roots=[str(tmp_path)])
+        try:
+            cached = await manager.get_cache_path(reference)
+            source.unlink()
+            assert await manager.get_cache_path(reference) == cached
+            assert cached.read_bytes() == b"approved"
+        finally:
+            await manager.aclose()
+
+    @pytest.mark.asyncio
+    async def test_allowed_local_reference_preserves_custom_fetcher_priority(self, tmp_path):
+        source = tmp_path / "approved.csv"
+        source.write_bytes(b"source")
+        fetcher = RecordingFetcher()
+        manager = DataLakeDataManager(allowed_local_roots=[str(tmp_path)], extra_fetchers=[fetcher])
+        try:
+            with patch.object(fetcher, "can_handle", return_value=True):
+                cached = await manager.get_cache_path(f"<local>{source.as_uri()}</local>")
+            assert cached.read_bytes() == b"extra"
+            assert fetcher.fetch_to_file_calls == [source.as_uri()]
+        finally:
+            await manager.aclose()
+
+    @pytest.mark.asyncio
+    async def test_catalog_authorization_does_not_expand_local_reference_roots(self, tmp_path):
+        source = tmp_path / "catalog.csv"
+        source.write_bytes(b"catalog")
+        resolver = _StubResolver({"catalog-v1:opaque": source.as_uri(), "legacy": source.as_uri()})
+        manager = _catalog_integration_data_manager(artifact_resolver=resolver)
+        try:
+            cached = await manager.get_cache_path("<blob>catalog-v1:opaque</blob>")
+            assert cached.read_bytes() == b"catalog"
+            with pytest.raises(PermissionError, match="outside allowed roots"):
+                await manager.get_cache_path(f"<local>{source.as_uri()}</local>")
+            with pytest.raises(PermissionError, match="outside allowed roots"):
+                await manager.get_cache_path("<blob>legacy</blob>")
+        finally:
+            await manager.aclose()
+
+
 class TestGetCachePath:
     """Test get_cache_path functionality."""
 
@@ -244,7 +349,7 @@ class TestGetCachePath:
                 return result
 
         resolver = InvalidatingResolver({artifact_id: str(source_path)})
-        manager = DataLakeDataManager(artifact_resolver=resolver)
+        manager = DataLakeDataManager(artifact_resolver=resolver, allowed_local_roots=[str(tmp_path)])
         resolver.manager = manager
 
         await manager.get_cache_path(f"<blob>{artifact_id}</blob>")
@@ -734,7 +839,7 @@ class TestArtifactResolverInjection:
         source_path = tmp_path / "catalog_asset.txt"
         source_path.write_text("resolved by stub")
         resolver = _StubResolver({"artifact_id_1": str(source_path)})
-        manager = DataLakeDataManager(artifact_resolver=resolver)
+        manager = DataLakeDataManager(artifact_resolver=resolver, allowed_local_roots=[str(tmp_path)])
 
         cache_path = await manager.get_cache_path("<blob>artifact_id_1</blob>")
 

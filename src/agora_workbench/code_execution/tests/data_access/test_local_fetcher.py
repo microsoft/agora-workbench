@@ -6,6 +6,8 @@ Tests path handling, allowed_roots sandboxing, fetch, and fetch_to_file.
 
 import pytest
 
+from agora_workbench.data_lake.errors import InvalidRequestError
+
 from ...data_access.fetchers import LocalFileFetcher
 
 
@@ -53,7 +55,7 @@ class TestLocalFileFetcherFetch:
         test_file = tmp_path / "test.csv"
         test_file.write_bytes(b"col1,col2\na,b\n")
 
-        fetcher = LocalFileFetcher()
+        fetcher = LocalFileFetcher(allowed_roots=[str(tmp_path)])
         data = await fetcher.fetch(str(test_file))
         assert data == b"col1,col2\na,b\n"
 
@@ -62,15 +64,23 @@ class TestLocalFileFetcherFetch:
         test_file = tmp_path / "test.csv"
         test_file.write_bytes(b"hello")
 
-        fetcher = LocalFileFetcher()
+        fetcher = LocalFileFetcher(allowed_roots=[str(tmp_path)])
         data = await fetcher.fetch(f"file://{test_file}")
         assert data == b"hello"
 
     @pytest.mark.asyncio
-    async def test_fetch_raises_for_missing_file(self):
-        fetcher = LocalFileFetcher()
+    async def test_fetch_raises_for_missing_file(self, tmp_path):
+        fetcher = LocalFileFetcher(allowed_roots=[str(tmp_path)])
         with pytest.raises(FileNotFoundError, match="Local file not found"):
-            await fetcher.fetch("/nonexistent/path/file.csv")
+            await fetcher.fetch(str(tmp_path / "missing.csv"))
+
+    @pytest.mark.parametrize(
+        "reference", ["az://account/container/file", "https://account.blob.core.windows.net/c/file"]
+    )
+    async def test_fetch_rejects_non_local_reference(self, tmp_path, reference):
+        fetcher = LocalFileFetcher(allowed_roots=[str(tmp_path)])
+        with pytest.raises(InvalidRequestError, match="Local asset references"):
+            await fetcher.fetch(reference)
 
     @pytest.mark.asyncio
     async def test_fetch_allowed_roots_permits_valid_path(self, tmp_path):
@@ -116,7 +126,7 @@ class TestLocalFileFetcherFetchToFile:
         source.write_bytes(b"col1,col2\n1,2\n")
         dest = tmp_path / "output" / "dest.csv"
 
-        fetcher = LocalFileFetcher()
+        fetcher = LocalFileFetcher(allowed_roots=[str(tmp_path)])
         bytes_written = await fetcher.fetch_to_file(str(source), dest)
 
         assert bytes_written == 14
@@ -128,7 +138,7 @@ class TestLocalFileFetcherFetchToFile:
         source.write_bytes(b"data")
         dest = tmp_path / "a" / "b" / "c" / "out.txt"
 
-        fetcher = LocalFileFetcher()
+        fetcher = LocalFileFetcher(allowed_roots=[str(tmp_path)])
         await fetcher.fetch_to_file(str(source), dest)
 
         assert dest.exists()
@@ -148,22 +158,27 @@ class TestLocalFileFetcherFetchToFile:
 
 
 class TestLocalFileFetcherNoRoots:
-    """Tests for LocalFileFetcher with no allowed_roots (permissive mode)."""
+    """Unconfigured local fetching must fail closed."""
 
+    @pytest.mark.parametrize("roots", [None, []])
     @pytest.mark.asyncio
-    async def test_no_roots_allows_any_path(self, tmp_path):
+    async def test_no_roots_denies_fetch(self, tmp_path, roots):
         test_file = tmp_path / "anywhere.txt"
         test_file.write_bytes(b"anything")
 
-        fetcher = LocalFileFetcher(allowed_roots=None)
-        data = await fetcher.fetch(str(test_file))
-        assert data == b"anything"
+        fetcher = LocalFileFetcher(allowed_roots=roots)
+        with pytest.raises(PermissionError, match="Local file access is disabled"):
+            await fetcher.fetch(str(test_file))
 
+    @pytest.mark.parametrize("roots", [None, []])
     @pytest.mark.asyncio
-    async def test_empty_roots_list_allows_any_path(self, tmp_path):
+    async def test_no_roots_leaves_destination_unchanged(self, tmp_path, roots):
         test_file = tmp_path / "anywhere.txt"
         test_file.write_bytes(b"anything")
 
-        fetcher = LocalFileFetcher(allowed_roots=[])
-        data = await fetcher.fetch(str(test_file))
-        assert data == b"anything"
+        destination = tmp_path / "destination.txt"
+        destination.write_bytes(b"keep")
+        fetcher = LocalFileFetcher(allowed_roots=roots)
+        with pytest.raises(PermissionError, match="Local file access is disabled"):
+            await fetcher.fetch_to_file(str(test_file), destination)
+        assert destination.read_bytes() == b"keep"

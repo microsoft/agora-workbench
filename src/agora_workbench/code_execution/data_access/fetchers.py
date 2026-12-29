@@ -505,8 +505,8 @@ class LocalFileFetcher(AssetFetcher):
     Security:
         An ``allowed_roots`` list restricts which directories the fetcher
         may read from.  Every resolved path is checked against these roots
-        before any I/O occurs.  If *allowed_roots* is empty, **all** paths
-        are permitted (use only inside a sandboxed container).
+        before opening a file. If *allowed_roots* is empty, local file
+        access is disabled.
     """
 
     def __init__(self, allowed_roots: list[str] | None = None):
@@ -516,7 +516,7 @@ class LocalFileFetcher(AssetFetcher):
         Args:
             allowed_roots: Optional list of directory paths that the fetcher
                 is allowed to read from.  Paths are resolved to absolute form.
-                If ``None`` or empty, all paths are permitted.
+                If ``None`` or empty, local file access is disabled.
         """
         super().__init__(credential=None)
         self._allowed_roots: list[Path] = [Path(r).resolve() for r in (allowed_roots or [])]
@@ -711,10 +711,26 @@ class LocalFileFetcher(AssetFetcher):
 
     def _resolve_and_check_with_policy(self, qualified_name: str, *, allow_reserved: bool) -> Path:
         """Resolve the path and validate against allowed roots."""
-        path = self._parse_local_path(qualified_name).resolve()
-
+        path = self._validate_reference(qualified_name, allow_reserved=allow_reserved)
         if not path.exists():
             raise FileNotFoundError(f"Local file not found: {path}")
+        return path
+
+    def validate_reference(self, qualified_name: str) -> Path:
+        """Authorize a local reference even when its contents are already cached."""
+        return self._validate_reference(qualified_name, allow_reserved=False)
+
+    def _validate_reference(self, qualified_name: str, *, allow_reserved: bool) -> Path:
+        if "://" in qualified_name and not qualified_name.startswith("file://"):
+            raise InvalidRequestError(
+                "Local asset references must be filesystem paths or file:// URIs.",
+                operation="download",
+            )
+        if not self._allowed_roots:
+            raise PermissionError("Local file access is disabled; configure allowed_roots explicitly.")
+        path = self._parse_local_path(qualified_name).resolve()
+        if not any(self._is_within(path, root) for root in self._allowed_roots):
+            raise PermissionError("Local asset path is outside allowed roots.")
         reserved_path = next(
             (
                 "/".join(path.parts[index:])
@@ -727,12 +743,6 @@ class LocalFileFetcher(AssetFetcher):
             if not allow_reserved:
                 raise PermissionError("Local asset path is reserved for provider metadata.")
             validate_managed_revision_path(reserved_path)
-
-        if self._allowed_roots:
-            if not any(self._is_within(path, root) for root in self._allowed_roots):
-                raise PermissionError(
-                    f"Access denied: {path} is outside allowed roots {[str(r) for r in self._allowed_roots]}"
-                )
 
         return path
 
@@ -749,8 +759,7 @@ class LocalFileFetcher(AssetFetcher):
             else self._resolve_and_check(qualified_name)
         )
         if not self._allowed_roots:
-            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-            descriptor = os.open(path, flags)
+            raise PermissionError("Local file access is disabled; configure allowed_roots explicitly.")
         else:
             root_index = next(index for index, root in enumerate(self._allowed_roots) if self._is_within(path, root))
             root = self._allowed_roots[root_index]

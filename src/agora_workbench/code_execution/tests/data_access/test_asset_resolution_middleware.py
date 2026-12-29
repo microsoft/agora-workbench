@@ -18,6 +18,7 @@ from ...data_access.resolution import (
     AssetResolutionMiddleware,
     _resolved_assets,
 )
+from ...data_access.manager import DataLakeDataManager
 from ...sessions import Session
 
 
@@ -73,6 +74,34 @@ def mock_session():
 @pytest.mark.asyncio
 class TestAssetResolutionMiddleware:
     """Test suite for AssetResolutionMiddleware."""
+
+    @pytest.mark.parametrize("reference_kind", ["remote", "outside"])
+    async def test_local_policy_is_enforced_before_tool_dispatch(
+        self, mock_server, mock_context, mock_session, tmp_path, reference_kind
+    ):
+        source = tmp_path / "outside.csv"
+        source.write_bytes(b"outside")
+        reference = "az://account/container/file.csv" if reference_kind == "remote" else str(source)
+        mock_context.message.arguments = {"input_file": f"<local>{reference}</local>"}
+        credential = MagicMock()
+        credential.get_token = AsyncMock()
+        manager = DataLakeDataManager(credential=credential)
+        mock_session.data_manager = manager
+        mock_server._get_or_create_session.return_value = mock_session
+        call_next = AsyncMock()
+        try:
+            with (
+                _patch_set_current_session(),
+                patch.object(manager, "_fetch_asset_to_file", new_callable=AsyncMock) as fetch,
+            ):
+                with pytest.raises(RuntimeError, match="Failed to resolve DataLake asset"):
+                    await AssetResolutionMiddleware(mock_server).on_call_tool(mock_context, call_next)
+                fetch.assert_not_awaited()
+            credential.get_token.assert_not_awaited()
+            call_next.assert_not_awaited()
+            assert mock_context.message.arguments == {"input_file": f"<local>{reference}</local>"}
+        finally:
+            await manager.aclose()
 
     async def test_no_assets_to_resolve(self, mock_server, mock_context):
         """Test that middleware passes through when no assets need resolution."""

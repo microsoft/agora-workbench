@@ -101,10 +101,14 @@ async def _fetch_local(source: str, dest: Path) -> None:
     """Copy a local file using the existing LocalFileFetcher."""
     from .data_access.fetchers import LocalFileFetcher
 
-    fetcher = LocalFileFetcher(allowed_roots=None)
+    source_path = LocalFileFetcher._parse_local_path(source).resolve()
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".tmp")
-    await fetcher.fetch_to_file(source, tmp)
+    fetcher = LocalFileFetcher(allowed_roots=[str(source_path.parent)])
+    try:
+        await fetcher.fetch_to_file(source, tmp)
+    finally:
+        await fetcher.close()
     tmp.rename(dest)
 
 

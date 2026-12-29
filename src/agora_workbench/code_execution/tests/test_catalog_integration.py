@@ -1810,7 +1810,9 @@ async def test_local_catalog_shaped_id_is_not_catalog_generation_scoped(tmp_path
             dest_path.write_bytes(Path(qualified_name).read_bytes())
             return dest_path.stat().st_size
 
-    manager = DataLakeDataManager(extra_fetchers=[cast(AssetFetcher, CatalogShapedLocalFetcher())])
+    manager = DataLakeDataManager(
+        allowed_local_roots=[str(tmp_path)], extra_fetchers=[cast(AssetFetcher, CatalogShapedLocalFetcher())]
+    )
 
     cached = await manager.get_cache_path(f"<local>{source}</local>")
     manager.invalidate_cache_entries(artifact_id_prefix="catalog-v1:")
@@ -1890,7 +1892,7 @@ async def test_full_cache_invalidation_rejects_in_flight_non_catalog_fetch(tmp_p
             dest_path.write_text(f"fetch-{fetch_calls}")
             return dest_path.stat().st_size
 
-    manager = DataLakeDataManager(extra_fetchers=[cast(AssetFetcher, Fetcher())])
+    manager = DataLakeDataManager(allowed_local_roots=[str(tmp_path)], extra_fetchers=[cast(AssetFetcher, Fetcher())])
     fetch = asyncio.create_task(manager.get_cache_path(f"<local>{source}</local>"))
     await started.wait()
 

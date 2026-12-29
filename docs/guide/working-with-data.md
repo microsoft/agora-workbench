@@ -104,6 +104,36 @@ data = pd.read_parquet("<blob>abc123</blob>")
 # data = pd.read_parquet(Path("/cache/assets/abc123.parquet"))
 ```
 
+### Local asset access
+
+`<local>path</local>` references accept filesystem paths and `file://` URIs,
+not remote storage URLs. A default `DataLakeDataManager` permits local reads
+only inside its own private cache. To expose additional directories, configure
+them on the server's per-session data-manager factory:
+
+```python
+from agora_workbench.code_execution.sessions import SessionConfig, SessionManager
+from agora_workbench.data_lake.execution import DataLakeDataManager
+
+session_manager = SessionManager(
+    SessionConfig(
+        data_manager_factory=lambda context: DataLakeDataManager(
+            allowed_local_roots=["/srv/approved-data"],
+        ),
+    ),
+)
+```
+
+Pass this `session_manager` to `CodeExecutionServer`. Use trusted server
+configuration to choose any caller-specific roots. `None` and an empty list
+add no directories beyond the manager's private cache. Custom fetchers retain
+priority, but local references must pass the same path and root checks before
+cache reuse or fetcher dispatch.
+
+Authorized catalog resolution and server-configured startup assets retain
+their separate access paths; they do not widen caller-supplied local references.
+These controls apply to asset resolution, not general Python filesystem access.
+
 ### Custom artifact resolution
 
 The `<blob>id</blob>` payload is an opaque catalog identifier. By default it is looked up in an Azure AI Search index (`DATA_LAKE_SEARCH_ENDPOINT` / `DATA_LAKE_BLOB_DETAILS_INDEX`). Deployments whose catalog is a manifest file, a database, a REST service, or an offline test fixture can supply their own resolver instead:
@@ -133,7 +163,10 @@ manifest = {
     "def456": "/mnt/data/reference/grid_topology.json",
 }
 
-manager = DataLakeDataManager(artifact_resolver=ManifestArtifactResolver(manifest))
+manager = DataLakeDataManager(
+    artifact_resolver=ManifestArtifactResolver(manifest),
+    allowed_local_roots=["/mnt/data/reference"],
+)
 ```
 
 `resolve` returns any qualified name a registered fetcher can handle (`https://`, `abfss://`, `az://`, or a local path). `unavailable_reason` returns `None` when resolution is ready, or a short operator-facing explanation otherwise — it is folded into the asset-tag guidance the agent sees, so the guidance stays truthful for whichever backend is in use.

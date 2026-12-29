@@ -243,9 +243,9 @@ class DataLakeDataManager:
         additionally requires ``DATA_LAKE_SEARCH_ENDPOINT``.
 
         Args:
-            allowed_local_roots: Optional list of directory paths the local
-                file fetcher is allowed to read from. If ``None`` or empty,
-                all paths are permitted (suitable for sandboxed containers).
+            allowed_local_roots: Additional directory paths the local file
+                fetcher may read from, besides this manager's private cache.
+                If ``None`` or empty, only the private cache is permitted.
             extra_fetchers: Optional list of additional ``AssetFetcher``
                 instances to register. These are checked *before* the
                 built-in fetchers (local file, blob), allowing custom
@@ -282,6 +282,7 @@ class DataLakeDataManager:
         self._full_cache_generation = 0
         self._transfer_options = transfer_options or TransferOptions()
         self._catalog_managed_revision_access = _catalog_integration_token is _CATALOG_INTEGRATION_MANAGER_TOKEN
+        self._catalog_resolved_local_paths = self._catalog_managed_revision_access and allowed_local_roots is None
 
         self._credential_init_error: str | None = None
         self._credential: "AsyncTokenCredential | None" = None
@@ -289,7 +290,8 @@ class DataLakeDataManager:
 
         # Initialize fetchers — custom fetchers take priority over built-ins
         self._fetchers: list[AssetFetcher] = list(extra_fetchers or [])
-        self._fetchers.append(LocalFileFetcher(allowed_roots=allowed_local_roots))
+        self._local_fetcher = LocalFileFetcher(allowed_roots=[str(self._cache_dir), *(allowed_local_roots or [])])
+        self._fetchers.append(self._local_fetcher)
 
         try:
             if credential is not None:
@@ -422,6 +424,10 @@ class DataLakeDataManager:
 
         artifact_type = artifact_match.group(1)
         artifact_id = artifact_match.group(2)
+        if artifact_type not in {"blob", "local"}:
+            raise ValueError(f"Unsupported artifact type: {artifact_type}. {self._asset_tag_guidance()}")
+        if artifact_type == "local":
+            self._local_fetcher.validate_reference(artifact_id)
         cache_generation = self._cache_generation
         full_cache_generation = self._full_cache_generation
         generation_scoped = artifact_type == "blob" and artifact_id.startswith("catalog-v1:")
@@ -603,6 +609,20 @@ class DataLakeDataManager:
                     fetcher.__class__.__name__,
                     sanitize_uri_for_display(qualified_name) if "://" in qualified_name else qualified_name,
                 )
+                if trusted_catalog_reference and self._catalog_resolved_local_paths and fetcher is self._local_fetcher:
+                    # Authorize this resolved locator without widening caller-supplied local references.
+                    source = LocalFileFetcher._parse_local_path(qualified_name).resolve()
+                    catalog_fetcher = LocalFileFetcher(allowed_roots=[str(source.parent)])
+                    try:
+                        result = await catalog_fetcher._fetch_catalog_to_file_result(
+                            qualified_name,
+                            dest_path,
+                            options=transfer_options or self._transfer_options,
+                            context=context or RequestContext(),
+                        )
+                    finally:
+                        await catalog_fetcher.close()
+                    return result.bytes_transferred
                 if trusted_catalog_reference:
                     catalog_fetch = getattr(fetcher, "_fetch_catalog_to_file_result", None)
                     if callable(catalog_fetch):

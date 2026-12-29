@@ -98,6 +98,48 @@ async def test_execute_code_resumes_explicit_execution_session(test_server):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reference_kind", ["remote", "outside"])
+async def test_code_asset_literals_enforce_local_policy_before_execution(test_server, tmp_path, reference_kind):
+    session_id = test_server.session_manager.create_session(
+        data={},
+        user_identity="test-user-oid@test-tenant-id",
+        user_token="fresh-token",
+        token_claims={"oid": "test-user-oid", "tid": "test-tenant-id"},
+    )
+    session = test_server.session_manager.get_session(session_id)
+    source = tmp_path / "outside.csv"
+    source.write_bytes(b"outside")
+    reference = "az://account/container/file.csv" if reference_kind == "remote" else str(source)
+    execute = AsyncMock()
+    set_current_user_identity("test-user-oid@test-tenant-id")
+    set_current_request_token("fresh-token")
+    set_current_token_claims({"oid": "test-user-oid", "tid": "test-tenant-id"})
+    try:
+        with (
+            patch_server_method(test_server, "_inject_tool_proxies", AsyncMock()),
+            patch_server_method(test_server, "_execute_code_with_tracing", execute),
+            patch.object(session.data_manager, "_fetch_asset_to_file", new_callable=AsyncMock) as fetch,
+        ):
+            result = await execution_defaults.build_tool(test_server)(
+                ctx=SimpleNamespace(session_id=None),
+                code=f"print('<local>{reference}</local>')",
+                execution_session_id=session_id,
+            )
+            payload = json.loads(result)
+            assert payload["success"] is False
+            expected_error = "Local asset references" if reference_kind == "remote" else "outside allowed roots"
+            assert expected_error in payload["error"]
+            fetch.assert_not_awaited()
+            execute.assert_not_awaited()
+    finally:
+        set_current_session(None)
+        set_current_user_identity(None)
+        set_current_request_token(None)
+        set_current_token_claims(None)
+        await test_server.session_manager.aclose_session(session_id)
+
+
+@pytest.mark.asyncio
 async def test_execute_code_holds_session_resources_through_asset_resolution(test_server, tmp_path):
     session_id = test_server.session_manager.create_session(
         data={},

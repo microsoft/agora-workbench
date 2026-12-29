@@ -34,6 +34,13 @@ configuration, reference, and rollback changes from 0.2.x, see
 
 ## Stream artifact bytes safely
 
+`LocalFileFetcher` requires explicit `allowed_roots`; `None` or an empty list
+disables local reads. `DataLakeDataManager` always permits its own private cache
+and accepts additional directories through `allowed_local_roots`. See
+[Local asset access](working-with-data.md#local-asset-access) for session setup.
+Scoped local reads require POSIX filesystem support and fail closed on other
+platforms.
+
 `AssetFetcher.fetch()` is explicitly a full-memory convenience. Use
 `fetch_to_file()` for files that may be large. The built-in local and Azure
 Blob fetchers commit through a sibling partial file, replace the destination
