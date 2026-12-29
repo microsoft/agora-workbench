@@ -184,6 +184,11 @@ def test_host_validation_with_real_mcp_transport(http_server, monkeypatch):
 
 @pytest.mark.parametrize("protection", [False, "auto", True])
 async def test_loopback_http_transport_preserves_configured_hosts_and_protections(http_server, monkeypatch, protection):
+    if not all(
+        hasattr(fastmcp.settings, name)
+        for name in ("http_host_origin_protection", "http_allowed_hosts", "http_allowed_origins")
+    ):
+        pytest.skip("Installed FastMCP does not expose HTTP host/origin protection settings")
     server, _ = http_server
     server._startup = AsyncMock()
     monkeypatch.setenv("AGORA_ALLOWED_HOSTS", "proxy.example, *, blocked.example:8000")
@@ -250,7 +255,7 @@ async def test_http_app_without_host_allowlist_api_remains_supported(http_server
     server, app = http_server
     server._startup = AsyncMock()
     monkeypatch.setenv("AGORA_ALLOWED_HOSTS", "proxy.example")
-    monkeypatch.delattr(fastmcp.settings, "http_allowed_hosts")
+    monkeypatch.delattr(fastmcp.settings, "http_allowed_hosts", raising=False)
 
     def legacy_http_app(*, transport):
         return app
