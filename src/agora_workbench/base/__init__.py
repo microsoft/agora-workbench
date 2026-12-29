@@ -421,7 +421,7 @@ class BaseMCPServer(ABC):
 
         The base implementation provides:
         - MCP session ID extraction middleware
-        - Auth middleware (Bearer token validation with WWW-Authenticate)
+        - Auth middleware (browser-origin checks and Bearer token validation)
 
         Subclasses can override to add additional middleware or change behavior.
         """
@@ -454,13 +454,14 @@ class BaseMCPServer(ABC):
                 await self.app(scope, receive, send)
 
         class AuthMiddleware:
-            """Bearer token auth middleware with RFC 9728 WWW-Authenticate."""
+            """Browser-origin protection and auth with RFC 9728 WWW-Authenticate."""
 
             def __init__(self, app, server_instance, www_authenticate, require_authorization_header):
                 self.app = app
                 self.server_instance = server_instance
                 self.www_authenticate = www_authenticate.encode("utf-8") if www_authenticate else b""
                 self.require_authorization_header = require_authorization_header
+                self.allowed_origins = server_instance.auth_config.get_allowed_origins()
 
             async def __call__(self, scope, receive, send):
                 if scope["type"] != "http":
@@ -481,6 +482,14 @@ class BaseMCPServer(ABC):
 
                 if not requires_auth:
                     await self.app(scope, receive, send)
+                    return
+
+                origins = [value for name, value in scope.get("headers", []) if name.lower() == b"origin"]
+                if origins and (len(origins) != 1 or origins[0].decode("latin-1") not in self.allowed_origins):
+                    await send(
+                        {"type": "http.response.start", "status": 403, "headers": [(b"content-type", b"text/plain")]}
+                    )
+                    await send({"type": "http.response.body", "body": b"Browser origin is not allowed."})
                     return
 
                 # No-op identities cannot distinguish a trusted client from a
