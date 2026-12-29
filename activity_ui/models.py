@@ -38,6 +38,7 @@ class ActivityEvent(BaseModel):
     type: EventType
     server: str = Field(description="MCP server name (e.g. 'chemistry', 'gis')")
     timestamp: float = Field(default_factory=time.time, description="Unix timestamp")
+    user_identity: Optional[str] = Field(default=None, min_length=1, description="Canonical event owner identity")
 
     description: str = Field(default="", description="Human-readable summary shown to the user")
 
@@ -60,9 +61,8 @@ class ActivityEvent(BaseModel):
     artifacts: Optional[list[dict[str, Any]]] = None
     # Files written to the outputs dir during this execute, surfaced as a
     # reminder + direct download button in the feed.  Each entry:
-    # {name, mime_type, download_url}.  download_url is a token capability link
-    # to the server's /artifacts endpoint (no auth on that route), so the user
-    # can download a saved file directly without the agent publishing it.
+    # {name, mime_type, download_url}. Downloads require authentication as the
+    # owning session's user when the source server has authentication enabled.
     saved_files: Optional[list[dict[str, Any]]] = None
 
     # set on most events so the UI can group by session

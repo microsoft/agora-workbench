@@ -30,9 +30,11 @@ import collections
 import logging
 import os
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import httpx
+
+from agora_workbench.code_execution.sessions.context import get_current_user_identity
 
 LOGGER = logging.getLogger(__name__)
 
@@ -49,6 +51,7 @@ class ActivityPublisher:
         ui_url: Optional[str] = None,
         queue_size: int = DEFAULT_QUEUE_SIZE,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+        session_owner: Optional[Callable[[str], Optional[str]]] = None,
     ) -> None:
         self.server_name = server_name
         self.ui_url = (ui_url if ui_url is not None else os.getenv("ACTIVITY_UI_URL", "")).rstrip("/")
@@ -62,6 +65,7 @@ class ActivityPublisher:
         self._client: Optional[httpx.AsyncClient] = None
         self._timeout = timeout_seconds
         self._stopped = False
+        self._session_owner = session_owner
 
     @property
     def enabled(self) -> bool:
@@ -102,6 +106,18 @@ class ActivityPublisher:
         """Enqueue an event for delivery. Always safe; never raises."""
         if not self.enabled:
             return
+        event = dict(event)
+        user_identity = get_current_user_identity()
+        # Discovery can precede an execution session and belongs to the caller.
+        request_scoped = event.get("type") in {"tool_search", "data_searched", "skill_loaded", "workflow_planned"}
+        if not request_scoped and self._session_owner is not None and event.get("session_id"):
+            try:
+                user_identity = self._session_owner(event["session_id"])
+            except Exception:  # noqa: BLE001 - observability must not affect execution
+                user_identity = None
+                LOGGER.debug("ActivityPublisher could not resolve event owner", exc_info=True)
+        # Capture ownership in the producing task, not the shared drain task.
+        event["user_identity"] = user_identity
         event.setdefault("server", self.server_name)
         event.setdefault("timestamp", time.time())
         # deque with maxlen drops the oldest automatically — that's what we want.

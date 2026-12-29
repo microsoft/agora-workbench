@@ -357,7 +357,10 @@ class CodeExecutionServer(BaseMCPServer):
         # Best-effort activity publisher (silent no-op when ACTIVITY_UI_URL is unset).
         from .activity_publisher import ActivityPublisher
 
-        self.activity_publisher = ActivityPublisher(server_name=server_config.name)
+        self.activity_publisher = ActivityPublisher(
+            server_name=server_config.name,
+            session_owner=lambda session_id: self.session_manager.get_session(session_id).user_identity,
+        )
 
         self.mcp = FastMCP(
             f"{server_config.name}-executor",
@@ -3689,14 +3692,22 @@ else:
         super()._add_custom_endpoints(app)
 
         # Artifact download endpoint: streams a file produced by an execute
-        # under the session's outputs dir.  The auth middleware enforces a
-        # valid Bearer token; the (session_id, token) pair is the authz
-        # check — only sessions the caller can otherwise reach contain the
-        # token mapping, and tokens are unguessable UUIDs.  Filename in the
+        # under the session's outputs dir. The auth middleware validates the
+        # caller, and the handler checks session ownership before looking up
+        # the download token. Filename in the
         # URL is purely cosmetic so browser save-as picks a sensible default.
         async def download_artifact(request: Request):
             session_id = request.path_params["session_id"]
             token = request.path_params["token"]
+            caller_identity = get_current_user_identity()
+            if not caller_identity:
+                return JSONResponse({"error": "authentication required"}, status_code=401)
+            try:
+                session = self.session_manager.get_session(session_id)
+            except (KeyError, ValueError):
+                return JSONResponse({"error": "artifact not found"}, status_code=404)
+            if session.user_identity != caller_identity:
+                return JSONResponse({"error": "not authorized to download this artifact"}, status_code=403)
             record = self.session_manager.get_artifact_record(session_id, token)
             if record is None:
                 return JSONResponse(
@@ -3707,6 +3718,7 @@ else:
                 path=str(record.path),
                 media_type=record.mime_type,
                 filename=Path(record.name).name,
+                headers={"Cache-Control": "private, no-store"},
             )
 
         app.routes.append(
@@ -4179,5 +4191,5 @@ else:
         app.routes.append(Route("/object-transfer/receive", object_transfer_receive, methods=["POST"]))
 
     def _auth_protected_paths(self) -> list[str]:
-        """Paths requiring Bearer auth — extends base with /object-transfer/."""
-        return ["/mcp", "/object-transfer/"]
+        """Paths requiring caller authentication, including transfer and artifact routes."""
+        return ["/mcp", "/object-transfer/", "/artifacts/"]

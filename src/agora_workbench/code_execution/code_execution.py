@@ -143,9 +143,8 @@ _ALLOWED_PATH_PREFIXES: tuple[str, ...] = ("/tmp",)
 def _saved_files_for_event(server: "CodeExecutionServer", session_id: str, artifacts: list[dict]) -> list[dict]:
     """Build saved-file metadata (name, mime, direct download URL) for the activity event.
 
-    ``download_url`` points at the server's token-capability ``/artifacts``
-    endpoint so the user can download a saved file straight from the feed,
-    without the agent publishing it.  Composed the same way the GUI publisher
+    ``download_url`` points at the server's authenticated, owner-checked
+    ``/artifacts`` endpoint. Composed the same way the GUI publisher
     builds reachable links (SERVER_PUBLIC_URL wins over the bind host/port).
     """
     public_base = (os.getenv("SERVER_PUBLIC_URL") or server.public_url()).rstrip("/")
@@ -1306,7 +1305,7 @@ def build_tool(server: "CodeExecutionServer") -> "Callable[..., Awaitable[str]]"
                     "session_id": session.session_id,
                     "displays": result.displays,
                     # Saved files surfaced as a reminder + direct download button
-                    # in the feed (download_url is a token capability link).
+                    # in the feed (downloads require the session owner's auth).
                     "saved_files": _saved_files_for_event(server, session.session_id, result.artifacts),
                 }
             )

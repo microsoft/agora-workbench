@@ -91,10 +91,16 @@ For local development without managed identity, use `create_noop_auth_config()` 
 
 The `AuthMiddleware` (Starlette level) runs on every request:
 
-- **Protected paths**: `/mcp`, `/object-transfer/*` — require valid bearer token
+- **Protected paths**: `/mcp`, `/object-transfer/*`, `/artifacts/*` — require valid bearer token
 - **Bypassed paths**: `/health`, `/.well-known/*` — no auth required
 - **On success**: stores token, claims, and user identity in request context
 - **On failure**: returns 401 with RFC 9728 `WWW-Authenticate` header for OAuth discovery
+
+Artifact downloads additionally require the authenticated caller to own the
+referenced session. A download URL alone no longer grants access. In authenticated
+deployments, use a download client that supplies a bearer token accepted by the
+source MCP server; ordinary browser links and image requests do not attach one.
+Direct browser downloads remain available in single-user no-op development mode.
 
 ## Custom auth implementations
 

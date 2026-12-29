@@ -57,6 +57,21 @@ no-op — tool execution is never blocked or failed by observability.
 The activity-ui itself owns no agent state; it's a fan-out relay with
 a small in-memory buffer.
 
+With authentication enabled, event history, replay, and live delivery are scoped
+to the reader's canonical `oid@tid` identity. Publishers capture `user_identity`
+when enqueueing each event; the managed identity used to authenticate ingestion
+is not the end-user identity. The UI combines the trusted EasyAuth principal ID
+with the configured single tenant when issuing browser stream tokens. Deploy
+updated publishers alongside the UI: ownerless events are rejected, and older
+stream tokens must be refreshed. The proxy must strip client-supplied EasyAuth
+identity headers, and `ENTRA_TENANT_ID` must match its enforced tenant.
+
+Artifact URLs require a bearer token accepted by the source MCP server and
+ownership of the corresponding session. In authenticated deployments, ordinary
+browser links and inline artifact previews cannot supply that token; use an
+authenticated download client instead. The single-user, auth-disabled local
+development setup retains direct browser downloads.
+
 ## Quickstart
 
 Install Agora Workbench from PyPI when using it as a library or deployment CLI:

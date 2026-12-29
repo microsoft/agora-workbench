@@ -217,11 +217,12 @@ _STREAM_TOKEN_COOKIE = "activity_stream_token"
 _STREAM_TOKEN_ALGORITHM = "HS256"
 
 
-def mint_stream_token(subject: str) -> str:
+def mint_stream_token(subject: str, *, user_identity: str | None = None) -> str:
     """Create a short-lived HMAC stream token for browser SSE access."""
     now = time.time()
     payload = {
         "sub": subject,
+        "user_identity": user_identity if user_identity is not None else subject,
         "purpose": "stream",
         "iat": int(now),
         "exp": int(now) + _STREAM_TOKEN_TTL_SECONDS,
@@ -233,7 +234,10 @@ def validate_stream_token(token: str) -> dict:
     """Validate a stream token. Returns claims or raises TokenValidationError."""
     try:
         claims = jwt.decode(
-            token, _STREAM_TOKEN_SECRET, algorithms=[_STREAM_TOKEN_ALGORITHM], options={"require": ["exp", "iat"]}
+            token,
+            _STREAM_TOKEN_SECRET,
+            algorithms=[_STREAM_TOKEN_ALGORITHM],
+            options={"require": ["exp", "iat", "sub"]},
         )
     except jwt.ExpiredSignatureError:
         raise TokenValidationError("Stream token expired", status_code=401)
@@ -244,6 +248,11 @@ def validate_stream_token(token: str) -> dict:
 
     if claims.get("purpose") != "stream":
         raise TokenValidationError("Token not valid for stream access", status_code=403)
+
+    if not isinstance(claims.get("sub"), str) or not claims["sub"].strip():
+        raise TokenValidationError("Stream token missing subject", status_code=401)
+    if not isinstance(claims.get("user_identity"), str) or not claims["user_identity"].strip():
+        raise TokenValidationError("Stream token missing owner identity; refresh the token", status_code=401)
 
     return claims
 
