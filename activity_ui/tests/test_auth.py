@@ -66,6 +66,7 @@ def browser_token(_auth_enabled, signing_key, monkeypatch):
             "sub": "test-user-sub",
             "oid": "test-user-oid",
             "scp": "Activity.Read",
+            "roles": ["ActivityEventReader"],
             "iat": int(time.time()),
             "exp": int(time.time()) + 600,
         }
@@ -233,6 +234,13 @@ class TestStreamToken:
             ({}, ("oid", "sub"), 401),
             ({"scp": "OtherActivity.Read"}, (), 403),
             ({"scp": ["Activity.Read"]}, (), 403),
+            ({}, ("roles",), 403),
+            ({"roles": []}, (), 403),
+            ({"roles": ["ActivityEventWriter"]}, (), 403),
+            ({"roles": ["OtherActivityEventReader"]}, (), 403),
+            ({"roles": "ActivityEventReader"}, (), 403),
+            ({"roles": {"ActivityEventReader": True}}, (), 403),
+            ({}, ("scp",), 403),
             ({"roles": ["ActivityEventWriter"]}, ("scp",), 403),
         ],
     )

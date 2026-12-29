@@ -131,8 +131,12 @@ These are intentional:
 - **Local compose disables auth** — the provided compose file binds to
   `127.0.0.1:8030` and sets `ACTIVITY_UI_AUTH_DISABLED=true`. Remote
   deployments must configure `ENTRA_TENANT_ID` and `ACTIVITY_UI_CLIENT_ID`, a SPA
-  redirect URI `https://<ui-host>/auth/redirect`, and the delegated `Activity.Read`
-  scope. Browser MSAL sign-in supplies a bearer token that the app validates
+  redirect URI `https://<ui-host>/auth/redirect`, the administrator-consented
+  `Activity.Read` scope, and the `ActivityEventReader` user/group app role.
+  An administrator must assign that role to approved readers; scope consent alone
+  does not grant access. Rerun registration setup when upgrading, assign existing
+  viewers the reader role, and sign in again to obtain updated claims.
+  Browser MSAL sign-in supplies a bearer token that the app validates
   before issuing its stream cookie; proxy identity headers are not trusted.
   Readers see the shared feed, including raw agent code and stdout.
 - **No intra-call streaming** — events fire at MCP tool-call boundaries, not while code is running. A long `execute_code` shows nothing until it completes.

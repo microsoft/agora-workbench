@@ -12,7 +12,8 @@ claim containing ``ActivityEventWriter``.
 
 GET /stream and /events/recent use a short-lived stream token (HMAC-SHA256)
 delivered as an HttpOnly cookie. POST /stream-token requires an independently
-validated Entra access token with the delegated ``Activity.Read`` scope.
+validated Entra access token with the delegated ``Activity.Read`` scope and
+the administrator-assigned ``ActivityEventReader`` role.
 """
 
 from __future__ import annotations
@@ -40,6 +41,7 @@ _ENTRA_ISSUER_TEMPLATES = [
 
 _REQUIRED_ROLE = "ActivityEventWriter"
 _REQUIRED_SCOPE = "Activity.Read"
+_REQUIRED_READER_ROLE = "ActivityEventReader"
 
 
 # ── Abstract base ────────────────────────────────────────────────────────────
@@ -137,6 +139,9 @@ class EntraStreamReaderValidator(EntraTokenValidator):
         scopes = payload.get("scp", "")
         if not isinstance(scopes, str) or _REQUIRED_SCOPE not in scopes.split():
             raise TokenValidationError(f"Missing required scope: {_REQUIRED_SCOPE}", status_code=403)
+        roles = payload.get("roles", [])
+        if not isinstance(roles, list) or _REQUIRED_READER_ROLE not in roles:
+            raise TokenValidationError(f"Missing required role: {_REQUIRED_READER_ROLE}", status_code=403)
         subject = payload.get("oid") or payload.get("sub")
         if not isinstance(subject, str) or not subject.strip():
             raise TokenValidationError("Token missing user identity", status_code=401)

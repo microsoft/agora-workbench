@@ -159,9 +159,11 @@ Library (MSAL) and authorization code flow with PKCE. Configure the Entra app wi
 
 - A **Single-page application** redirect URI of `https://<ui-host>/auth/redirect`
   (not a Web redirect URI).
-- An exposed delegated permission `api://<client-id>/Activity.Read` and v2 access
-  tokens (`api.requestedAccessTokenVersion=2`). Grant consent according to your
-  tenant policy.
+- An exposed delegated permission `api://<client-id>/Activity.Read` requiring
+  administrator consent (`type: Admin`) and v2 access tokens
+  (`api.requestedAccessTokenVersion=2`).
+- The `ActivityEventReader` app role with allowed member type **Users/Groups**,
+  assigned only to approved feed readers.
 - The existing `ActivityEventWriter` application role for publisher identities.
 
 The same app registration acts as the SPA client and API resource. The browser
@@ -174,16 +176,31 @@ these settings. When upgrading, rerun registration setup and redeploy with the
 updated `activity-ui.bicep`, which disables the old EasyAuth interception. Neither
 an EasyAuth token store nor a client secret is needed.
 
+An administrator must approve `Activity.Read` and assign approved users or groups
+to **Activity Event Reader** (`ActivityEventReader`) under **Enterprise
+applications > Agora Activity UI > Users and groups** (or your chosen app name).
+Setup creates the role but does not grant consent or assign any readers.
+Tenant-wide scope consent alone does not grant feed access.
+
+For existing registrations, setup upgrades `Activity.Read` to administrator
+consent, briefly disabling it before changing its consent type. It preserves
+the scope ID, other scopes, existing redirects, and publisher roles/assignments.
+Existing viewers must receive the reader-role assignment even if they already
+consented to the scope. After assignment, close and reopen the dashboard tab to
+sign in and acquire a fresh token. To revoke reader access, remove the role
+assignment; already issued access tokens and stream cookies remain valid until
+they expire.
+
 If silent token renewal times out, the UI offers the **sign in** button again.
 Interactive sign-in remains user-triggered; transient network failures continue
 to retry without redirecting the browser.
 
 `POST /stream-token` independently checks the Entra signature, tenant issuer,
-audience, expiry, user identity, and `Activity.Read` scope. It ignores proxy
-principal headers, including on direct requests. `/events` separately requires
-`ActivityEventWriter`; `/stream` and `/events/recent` require the short-lived
-stream cookie. All authorized readers see the **shared** feed, not a per-user
-partition; grant `Activity.Read` only to users allowed to inspect it.
+audience, expiry, user identity, `Activity.Read` scope, and `ActivityEventReader`
+role. It ignores proxy principal headers, including on direct requests.
+`/events` separately requires `ActivityEventWriter`; `/stream` and `/events/recent`
+require the short-lived stream cookie. All authorized readers see the **shared** feed, not a per-user
+partition; assign `ActivityEventReader` only to users allowed to inspect it.
 
 ## Development
 

@@ -5,7 +5,7 @@
 # Creates (idempotently):
 #   - MCP Servers app registration (token audience for client validation)
 #   - Activity UI app registration (browser SPA + service-to-service audience)
-#   - Delegated Activity.Read scope for authenticated browser readers
+#   - Admin-consented Activity.Read scope and ActivityEventReader user/group role
 #   - App role on Activity UI for managed identity (service-to-service auth)
 #   - App role assignment granting the managed identity access to the Activity UI
 #
@@ -194,25 +194,50 @@ az ad app update --id "$UI_APP_ID" \
     --identifier-uris "api://$UI_APP_ID" "$UI_IDENTIFIER_URI" \
     --output none
 
-# Preserve existing API scopes and SPA redirects when configuring browser auth.
+# Preserve existing API scopes, SPA redirects, and app roles when configuring browser auth.
 UI_OBJECT_ID=$(az ad app show --id "$UI_APP_ID" --query id -o tsv)
 UI_BROWSER_CONFIG=$(az rest --method GET \
-    --uri "https://graph.microsoft.com/v1.0/applications/${UI_OBJECT_ID}?\$select=api,spa")
+    --uri "https://graph.microsoft.com/v1.0/applications/${UI_OBJECT_ID}?\$select=api,spa,appRoles")
 READER_SCOPE_ID=$(generate_uuid "Activity.Read-${UI_APP_ID}")
+READER_ROLE_ID=$(generate_uuid "ActivityEventReader-${UI_APP_ID}")
 REDIRECT_URI="https://${ACTIVITY_UI_FQDN:-localhost}/auth/redirect"
+
+# Entra requires disabling an existing scope before changing its consent type.
+UI_SCOPE_DISABLE_PATCH=$(python3 -c '
+import json, sys
+api = json.loads(sys.argv[1]).get("api") or {}
+scope = next(
+    (scope for scope in (api.get("oauth2PermissionScopes") or []) if scope.get("value") == "Activity.Read"),
+    None,
+)
+if scope and scope.get("type") != "Admin" and scope.get("isEnabled", True):
+    scope["isEnabled"] = False
+    print(json.dumps({"api": api}))
+' "$UI_BROWSER_CONFIG")
+if [[ -n "$UI_SCOPE_DISABLE_PATCH" ]]; then
+    az rest --method PATCH \
+        --uri "https://graph.microsoft.com/v1.0/applications/${UI_OBJECT_ID}" \
+        --headers "Content-Type=application/json" \
+        --body "$UI_SCOPE_DISABLE_PATCH" --output none
+fi
+
 UI_BROWSER_PATCH=$(python3 -c '
 import json, sys
 config = json.loads(sys.argv[1])
 api = config.get("api") or {}
 scopes = api.get("oauth2PermissionScopes") or []
-if not any(scope.get("value") == "Activity.Read" for scope in scopes):
+reader_scope = next((scope for scope in scopes if scope.get("value") == "Activity.Read"), None)
+if reader_scope is None:
     scopes.append({
-        "id": sys.argv[2], "value": "Activity.Read", "type": "User", "isEnabled": True,
+        "id": sys.argv[2], "value": "Activity.Read", "type": "Admin", "isEnabled": True,
         "adminConsentDisplayName": "Read Activity UI events",
         "adminConsentDescription": "Read all events in the shared Activity UI feed.",
-        "userConsentDisplayName": "Read Activity UI events",
-        "userConsentDescription": "Read all events in the shared Activity UI feed.",
     })
+else:
+    if reader_scope.get("type") != "Admin":
+        reader_scope["userConsentDisplayName"] = None
+        reader_scope["userConsentDescription"] = None
+    reader_scope.update({"type": "Admin", "isEnabled": True})
 api["oauth2PermissionScopes"] = scopes
 api["requestedAccessTokenVersion"] = 2
 spa = config.get("spa") or {}
@@ -220,8 +245,15 @@ redirects = spa.get("redirectUris") or []
 if sys.argv[3] not in redirects:
     redirects.append(sys.argv[3])
 spa["redirectUris"] = redirects
-print(json.dumps({"api": api, "spa": spa}))
-' "$UI_BROWSER_CONFIG" "$READER_SCOPE_ID" "$REDIRECT_URI")
+roles = config.get("appRoles") or []
+if not any(role.get("value") == "ActivityEventReader" for role in roles):
+    roles.append({
+        "id": sys.argv[4], "value": "ActivityEventReader", "allowedMemberTypes": ["User"],
+        "displayName": "Activity Event Reader", "isEnabled": True,
+        "description": "Allows approved users and groups to read the shared Activity UI feed.",
+    })
+print(json.dumps({"api": api, "spa": spa, "appRoles": roles}))
+' "$UI_BROWSER_CONFIG" "$READER_SCOPE_ID" "$REDIRECT_URI" "$READER_ROLE_ID")
 az rest --method PATCH \
     --uri "https://graph.microsoft.com/v1.0/applications/${UI_OBJECT_ID}" \
     --headers "Content-Type=application/json" \
@@ -305,5 +337,9 @@ echo "   ACTIVITY_UI_CLIENT_ID=$UI_APP_ID"
 echo ""
 echo "   # Activity UI (MCP servers use this to acquire tokens for event publishing)"
 echo "   ACTIVITY_UI_AUDIENCE=$UI_IDENTIFIER_URI"
+echo ""
+echo " Browser access requires administrator consent to Activity.Read."
+echo " Assign approved users/groups to ActivityEventReader in Enterprise applications."
+echo " No reader assignments are created automatically."
 echo ""
 echo "============================================================"

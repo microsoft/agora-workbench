@@ -226,7 +226,8 @@ you can wire `ACTIVITY_UI_URL` into their environment.
 1. An **Entra ID app registration** for the Activity UI (separate from MCP servers):
    - **SPA** redirect URI: `https://<activity-ui-fqdn>/auth/redirect`
    - Application ID URI: `api://<client-id>`
-   - Delegated scope: `api://<client-id>/Activity.Read`
+   - Delegated scope: `api://<client-id>/Activity.Read`, with administrator consent (`type: Admin`)
+   - `ActivityEventReader` app role (allowed member type **Users/Groups**)
    - v2 access tokens (`api.requestedAccessTokenVersion=2`)
    - `ActivityEventWriter` app role assigned to the MCP managed identity
 2. Use `setup-app-registrations.sh` to create all of the above automatically.
@@ -234,6 +235,18 @@ you can wire `ACTIVITY_UI_URL` into their environment.
 The SPA and API share this registration, so browser token requests use
 `<client-id>/Activity.Read` with the bare application GUID rather than the App ID
 URI. The configured App ID URI and exposed delegated scope remain as listed above.
+
+An administrator must grant `Activity.Read` consent and assign approved users or
+groups to **Activity Event Reader** (`ActivityEventReader`) under the Activity UI
+enterprise application's **Users and groups**. Setup creates the role but does
+not assign readers or grant consent. Scope consent alone does not grant access.
+
+When upgrading an existing registration, rerun setup: it changes `Activity.Read`
+to administrator consent, briefly disabling the scope during the update while
+preserving its ID, other scopes, redirects, and publisher roles/assignments.
+Previously consented viewers also need the reader-role assignment, then a fresh
+sign-in to obtain updated claims. Remove role assignments to revoke reader access;
+already issued access tokens and stream cookies remain valid until expiry.
 
 ### Deploy
 
@@ -273,14 +286,14 @@ The activity UI validates the token and requires the `ActivityEventWriter` role.
 | Endpoint | Protection |
 |----------|-----------|
 | `/` `/static/*` `/auth/config` `/auth/redirect` | Public dashboard shell and MSAL sign-in assets/configuration (no event data) |
-| `/stream-token` | App-validated Entra delegated bearer token with `Activity.Read` |
+| `/stream-token` | App-validated Entra delegated bearer token with `Activity.Read` and `ActivityEventReader` |
 | `/stream` `/events/recent` | Short-lived HttpOnly stream cookie, issued only after bearer validation |
 | `/events` | App-validated Entra bearer token with `ActivityEventWriter` |
 | `/health` `/healthz` | Public ACA probes |
 
 No shared secrets are used. MCP servers authenticate using their managed
 identity to acquire a token for the activity UI's app registration audience.
-Authorized browser readers see the entire shared feed. Grant `Activity.Read`
+Authorized browser readers see the entire shared feed. Assign `ActivityEventReader`
 only to users allowed to inspect all publishers' events. Caller-supplied
 EasyAuth principal headers are never accepted as authentication.
 
