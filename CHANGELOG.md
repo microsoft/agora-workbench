@@ -16,6 +16,11 @@ changes that require action from existing users. Each entry there states who is 
   configuration in the session data-manager factory. Catalog-backed loading and
   configured startup assets remain available
   ([#456](https://github.com/microsoft/agora-workbench/pull/456)).
+- Applications using the removed `register_catalog_tools()` helper must migrate
+  discovery to `CatalogIntegration`. Raw SQL requires
+  `register_catalog_admin_tools()` on a separately authenticated and authorized
+  administrative surface
+  ([#456](https://github.com/microsoft/agora-workbench/pull/456)).
 
 ## [0.4.5] - 2026-11-10
 
