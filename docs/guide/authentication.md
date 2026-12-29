@@ -39,7 +39,9 @@ server = CodeExecutionServer(
 ```
 
 Every request uses the configured development identity (`dev-user@dev-tenant`
-by default). Bearer tokens and their identity claims are ignored. All callers
+by default). Bearer tokens and their identity claims are ignored. Set
+`default_user_id` and `default_tenant_id` on `create_noop_auth_config()` to choose
+that fixed identity; token claims cannot override it. All callers
 therefore share one identity; no-op mode cannot provide multi-user ownership
 isolation. Use a validating `AuthConfig` when callers must be distinguished,
 including deployments behind an authenticated reverse proxy.

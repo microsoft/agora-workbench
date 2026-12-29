@@ -9,7 +9,6 @@ provider configured.
 import logging
 import time
 from typing import Optional
-from urllib.parse import urlparse
 
 from .base import (
     AccessToken,
@@ -55,49 +54,17 @@ class NoOpTokenValidator(TokenValidator):
 
 class NoOpIdentityExtractor(IdentityExtractor):
     """
-    Extracts identity using standard OIDC ``sub`` claim with optional
-    tenant/issuer scoping.
+    Returns the configured development identity, ignoring all supplied claims.
 
-    Falls back to a configurable default if claims are missing.
+    No-op mode is single-user: it does not establish caller identities or
+    provide isolation between clients sharing the development server.
     """
 
     def __init__(self, default_identity: str = "dev-user@dev-tenant"):
         self._default = default_identity
 
     def extract(self, claims: dict) -> Optional[str]:
-        # Try oid@tid (Azure-style)
-        user_id = claims.get("oid") or claims.get("sub")
-        tenant_id = claims.get("tid") or self._tenant_from_iss(claims.get("iss", ""))
-        if user_id:
-            return f"{user_id}@{tenant_id}"
         return self._default
-
-    @staticmethod
-    def _tenant_from_iss(iss: str) -> str:
-        """Extract tenant ID from an OIDC issuer URL.
-
-        Handles the two common Azure issuer formats:
-        - ``https://login.microsoftonline.com/<tenant>/v2.0``  → ``<tenant>``
-        - ``https://sts.windows.net/<tenant>/``                → ``<tenant>``
-
-        Falls back to ``"default"`` when the issuer cannot be parsed or has
-        no recognizable tenant segment.
-        """
-        try:
-            path = urlparse(iss).path  # e.g. "/<tenant>/v2.0" or "/<tenant>/"
-            segments = [s for s in path.split("/") if s]  # drop empty parts
-            if not segments:
-                return "default"
-            # Skip a trailing Azure version token with the exact format v<digits>.<digits>
-            # (e.g. "v2.0", "v1.0") to avoid misidentifying it as a tenant segment.
-            last = segments[-1]
-            if last.startswith("v") and last.count(".") == 1:
-                major, minor = last[1:].split(".")
-                if major.isdigit() and minor.isdigit():
-                    segments = segments[:-1]
-            return segments[-1] if segments else "default"
-        except Exception:
-            return "default"
 
 
 class NoOpCredentialProvider(CredentialProvider):
@@ -129,8 +96,8 @@ def create_noop_auth_config(
     - Trusted, single-user environments with an external access boundary
 
     Args:
-        default_user_id: Development user identity used for every request.
-        default_tenant_id: Development tenant used for every request.
+        default_user_id: Fixed development user ID, independent of bearer tokens.
+        default_tenant_id: Fixed development tenant ID, independent of bearer tokens.
             Bearer token claims are ignored; all callers share this identity.
 
     Returns:
