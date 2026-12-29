@@ -56,7 +56,16 @@ callers and does not replace the remote-bind acknowledgement below.
     the external security boundary, set `AGORA_ALLOW_UNAUTHENTICATED_REMOTE=1`
     (or pass `allow_unauthenticated_remote=True`) to acknowledge that responsibility.
 
-Protected endpoints in no-op/open mode reject cross-origin browser requests,
+Protected endpoints in no-op/open mode require a trusted `Host` header, even
+when listening on `0.0.0.0` or `::`. Loopback addresses, `localhost`, and the
+explicit non-wildcard bind hostname/address are trusted. For additional proxy
+or internal service names, set `AGORA_ALLOWED_HOSTS` to a comma-separated list
+of exact hostnames or IP addresses without ports (for example,
+`AGORA_ALLOWED_HOSTS=mcp.internal,dev.example.com`). Wildcard hostname patterns
+are not supported. Untrusted or malformed Host headers receive HTTP 421;
+the remote-bind acknowledgement does not disable this check.
+
+These endpoints also reject cross-origin browser requests,
 including opaque (`null`) origins and same-site requests from a different origin.
 POST requests must use `Content-Type: application/json` (optionally with
 a charset). Native MCP and server-to-server JSON clients can still omit the

@@ -24,7 +24,8 @@ pytestmark = pytest.mark.unit
 
 
 @pytest.fixture
-def http_server(tmp_path):
+def http_server(tmp_path, monkeypatch):
+    monkeypatch.delenv("AGORA_ALLOWED_HOSTS", raising=False)
     server = CodeExecutionServer(
         server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
         auth_config=create_noop_auth_config(),
@@ -49,20 +50,147 @@ def http_server(tmp_path):
     return server, app
 
 
+@pytest.mark.parametrize("bind_host", ["127.0.0.1", "0.0.0.0", "::"])
+@pytest.mark.parametrize("path", ["/mcp", "/object-transfer/receive"])
+@pytest.mark.parametrize("browser_request", [False, True])
+def test_untrusted_host_is_rejected_before_authentication(http_server, bind_host, path, browser_request):
+    server, app = http_server
+    server._bind_host = bind_host
+    headers = {"Content-Type": "application/json"}
+    if browser_request:
+        headers.update(
+            {
+                "Origin": "http://untrusted.example",
+                "Referer": "http://untrusted.example/tools",
+                "Sec-Fetch-Site": "same-origin",
+            }
+        )
+
+    response = TestClient(app, base_url="http://untrusted.example").post(path, content=b"{}", headers=headers)
+
+    assert response.status_code == 421
+    server.validate_token.assert_not_awaited()
+    server.session_manager.get_session.assert_not_called()
+    server.session_manager.execute_code_for_session.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("bind_host", "allowed_hosts", "host", "status"),
+    [
+        ("0.0.0.0", "", "localhost:8000", 200),
+        ("0.0.0.0", "", "127.0.0.2:8000", 200),
+        ("::", "", "[::1]:8000", 200),
+        ("::", "", "[::ffff:127.0.0.1]:8000", 200),
+        ("server.internal", "", "SERVER.INTERNAL:8000", 200),
+        ("10.0.0.5", "", "10.0.0.5:8000", 200),
+        ("0.0.0.0", " server.internal, Proxy.Example ", "proxy.example:9000", 200),
+        ("0.0.0.0", "server.internal", "server.internal:8000", 200),
+        ("0.0.0.0", "server.internal", "server.internal.untrusted.example:8000", 421),
+        ("0.0.0.0", "*", "untrusted.example:8000", 421),
+        ("0.0.0.0", "", "0.0.0.0:8000", 421),
+        ("::", "", "[::]:8000", 421),
+    ],
+)
+def test_host_trust_uses_loopback_or_explicit_configuration(
+    http_server, monkeypatch, bind_host, allowed_hosts, host, status
+):
+    server, app = http_server
+    server._bind_host = bind_host
+    monkeypatch.setenv("AGORA_ALLOWED_HOSTS", allowed_hosts)
+    origin = f"http://{host}"
+
+    response = TestClient(app, base_url="http://localhost").post(
+        "/mcp",
+        json={},
+        headers={"Host": host, "Origin": origin, "Referer": f"{origin}/tools", "Sec-Fetch-Site": "same-origin"},
+    )
+
+    assert response.status_code == status
+    if status == 200:
+        server.validate_token.assert_awaited_once()
+    else:
+        server.validate_token.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "hosts",
+    [
+        [],
+        [b"localhost", b"untrusted.example"],
+        [b"localhost", b"localhost"],
+        [b"localhost:invalid"],
+        [b"localhost:65536"],
+        [b"localhost/untrusted"],
+        [b"localhost?"],
+        [b"[::1]untrusted"],
+        [b"user@localhost"],
+        [b" localhost"],
+    ],
+)
+async def test_invalid_host_does_not_consume_the_body(http_server, hosts):
+    server, app = http_server
+    receive = AsyncMock(side_effect=AssertionError("Rejected requests must not consume the body"))
+    send = AsyncMock()
+
+    await app(
+        {
+            "type": "http",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/object-transfer/receive",
+            "headers": [(b"host", host) for host in hosts] + [(b"content-type", b"application/json")],
+            "query_string": b"",
+        },
+        receive,
+        send,
+    )
+
+    assert send.call_args_list[0].args[0]["status"] == 421
+    receive.assert_not_awaited()
+    server.validate_token.assert_not_awaited()
+
+
+def test_host_validation_with_real_mcp_transport(http_server, monkeypatch):
+    server, _ = http_server
+    server._bind_host = "0.0.0.0"
+    monkeypatch.setenv("AGORA_ALLOWED_HOSTS", "proxy.example")
+    app = server.mcp.http_app(transport="streamable-http", stateless_http=True)
+    for middleware_cls, middleware_kwargs in server._create_middleware():
+        app.add_middleware(middleware_cls, **middleware_kwargs)
+
+    with TestClient(app, base_url="http://localhost") as client:
+        for host, status in [("localhost", 200), ("proxy.example", 200), ("untrusted.example", 421)]:
+            response = client.post(
+                "/mcp",
+                headers={"Host": host, "Origin": f"http://{host}", "Accept": "application/json, text/event-stream"},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {},
+                        "clientInfo": {"name": "test", "version": "1"},
+                    },
+                },
+            )
+            assert response.status_code == status
+
+
 @pytest.mark.parametrize("path", ["/mcp", "/object-transfer/receive"])
 @pytest.mark.parametrize(
     "headers",
     [
         {"Origin": "https://unrelated.example"},
         {"Origin": "null"},
-        {"Origin": "http://testserver:8001"},
-        {"Origin": "https://testserver"},
-        {"Origin": "http://testserver.unrelated.example"},
-        {"Origin": "http://testserver@unrelated.example"},
-        {"Origin": "http://testserver:invalid"},
-        {"Origin": "http://testserver:0"},
-        {"Origin": "http://testserver/path"},
-        {"Origin": "http://testserver https://unrelated.example"},
+        {"Origin": "http://localhost:8001"},
+        {"Origin": "https://localhost"},
+        {"Origin": "http://localhost.unrelated.example"},
+        {"Origin": "http://localhost@unrelated.example"},
+        {"Origin": "http://localhost:invalid"},
+        {"Origin": "http://localhost:0"},
+        {"Origin": "http://localhost/path"},
+        {"Origin": "http://localhost https://unrelated.example"},
         {"Referer": "https://unrelated.example/form"},
         {"Sec-Fetch-Site": "cross-site"},
         {"Sec-Fetch-Site": "same-site"},
@@ -73,7 +201,9 @@ def test_cross_origin_requests_are_rejected_before_body_parsing(http_server, mon
     parse_body = AsyncMock(side_effect=AssertionError("Rejected requests must not parse the body"))
     monkeypatch.setattr("agora_workbench.code_execution.object_transfer.receive_legacy_streaming_transfer", parse_body)
 
-    response = TestClient(app).post(path, content=b"{}", headers={"Content-Type": "application/json", **headers})
+    response = TestClient(app, base_url="http://localhost").post(
+        path, content=b"{}", headers={"Content-Type": "application/json", **headers}
+    )
 
     assert response.status_code == 403
     server.validate_token.assert_not_awaited()
@@ -99,7 +229,7 @@ def test_cross_site_plain_text_post_is_rejected_with_or_without_noop_bearer(
     if streaming:
         headers[STREAMING_TRANSFER_VERSION_HEADER] = STREAMING_TRANSFER_VERSION
 
-    response = TestClient(app).post(
+    response = TestClient(app, base_url="http://localhost").post(
         "/object-transfer/receive",
         content=b"{}",
         headers=headers,
@@ -120,7 +250,7 @@ def test_cross_site_plain_text_post_is_rejected_with_or_without_noop_bearer(
         (
             [
                 (b"origin", b"https://unrelated.example"),
-                (b"origin", b"http://testserver"),
+                (b"origin", b"http://localhost"),
                 (b"content-type", b"application/json"),
                 (STREAMING_TRANSFER_VERSION_HEADER.encode(), STREAMING_TRANSFER_VERSION.encode()),
             ],
@@ -139,7 +269,7 @@ async def test_rejected_requests_do_not_consume_the_body(http_server, headers, s
             "method": "POST",
             "scheme": "http",
             "path": "/object-transfer/receive",
-            "headers": [(b"host", b"testserver"), *headers],
+            "headers": [(b"host", b"localhost"), *headers],
             "query_string": b"",
         },
         receive,
@@ -168,7 +298,7 @@ def test_non_json_posts_are_rejected_even_without_browser_headers(http_server, p
     server, app = http_server
     headers = {} if content_type is None else {"Content-Type": content_type}
 
-    response = TestClient(app).post(path, content=b"{}", headers=headers)
+    response = TestClient(app, base_url="http://localhost").post(path, content=b"{}", headers=headers)
 
     assert response.status_code == 415
     server.validate_token.assert_not_awaited()
@@ -180,9 +310,9 @@ def test_non_json_posts_are_rejected_even_without_browser_headers(http_server, p
     "browser_headers",
     [
         {},
-        {"Origin": "http://testserver", "Referer": "http://testserver/tools", "Sec-Fetch-Site": "same-origin"},
-        {"Origin": "http://testserver:80"},
-        {"Referer": "http://testserver/tools", "Sec-Fetch-Site": "none"},
+        {"Origin": "http://localhost", "Referer": "http://localhost/tools", "Sec-Fetch-Site": "same-origin"},
+        {"Origin": "http://localhost:80"},
+        {"Referer": "http://localhost/tools", "Sec-Fetch-Site": "none"},
     ],
 )
 def test_trusted_json_object_transfer_preserves_no_header_clients(http_server, streaming, browser_headers):
@@ -203,7 +333,7 @@ def test_trusted_json_object_transfer_preserves_no_header_clients(http_server, s
             }
         )
 
-    response = TestClient(app).post(
+    response = TestClient(app, base_url="http://localhost").post(
         "/object-transfer/receive",
         json={
             "variable_name": "received",
@@ -224,7 +354,7 @@ def test_native_mcp_requests_remain_supported(http_server, method):
     server, app = http_server
 
     headers = {"Content-Type": "application/json"} if method == "POST" else {}
-    response = TestClient(app).request(method, "/mcp", headers=headers)
+    response = TestClient(app, base_url="http://localhost").request(method, "/mcp", headers=headers)
 
     assert response.status_code == 200
     server.validate_token.assert_awaited_once()

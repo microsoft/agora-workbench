@@ -27,6 +27,37 @@ LOGGER = logging.getLogger(__name__)
 ALLOW_UNAUTHENTICATED_REMOTE_ENV_VAR = "AGORA_ALLOW_UNAUTHENTICATED_REMOTE"
 
 
+def _is_trusted_host(request: Request, bind_host: str) -> bool:
+    hosts = request.headers.getlist("host")
+    if len(hosts) != 1 or any(character.isspace() for character in hosts[0]):
+        return False
+    try:
+        parsed = urlsplit(f"//{hosts[0]}")
+        if (
+            not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path
+            or parsed.query
+            or parsed.fragment
+            or parsed.port == 0
+        ):
+            return False
+        authority_host = hosts[0].rsplit(":", 1)[0] if parsed.port is not None else hosts[0]
+        expected_host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+        if authority_host.lower() != expected_host:
+            return False
+    except ValueError:
+        return False
+
+    trusted_hosts = {host.strip().lower().strip("[]") for host in os.getenv("AGORA_ALLOWED_HOSTS", "").split(",")}
+    normalized_bind_host = bind_host.strip().lower().strip("[]")
+    # A wildcard listen address is not a trusted client-facing hostname.
+    if normalized_bind_host not in {"", "0.0.0.0", "::"}:
+        trusted_hosts.add(normalized_bind_host)
+    return _is_loopback_bind_host(parsed.hostname) or parsed.hostname in trusted_hosts
+
+
 def _is_same_origin(request: Request, source: str, *, is_referer: bool = False) -> bool:
     try:
         parsed = urlsplit(source)
@@ -432,6 +463,12 @@ class BaseMCPServer(ABC):
                 # browser submitting a request on behalf of an unrelated site.
                 if self.server_instance._allows_unauthenticated_access():
                     request = Request(scope)
+                    if not _is_trusted_host(request, self.server_instance._bind_host):
+                        await JSONResponse(
+                            {"error": "Untrusted Host header with unauthenticated access."},
+                            status_code=421,
+                        )(scope, receive, send)
+                        return
                     browser_headers = request.headers
                     fetch_sites = browser_headers.getlist("sec-fetch-site")
                     if (
