@@ -83,6 +83,7 @@ def test_discovery_before_session_creation_keeps_the_request_owner(event_type):
     assert publisher._queue[0]["user_identity"] == "alice@tenant"
 
 
+@pytest.mark.parametrize("inherited_identity", [None, "stale-context@tenant"])
 @pytest.mark.parametrize("existing_session", [False, True])
 @pytest.mark.parametrize(
     ("tool_name", "arguments", "event_type"),
@@ -94,7 +95,7 @@ def test_discovery_before_session_creation_keeps_the_request_owner(event_type):
     ],
 )
 async def test_discovery_tasks_capture_validated_http_identity(
-    monkeypatch, existing_session, tool_name, arguments, event_type
+    monkeypatch, inherited_identity, existing_session, tool_name, arguments, event_type
 ):
     monkeypatch.setenv("ACTIVITY_UI_URL", "http://activity-ui")
     registry = ToolRegistry()
@@ -129,7 +130,7 @@ async def test_discovery_tasks_capture_validated_http_identity(
 
     async def dispatch(request):
         async def run_tool():
-            assert get_current_user_identity() is None
+            assert get_current_user_identity() == inherited_identity
             # The SDK carries the HTTP request in MCP metadata, independently
             # of the HTTP handler's task-local ContextVars.
             token = request_ctx.set(
@@ -148,7 +149,9 @@ async def test_discovery_tasks_capture_validated_http_identity(
             finally:
                 request_ctx.reset(token)
 
-        await asyncio.create_task(run_tool(), context=TaskContext())
+        task_context = TaskContext()
+        task_context.run(set_current_user_identity, inherited_identity)
+        await asyncio.create_task(run_tool(), context=task_context)
         return JSONResponse({"ok": True})
 
     app = Starlette(routes=[Route("/mcp", dispatch, methods=["POST"])])
@@ -171,8 +174,10 @@ async def test_discovery_tasks_capture_validated_http_identity(
     server.session_manager.get_session.assert_not_called()
 
 
+@pytest.mark.parametrize("context_identity", [None, "context-owner@tenant"])
 @pytest.mark.parametrize("with_request", [False, True])
-def test_discovery_does_not_trust_unvalidated_request_metadata(with_request):
+def test_discovery_without_validated_metadata_uses_only_context_identity(with_request, context_identity):
+    set_current_user_identity(context_identity)
     publisher = ActivityPublisher(server_name="test", ui_url="http://activity-ui")
     request = Request({"type": "http", "headers": [(b"user_identity", b"alice@tenant")]}) if with_request else None
     token = request_ctx.set(
@@ -183,7 +188,7 @@ def test_discovery_does_not_trust_unvalidated_request_metadata(with_request):
     finally:
         request_ctx.reset(token)
 
-    assert publisher._queue[0]["user_identity"] is None
+    assert publisher._queue[0]["user_identity"] == context_identity
 
 
 @pytest.mark.parametrize("failure", [KeyError("closed"), RuntimeError("unavailable")])

@@ -99,6 +99,8 @@ The `AuthMiddleware` (Starlette level) runs on every request:
 The validated identity also travels with MCP HTTP request metadata, so discovery
 activity remains caller-owned even before an execution session exists or when a
 StreamableHTTP tool task does not inherit the HTTP handler's context variables.
+For discovery activity, validated request metadata takes precedence over an
+inherited identity; context variables are used only when that metadata is absent.
 
 Artifact downloads additionally require the authenticated caller to own the
 referenced session. A download URL alone no longer grants access. In authenticated

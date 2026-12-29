@@ -111,9 +111,9 @@ class ActivityPublisher:
         user_identity = get_current_user_identity()
         # Discovery can precede an execution session and belongs to the caller.
         request_scoped = event.get("type") in {"tool_search", "data_searched", "skill_loaded", "workflow_planned"}
-        if request_scoped and user_identity is None:
+        if request_scoped:
             try:
-                user_identity = get_http_request().scope.get(AUTHENTICATED_USER_SCOPE_KEY)
+                user_identity = get_http_request().scope.get(AUTHENTICATED_USER_SCOPE_KEY, user_identity)
             except RuntimeError:
                 # Local calls may have neither HTTP request metadata nor a session.
                 pass
