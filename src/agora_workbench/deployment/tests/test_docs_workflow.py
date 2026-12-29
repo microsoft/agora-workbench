@@ -1,5 +1,9 @@
-"""Regression tests for the documentation build/publish boundary."""
+"""Regression tests for the documentation build/publish boundary.
 
+CI requires the docs dependency group; local builds without it may skip mike tests.
+"""
+
+import importlib
 import json
 import os
 from pathlib import Path
@@ -33,6 +37,22 @@ def _git(directory, *args):
         stderr=subprocess.PIPE,
         timeout=20,
     ).strip()
+
+
+def _require_mike():
+    if os.environ.get("CI") == "true":
+        importlib.import_module("mike")
+    else:
+        pytest.importorskip("mike")
+
+
+@pytest.mark.parametrize("ci", ["true", "false"])
+def test_missing_mike_fails_in_ci_but_skips_locally(monkeypatch, ci):
+    monkeypatch.setenv("CI", ci)
+    monkeypatch.setitem(sys.modules, "mike", None)
+    expected = ModuleNotFoundError if ci == "true" else pytest.skip.Exception
+    with pytest.raises(expected):
+        _require_mike()
 
 
 def test_ref_controlled_build_has_no_publishing_authority(workflow):
@@ -238,7 +258,7 @@ def test_publisher_rejects_non_bundle_artifacts(workflow, tmp_path, pages_reposi
 def test_local_mike_build_preserves_versions_aliases_and_default(
     workflow, tmp_path, pages_repository, version, aliases, latest
 ):
-    pytest.importorskip("mike")
+    _require_mike()
     source, remote, _main_sha = pages_repository
     previous_pages = _git(source, "rev-parse", "gh-pages")
     _git(source, "switch", "main")

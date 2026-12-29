@@ -102,7 +102,7 @@ jobs:
         id: deployment_tests
         continue-on-error: true
         run: |
-          uv run pytest src/agora_workbench/deployment/tests/ -m "not live" -v --json-report --json-report-file=deployment-report.json
+          uv run --group docs pytest src/agora_workbench/deployment/tests/ -m "not live" -v --json-report --json-report-file=deployment-report.json
 
       - name: Run example servers tests
         if: ${{ needs.changes.outputs.tests == 'true' }}
