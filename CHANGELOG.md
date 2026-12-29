@@ -10,6 +10,12 @@ changes that require action from existing users. Each entry there states who is 
 
 ## [Unreleased]
 
+### Fixed
+
+- Local asset references use type-appropriate fetchers and configured access
+  rules while preserving catalog-backed loading and provisioning workflows
+  ([#443](https://github.com/microsoft/agora-workbench/pull/443)).
+
 ## [0.4.5] - 2026-11-10
 
 ### Added
