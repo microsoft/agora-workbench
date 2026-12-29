@@ -3760,6 +3760,8 @@ else:
 
             The endpoint is protected by the same auth middleware as /mcp.
             The authenticated user identity must match the target session owner.
+            This server-to-server endpoint rejects browser requests carrying
+            Origin or Sec-Fetch-Site, including in open-auth development mode.
 
             The received object is deserialized and injected directly into the
             target session's Jupyter kernel namespace so the agent can reference
@@ -3769,6 +3771,12 @@ else:
             validation, not a data-only import. No-op/open authentication requires
             a separate operator acknowledgement for trusted single-user development.
             """
+            if "origin" in request.headers or "sec-fetch-site" in request.headers:
+                return JSONResponse(
+                    {"success": False, "error": "Browser requests are not allowed for object transfer."},
+                    status_code=403,
+                )
+
             if self._allows_unauthenticated_access():
                 if self.server_config.allow_unauthenticated_object_transfer is not True:
                     return JSONResponse(

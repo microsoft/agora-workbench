@@ -606,6 +606,152 @@ async def test_streaming_receiver_cancellation_and_timeout_clean_partials(tmp_pa
     assert list(tmp_path.glob(".*.part")) == []
 
 
+@pytest.fixture(params=[False, True], ids=["legacy", "v2"])
+def browser_guard_receive_case(request, tmp_path):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from agora_workbench.code_execution.auth import create_noop_auth_config
+    from agora_workbench.code_execution.code_execution_models import ServerConfig
+    from agora_workbench.code_execution.server import CodeExecutionServer
+
+    server = CodeExecutionServer(
+        server_config=ServerConfig(
+            name="test",
+            type="uv",
+            description="Test",
+            dependency_file="# Test",
+            allow_unauthenticated_object_transfer=True,
+        ),
+        auth_config=create_noop_auth_config(),
+        working_dir=tmp_path,
+    )
+    session = MagicMock(session_id="session-1", user_identity="dev-user@dev-tenant")
+    server.session_manager = MagicMock()
+    server.session_manager.get_session.return_value = session
+    server.session_manager.list_sessions.return_value = [{"session_id": "session-1"}]
+    server.session_manager.execute_code_for_session = AsyncMock(return_value=("", "", True, [], []))
+    server.activity_publisher = MagicMock()
+
+    data = dill.dumps({"value": 1})
+    payload = {"variable_name": "received", "data": base64.b64encode(data).decode(), "metadata": {}}
+    headers = {}
+    if request.param:
+        payload["session_id"] = "session-1"
+        headers = {
+            STREAMING_TRANSFER_VERSION_HEADER: STREAMING_TRANSFER_VERSION,
+            STREAMING_TRANSFER_INFO_HEADER: encode_streaming_transfer_info(
+                variable_name="received",
+                session_id="session-1",
+                metadata={},
+                size_bytes=len(data),
+                checksum_sha256=hashlib.sha256(data).hexdigest(),
+            ),
+        }
+    return server, json.dumps(payload, separators=(",", ":")).encode(), headers
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "browser_headers",
+    [
+        {"Origin": "https://attacker.example"},
+        {"Origin": "null"},
+        {"Origin": ""},
+        {"Origin": "http://testserver"},
+        {"Sec-Fetch-Site": "cross-site"},
+        {"Sec-Fetch-Site": "same-site"},
+        {"Sec-Fetch-Site": "same-origin"},
+        {"Sec-Fetch-Site": "none"},
+        {"Sec-Fetch-Site": ""},
+    ],
+)
+def test_receive_endpoint_rejects_browser_requests_before_transfer_processing(
+    browser_guard_receive_case, monkeypatch, browser_headers
+):
+    from starlette.requests import Request
+    from starlette.testclient import TestClient
+    from unittest.mock import Mock
+
+    from agora_workbench.code_execution import object_transfer
+
+    server, body, headers = browser_guard_receive_case
+    app = server.mcp.http_app(transport="streamable-http")
+    server._add_custom_endpoints(app)
+    for middleware, kwargs in server._create_middleware():
+        app.add_middleware(middleware, **kwargs)
+
+    with TestClient(app) as client:
+        stream = Mock(side_effect=AssertionError("Browser requests must not read the body"))
+        staging = Mock(side_effect=AssertionError("Browser requests must not create staging files"))
+        legacy_receiver = Mock(side_effect=AssertionError("Browser requests must not start a legacy transfer"))
+        streaming_receiver = Mock(side_effect=AssertionError("Browser requests must not start a v2 transfer"))
+        monkeypatch.setattr(Request, "stream", stream)
+        monkeypatch.setattr(tempfile, "mkdtemp", staging)
+        monkeypatch.setattr(object_transfer, "receive_legacy_streaming_transfer", legacy_receiver)
+        monkeypatch.setattr(object_transfer, "receive_streaming_transfer", streaming_receiver)
+        response = client.post(
+            "/object-transfer/receive",
+            content=body,
+            headers={**headers, "Content-Type": "text/plain", **browser_headers},
+        )
+
+    assert response.status_code == 403
+    assert response.json() == {"success": False, "error": "Browser requests are not allowed for object transfer."}
+    stream.assert_not_called()
+    staging.assert_not_called()
+    legacy_receiver.assert_not_called()
+    streaming_receiver.assert_not_called()
+    server.session_manager.list_sessions.assert_not_called()
+    server.session_manager.get_session.assert_not_called()
+    server.session_manager.execute_code_for_session.assert_not_awaited()
+    server.activity_publisher.publish_nowait.assert_not_called()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("content_type", [None, "text/plain", "application/json"])
+@pytest.mark.parametrize(
+    ("require_bearer", "bearer", "session_owner", "expected_status"),
+    [
+        (False, None, "dev-user@dev-tenant", 200),
+        (True, None, "dev-user@dev-tenant", 401),
+        (True, "test-token", "dev-user@dev-tenant", 200),
+        (False, None, "other-user@dev-tenant", 403),
+    ],
+)
+def test_receive_endpoint_preserves_server_transfers_auth_and_ownership(
+    browser_guard_receive_case, content_type, require_bearer, bearer, session_owner, expected_status
+):
+    from starlette.testclient import TestClient
+
+    server, body, headers = browser_guard_receive_case
+    server.auth_config.require_authorization_header = require_bearer
+    server.session_manager.get_session.return_value.user_identity = session_owner
+    payload = json.loads(body)
+    if expected_status == 403:
+        payload["session_id"] = "session-1"
+    if content_type is not None:
+        headers["Content-Type"] = content_type
+    if bearer is not None:
+        headers["Authorization"] = f"Bearer {bearer}"
+    app = server.mcp.http_app(transport="streamable-http")
+    server._add_custom_endpoints(app)
+    for middleware, kwargs in server._create_middleware():
+        app.add_middleware(middleware, **kwargs)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/object-transfer/receive", content=json.dumps(payload, separators=(",", ":")).encode(), headers=headers
+        )
+
+    assert response.status_code == expected_status, response.text
+    if expected_status == 200:
+        assert response.json()["success"] is True
+        server.session_manager.execute_code_for_session.assert_awaited_once()
+    else:
+        server.session_manager.execute_code_for_session.assert_not_awaited()
+        server.activity_publisher.publish_nowait.assert_not_called()
+
+
 @pytest.mark.unit
 def test_streaming_receive_endpoint_uses_versioned_incremental_path(tmp_path, monkeypatch):
     from starlette.testclient import TestClient
