@@ -63,6 +63,22 @@ class TestBasicValidation:
         assert ok is False
         assert "outside the allowed" in msg
 
+    @pytest.mark.parametrize("operands", [1200, 3000])
+    def test_interpreter_depth_limit_reported_as_input_error(self, server, operands):
+        code = "value = " + " - ".join(["1"] * operands)
+        try:
+            syntax_validation._parse_and_compile(code)
+        except RecursionError:
+            pass
+        else:
+            pytest.skip("This interpreter accepts the probed expression depth")
+
+        ok, msg = server.validate_code(code)
+        assert ok is False
+        assert "too deeply nested" in msg
+        assert "Simplify" in msg
+        assert "operator" not in msg
+
     def test_syntax_error_rejected(self, server):
         ok, msg = server.validate_code("print('unclosed string")
         assert ok is False
@@ -211,6 +227,18 @@ class TestExecutionInterpreterGrammar:
     def test_python312_syntax_accepted(self, server, python312, code):
         server._python_executable = python312
         assert server.validate_code(code) == (True, None)
+
+    def test_python312_deep_addition_accepted(self, server, python312):
+        server._python_executable = python312
+        code = "value = " + " + ".join(["1"] * 2000)
+        assert server.validate_code(code) == (True, None)
+
+    def test_python312_deep_concatenation_preserves_policy(self, server, python312):
+        server._python_executable = python312
+        code = "path = " + " + ".join(["''"] * 2000 + ["'.'", "'.'"])
+        ok, msg = server.validate_code(code)
+        assert ok is False
+        assert "traversal" in msg
 
     @pytest.mark.parametrize(
         "code,expected",

@@ -338,6 +338,13 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
             ``(True, None)`` when the code is acceptable, or
             ``(False, error_message)`` describing the violation.
     """
+    try:
+        return _validate_code(server, code)
+    except RecursionError:
+        return False, "Code is too deeply nested to validate. Simplify the expression and try again."
+
+
+def _validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optional[str]]:
     if not code or not code.strip():
         return False, "Code cannot be empty"
 
@@ -419,6 +426,7 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
                 if isinstance(n.func.value, ast.Constant) and n.func.value.value == "/":
                     safe_slash_ids.add(id(n.func.value))
 
+    static_strings: dict[ast.AST, Optional[str]] = {}
     for node in ast.walk(tree):
         if blocked_kernel_accessors and _references_kernel_control(node, tainted_vars, blocked_kernel_accessors):
             return False, agent_guidance.redirect(
@@ -535,7 +543,7 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
             # controls presentation; it is not a standalone path expression.
             if id(node) in fstring_format_spec_ids:
                 continue
-            for candidate in _extract_dynamic_path_candidates(node, module_aliases):
+            for candidate in _extract_dynamic_path_candidates(node, module_aliases, static_strings):
                 val = candidate.strip()
                 if _contains_parent_traversal(val):
                     return False, agent_guidance.redirect(
@@ -1228,49 +1236,61 @@ def _resolve_rhs_sources(node: ast.AST, tainted: dict[str, set[str]]) -> set[str
     return set()
 
 
-def _resolve_static_string(node: ast.AST) -> Optional[str]:
+def _resolve_static_string(node: ast.AST, cache: Optional[dict[ast.AST, Optional[str]]] = None) -> Optional[str]:
     """Best-effort static resolution for common string-construction patterns."""
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value
-
-    if isinstance(node, ast.JoinedStr):
-        # Keep structure while marking unknown runtime fragments.
-        parts: list[str] = []
-        for value in node.values:
-            if isinstance(value, ast.Constant) and isinstance(value.value, str):
-                parts.append(value.value)
-            elif isinstance(value, ast.FormattedValue):
-                parts.append("{expr}")
+    cache = {} if cache is None else cache
+    pending = [(node, False)]
+    while pending:
+        current, ready = pending.pop()
+        if current in cache:
+            continue
+        resolved: Optional[str] = None
+        children: list[ast.AST] = []
+        if isinstance(current, ast.Constant) and isinstance(current.value, str):
+            resolved = current.value
+        elif isinstance(current, ast.JoinedStr):
+            # Keep structure while marking unknown runtime fragments.
+            parts: list[str] = []
+            for value in current.values:
+                if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                    parts.append(value.value)
+                elif isinstance(value, ast.FormattedValue):
+                    parts.append("{expr}")
+                else:
+                    break
             else:
-                return None
-        return "".join(parts)
+                resolved = "".join(parts)
+        elif isinstance(current, ast.BinOp):
+            if isinstance(current.op, ast.Add):
+                children = [current.left, current.right]
+            elif isinstance(current.op, ast.Mod):
+                children = [current.left]
+        elif (
+            isinstance(current, ast.Call) and isinstance(current.func, ast.Attribute) and current.func.attr == "format"
+        ):
+            children = [current.func.value]
 
-    if isinstance(node, ast.BinOp):
-        if isinstance(node.op, ast.Add):
-            # Handle literal concatenation like '/etc' + '/passwd'.
-            left = _resolve_static_string(node.left)
-            right = _resolve_static_string(node.right)
-            if left is not None and right is not None:
-                return left + right
-        if isinstance(node.op, ast.Mod):
-            # Treat "'/etc/%s' % name" as a path rooted at '/etc/'.
-            left = _resolve_static_string(node.left)
-            if left is not None:
-                return left
-
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format":
-        base = _resolve_static_string(node.func.value)
-        if base is not None:
-            return base
-
-    return None
+        if children:
+            if not ready:
+                pending.append((current, True))
+                pending.extend((child, False) for child in children)
+                continue
+            values = [cache[child] for child in children]
+            if all(value is not None for value in values):
+                resolved = "".join(value for value in values if value is not None)
+        cache[current] = resolved
+    return cache[node]
 
 
-def _extract_dynamic_path_candidates(node: ast.AST, module_aliases: dict[str, set[str]]) -> list[str]:
+def _extract_dynamic_path_candidates(
+    node: ast.AST,
+    module_aliases: dict[str, set[str]],
+    cache: Optional[dict[ast.AST, Optional[str]]] = None,
+) -> list[str]:
     """Extract path-like string candidates from dynamic expressions."""
     candidates: list[str] = []
 
-    resolved = _resolve_static_string(node)
+    resolved = _resolve_static_string(node, cache)
     if resolved is not None:
         candidates.append(resolved)
 
@@ -1281,7 +1301,7 @@ def _extract_dynamic_path_candidates(node: ast.AST, module_aliases: dict[str, se
             if isinstance(base_obj, ast.Name):
                 canonical = module_aliases.get(base_obj.id, {base_obj.id})
                 if "os" in canonical:
-                    part_values = [_resolve_static_string(arg) for arg in node.args]
+                    part_values = [_resolve_static_string(arg, cache) for arg in node.args]
                     if part_values and part_values[0] is not None:
                         joined = part_values[0]
                         for part in part_values[1:]:

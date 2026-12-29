@@ -121,6 +121,8 @@ def parse_code(code: str, python_executable=None) -> ast.Module:
     )
     response = json.loads(result.stdout)
     if "error" in response:
+        if response.get("error_type") == "RecursionError":
+            raise RecursionError(response["error"])
         raise SyntaxError(response["error"])
     tree = _decode_tree(response["tree"])
     if not isinstance(tree, ast.Module):
@@ -132,6 +134,6 @@ if __name__ == "__main__":
     try:
         tree = _parse_and_compile(sys.stdin.buffer.read().decode("utf-8"))
         response = {"tree": _encode_tree(tree)}
-    except (SyntaxError, ValueError) as exc:
-        response = {"error": str(exc)}
+    except (SyntaxError, ValueError, RecursionError) as exc:
+        response = {"error": str(exc), "error_type": type(exc).__name__}
     print(json.dumps(response))

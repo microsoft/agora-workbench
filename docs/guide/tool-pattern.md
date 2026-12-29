@@ -127,6 +127,9 @@ def parse_molecule(smiles: str) -> dict:
     Async execution runs validation in a worker thread so interpreter checks do
     not block the server's event loop. This is static policy screening, not an
     operating-system sandbox.
+    Inputs that exceed interpreter or screening recursion limits are rejected
+    with a request to simplify the code, rather than treated as interpreter
+    infrastructure failures.
 
 ### Reaching a sidecar from a tool
 
