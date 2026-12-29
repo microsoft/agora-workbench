@@ -11,8 +11,9 @@ The validator checks signature, issuer, audience, expiry, and the ``roles``
 claim containing ``ActivityEventWriter``.
 
 GET /stream and /events/recent use a short-lived stream token (HMAC-SHA256)
-delivered as an HttpOnly cookie. The token is minted by POST /stream-token,
-which is protected by EasyAuth (not in excludedPaths).
+delivered as an HttpOnly cookie. Outside local development, POST /stream-token
+requires ACTIVITY_UI_TRUST_PROXY_IDENTITY=true and an authenticating proxy that
+protects the endpoint, replaces identity headers, and blocks direct backend access.
 """
 
 from __future__ import annotations
