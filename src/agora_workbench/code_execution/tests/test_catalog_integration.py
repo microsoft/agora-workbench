@@ -1483,6 +1483,12 @@ async def test_two_sessions_isolate_policy_and_resolve_catalog_references(tmp_pa
         reference = ArtifactReference("alice-artifact", "alice-source", alice_page.items[0].revision)
         cached = await alice.data_manager.get_cache_path(f"<blob>{_encode_reference(reference)}</blob>")
         assert cached.read_text() == "alice-source-payload"
+        bob_reference = ArtifactReference("bob-artifact", "bob-source", bob_page.items[0].revision)
+        with pytest.raises(ArtifactNotFoundError):
+            await alice.data_manager.get_cache_path(f"<blob>{_encode_reference(bob_reference)}</blob>")
+        for path in (tmp_path / "alice" / "alice.txt", tmp_path / "bob" / "bob.txt"):
+            with pytest.raises(PermissionError, match="allowed_local_roots"):
+                await alice.data_manager.get_cache_path(f"<local>{path}</local>")
     finally:
         await server.session_manager.aclose_all_sessions()
         await integration.shutdown()
@@ -1802,15 +1808,7 @@ async def test_local_catalog_shaped_id_is_not_catalog_generation_scoped(tmp_path
     source = Path("catalog-v1:local-file")
     source.write_text("payload")
 
-    class CatalogShapedLocalFetcher:
-        def can_handle(self, qualified_name):
-            return qualified_name == str(source)
-
-        async def fetch_to_file(self, qualified_name, dest_path):
-            dest_path.write_bytes(Path(qualified_name).read_bytes())
-            return dest_path.stat().st_size
-
-    manager = DataLakeDataManager(extra_fetchers=[cast(AssetFetcher, CatalogShapedLocalFetcher())])
+    manager = DataLakeDataManager(allowed_local_roots=[str(tmp_path)])
 
     cached = await manager.get_cache_path(f"<local>{source}</local>")
     manager.invalidate_cache_entries(artifact_id_prefix="catalog-v1:")
@@ -1870,27 +1868,24 @@ async def test_invalidated_file_validation_does_not_remove_newer_cache_entry(mon
     await manager.aclose()
 
 
-async def test_full_cache_invalidation_rejects_in_flight_non_catalog_fetch(tmp_path):
+async def test_full_cache_invalidation_rejects_in_flight_non_catalog_fetch(tmp_path, monkeypatch):
     started = asyncio.Event()
     gate = asyncio.Event()
     fetch_calls = 0
     source = tmp_path / "source.txt"
     source.write_text("payload")
 
-    class Fetcher:
-        def can_handle(self, qualified_name):
-            return qualified_name == str(source)
+    async def fetch_to_file(qualified_name, dest_path):
+        nonlocal fetch_calls
+        fetch_calls += 1
+        if fetch_calls == 1:
+            started.set()
+            await gate.wait()
+        dest_path.write_text(f"fetch-{fetch_calls}")
+        return dest_path.stat().st_size
 
-        async def fetch_to_file(self, qualified_name, dest_path):
-            nonlocal fetch_calls
-            fetch_calls += 1
-            if fetch_calls == 1:
-                started.set()
-                await gate.wait()
-            dest_path.write_text(f"fetch-{fetch_calls}")
-            return dest_path.stat().st_size
-
-    manager = DataLakeDataManager(extra_fetchers=[cast(AssetFetcher, Fetcher())])
+    manager = DataLakeDataManager(allowed_local_roots=[str(tmp_path)])
+    monkeypatch.setattr(manager._local_fetcher, "fetch_to_file", fetch_to_file)
     fetch = asyncio.create_task(manager.get_cache_path(f"<local>{source}</local>"))
     await started.wait()
 

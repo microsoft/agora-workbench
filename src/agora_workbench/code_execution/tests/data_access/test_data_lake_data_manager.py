@@ -16,7 +16,7 @@ import pytest
 from agora_workbench.data_lake import ResourceOwnership
 
 from ...data_access.artifact_resolvers import SearchIndexArtifactResolver
-from ...data_access.fetchers import AssetFetcher, BlobFetcher
+from ...data_access.fetchers import AssetFetcher, BlobFetcher, LocalFileFetcher
 from ...data_access.manager import DataLakeDataManager
 
 
@@ -385,6 +385,82 @@ class TestGetCachePath:
         assert bytes_written == len(b"custom")
         assert dest_path.read_bytes() == b"custom"
         assert extra_fetcher.fetch_to_file_calls == [blob_url]
+
+
+@pytest.mark.asyncio
+class TestLocalAssetPolicy:
+    @pytest.mark.parametrize("roots", [None, []], ids=["default", "empty"])
+    @pytest.mark.parametrize("cached", [False, True], ids=["uncached", "cached"])
+    async def test_unconfigured_local_access_denied_before_io_or_dispatch(self, tmp_path, roots, cached):
+        source = tmp_path / "source.txt"
+        source.write_text("host data")
+        extra_fetcher = RecordingFetcher()
+        manager = DataLakeDataManager(allowed_local_roots=roots, extra_fetchers=[extra_fetcher])
+        cached_path = manager._cache_dir / "existing.txt"
+        if cached:
+            cached_path.write_text("previously authorized blob data")
+            manager._cache_index[str(source)] = cached_path
+        try:
+            with (
+                patch.object(extra_fetcher, "can_handle", return_value=True) as can_handle,
+                patch.object(LocalFileFetcher, "_resolve_and_check") as resolve_local,
+                patch("agora_workbench.code_execution.data_access.manager._open_cached_file_no_follow") as open_cache,
+            ):
+                with pytest.raises(PermissionError, match="allowed_local_roots"):
+                    await manager.get_cache_path(f"<local>{source}</local>")
+
+            can_handle.assert_not_called()
+            resolve_local.assert_not_called()
+            open_cache.assert_not_called()
+            assert list(manager._cache_dir.iterdir()) == ([cached_path] if cached else [])
+        finally:
+            await manager.aclose()
+
+    @pytest.mark.parametrize("path_kind", ["absolute", "uri", "traversal", "encoded-uri", "symlink"])
+    async def test_outside_roots_denied_before_colliding_cache_or_extra_fetcher(self, tmp_path, path_kind):
+        allowed = tmp_path / "allowed"
+        allowed.mkdir()
+        outside = tmp_path / "outside.txt"
+        outside.write_text("outside data")
+        link = allowed / "escape.txt"
+        link.symlink_to(outside)
+        source = {
+            "absolute": str(outside),
+            "uri": outside.as_uri(),
+            "traversal": str(allowed / ".." / outside.name),
+            "encoded-uri": f"{allowed.as_uri()}/%2e%2e/{outside.name}",
+            "symlink": str(link),
+        }[path_kind]
+        extra_fetcher = RecordingFetcher()
+        manager = DataLakeDataManager(allowed_local_roots=[str(allowed)], extra_fetchers=[extra_fetcher])
+        cached = manager._cache_dir / "existing.txt"
+        cached.write_text("previously authorized blob data")
+        manager._cache_index[source] = cached
+        try:
+            with patch.object(extra_fetcher, "can_handle", return_value=True) as can_handle:
+                with pytest.raises(PermissionError, match="outside allowed roots"):
+                    await manager.get_cache_path(f"<local>{source}</local>")
+            can_handle.assert_not_called()
+            assert list(manager._cache_dir.iterdir()) == [cached]
+        finally:
+            await manager.aclose()
+
+    @pytest.mark.parametrize("path_kind", ["absolute", "uri", "relative"])
+    async def test_explicit_roots_use_scoped_fetcher_not_priority_override(self, tmp_path, monkeypatch, path_kind):
+        source = tmp_path / "source.txt"
+        source.write_text("allowed data")
+        monkeypatch.chdir(tmp_path)
+        reference = {"absolute": str(source), "uri": source.as_uri(), "relative": source.name}[path_kind]
+        extra_fetcher = RecordingFetcher(data=b"must not override local policy")
+        manager = DataLakeDataManager(allowed_local_roots=[str(tmp_path)], extra_fetchers=[extra_fetcher])
+        try:
+            with patch.object(extra_fetcher, "can_handle", return_value=True) as can_handle:
+                cached = await manager.get_cache_path(f"<local>{reference}</local>")
+                assert cached.read_text() == "allowed data"
+                assert await manager.get_cache_path(f"<local>{reference}</local>") == cached
+            can_handle.assert_not_called()
+        finally:
+            await manager.aclose()
 
 
 class TestFileExtensionPreservation:

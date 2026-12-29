@@ -92,6 +92,15 @@ When the agent passes asset references in tool parameters (e.g., `grid_file="<bl
 
 This works transparently — your tool implementation receives a `Path` object, not a blob reference.
 
+Raw `<local>path</local>` references are disabled by default, including in
+default sessions. To enable them, create a session-owned
+`DataLakeDataManager(allowed_local_roots=["/srv/datasets"])` through your
+`SessionConfig.data_manager_factory`. Only files contained in those roots can
+be read; custom fetchers cannot override this policy. An empty root list also
+denies access. Prefer caller-authorized catalog references for shared data:
+catalog roots do not grant raw local-path access. Resolver-authorized local
+loads and operator-configured startup assets remain supported separately.
+
 ### Asset references in code execution
 
 For `execute_{name}_code` calls, asset tags embedded as string literals in the code are detected via AST analysis and resolved automatically:
