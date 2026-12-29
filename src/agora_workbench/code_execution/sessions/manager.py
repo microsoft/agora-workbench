@@ -2357,6 +2357,13 @@ class SessionManager:
         result["artifacts"] = list(job.artifacts)
         return result
 
+    def get_background_job_owner(self, job_id: str, *, session_id: str) -> Optional[str]:
+        """Return the retained submitter identity only for the job's own session."""
+        job = self._background_jobs.get(job_id)
+        if job is None or job.session_id != session_id:
+            return None
+        return job.user_identity or None
+
     async def await_background_job(self, job_id: str) -> Optional[dict[str, Any]]:
         """Wait for a background job's task to reach a terminal state, then return its status.
 

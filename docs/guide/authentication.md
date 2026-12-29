@@ -105,6 +105,8 @@ inherited identity; context variables are used only when that metadata is absent
 Session-bound execution activity continues to use the session owner instead.
 Failed batch cancellations use caller ownership until the batch's parent session
 has been authorized; later failures retain that verified session's ownership.
+Terminal background-job activity uses the job's retained owner snapshot, so
+session teardown or reuse of its ID does not change the terminal event's owner.
 
 Artifact downloads additionally require the authenticated caller to own the
 referenced session. A download URL alone no longer grants access. In authenticated

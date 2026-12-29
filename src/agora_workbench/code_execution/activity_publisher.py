@@ -53,6 +53,7 @@ class ActivityPublisher:
         queue_size: int = DEFAULT_QUEUE_SIZE,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         session_owner: Optional[Callable[[str], Optional[str]]] = None,
+        job_owner: Optional[Callable[[str, str], Optional[str]]] = None,
     ) -> None:
         self.server_name = server_name
         self.ui_url = (ui_url if ui_url is not None else os.getenv("ACTIVITY_UI_URL", "")).rstrip("/")
@@ -67,6 +68,7 @@ class ActivityPublisher:
         self._timeout = timeout_seconds
         self._stopped = False
         self._session_owner = session_owner
+        self._job_owner = job_owner
 
     @property
     def enabled(self) -> bool:
@@ -118,9 +120,13 @@ class ActivityPublisher:
             except RuntimeError:
                 # Local calls may have neither HTTP request metadata nor a session.
                 pass
-        if not request_scoped and self._session_owner is not None and event.get("session_id"):
+        if not request_scoped and event.get("session_id"):
             try:
-                user_identity = self._session_owner(event["session_id"])
+                if self._job_owner is not None and event.get("type") == "job_finished" and event.get("job_id"):
+                    # Retained job ownership survives session teardown and ID reuse.
+                    user_identity = self._job_owner(event["session_id"], event["job_id"])
+                elif self._session_owner is not None:
+                    user_identity = self._session_owner(event["session_id"])
             except Exception:  # noqa: BLE001 - observability must not affect execution
                 user_identity = None
                 LOGGER.debug("ActivityPublisher could not resolve event owner", exc_info=True)

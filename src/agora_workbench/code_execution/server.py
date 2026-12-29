@@ -360,6 +360,9 @@ class CodeExecutionServer(BaseMCPServer):
         self.activity_publisher = ActivityPublisher(
             server_name=server_config.name,
             session_owner=lambda session_id: self.session_manager.get_session(session_id).user_identity,
+            job_owner=lambda session_id, job_id: self.session_manager.get_background_job_owner(
+                job_id, session_id=session_id
+            ),
         )
 
         self.mcp = FastMCP(

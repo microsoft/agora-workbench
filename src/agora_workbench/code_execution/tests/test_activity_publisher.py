@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from contextvars import Context as TaskContext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -226,6 +227,130 @@ async def test_pre_session_execution_failure_uses_validated_request_owner(monkey
     assert event["type"] == "code_failed"
     assert event["session_id"] is None
     assert event["user_identity"] == "request-owner@tenant"
+
+
+@pytest.mark.parametrize("observer_started", [False, True])
+@pytest.mark.parametrize("replacement_owner", [None, "replacement@tenant"])
+async def test_closed_session_job_retains_terminal_activity_owner(monkeypatch, observer_started, replacement_owner):
+    import activity_ui.auth as ui_auth
+    from activity_ui.server import create_app
+
+    from agora_workbench.code_execution.code_execution import _publish_job_finished_when_done
+    from agora_workbench.code_execution.sessions.manager import _BackgroundJob
+
+    monkeypatch.setenv("ACTIVITY_UI_URL", "http://activity-ui")
+    server = CodeExecutionServer(
+        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
+        auth_config=create_noop_auth_config(),
+    )
+    manager = server.session_manager
+    session_id = manager.create_session(data={}, user_identity="owner@tenant", user_token="token", token_claims={})
+    job = _BackgroundJob(
+        job_id="job-1",
+        session_id=session_id,
+        msg_id="m1",
+        timeout=600,
+        start_time=time.monotonic(),
+        user_identity="owner@tenant",
+    )
+    job.task = asyncio.create_task(asyncio.Event().wait())
+    manager._background_jobs[job.job_id] = job
+    manager._session_running_jobs[session_id] = job.job_id
+    observing = asyncio.Event()
+    release = asyncio.Event()
+    await_job = manager.await_background_job
+
+    async def await_terminal(job_id):
+        observing.set()
+        result = await await_job(job_id)
+        await release.wait()
+        return result
+
+    monkeypatch.setattr(manager, "await_background_job", await_terminal)
+    task_context = TaskContext()
+    task_context.run(set_current_user_identity, "stale-task@tenant")
+    task_context.run(
+        request_ctx.set,
+        RequestContext(
+            request_id=1,
+            meta=None,
+            session=MagicMock(),
+            lifespan_context={},
+            request=Request({"type": "http", AUTHENTICATED_USER_SCOPE_KEY: "request-owner@tenant"}),
+        ),
+    )
+    observer = None
+    try:
+        if observer_started:
+            observer = asyncio.create_task(
+                _publish_job_finished_when_done(server, session_id, job.job_id), context=task_context
+            )
+            await asyncio.wait_for(observing.wait(), timeout=5)
+
+        await manager.aclose_session(session_id)
+        assert manager.storage.retrieve(session_id) is None
+        if replacement_owner:
+            manager.create_session(
+                data={}, user_identity=replacement_owner, user_token="new-token", token_claims={}, session_id=session_id
+            )
+        if observer is None:
+            observer = asyncio.create_task(
+                _publish_job_finished_when_done(server, session_id, job.job_id), context=task_context
+            )
+        release.set()
+        await asyncio.wait_for(observer, timeout=5)
+
+        assert job.task.cancelled()
+        assert len(server.activity_publisher._queue) == 1
+        event = server.activity_publisher._queue[0]
+        assert event["type"] == "job_finished"
+        assert event["success"] is False
+        assert "was closed while job" in event["error"]
+        monkeypatch.setattr(ui_auth, "_validator", MagicMock(validate=AsyncMock(return_value={})))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://ui") as ui:
+            ingested = await ui.post("/events", json=event, headers={"Authorization": "Bearer writer-token"})
+            assert ingested.status_code == 200
+            for reader in ["owner@tenant", "replacement@tenant", "stale-task@tenant", "request-owner@tenant"]:
+                token = ui_auth.mint_stream_token("reader", user_identity=reader)
+                feed = await ui.get("/events/recent", params={"token": token})
+                assert feed.status_code == 200
+                assert [entry["job_id"] for entry in feed.json()] == ([job.job_id] if reader == "owner@tenant" else [])
+    finally:
+        release.set()
+        if not job.task.done():
+            job.task.cancel()
+        await asyncio.gather(job.task, *([observer] if observer is not None else []), return_exceptions=True)
+        await manager.aclose_session(session_id)
+
+
+@pytest.mark.parametrize("record_state", ["missing", "wrong_session", "unowned"])
+async def test_terminal_job_cannot_borrow_unverified_ownership(monkeypatch, record_state):
+    from agora_workbench.code_execution.sessions.manager import _BackgroundJob
+
+    monkeypatch.setenv("ACTIVITY_UI_URL", "http://activity-ui")
+    server = CodeExecutionServer(
+        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
+        auth_config=create_noop_auth_config(),
+    )
+    manager = server.session_manager
+    session_id = manager.create_session(data={}, user_identity="live-owner@tenant", user_token="token", token_claims={})
+    if record_state != "missing":
+        manager._background_jobs["job-1"] = _BackgroundJob(
+            job_id="job-1",
+            session_id="other-session" if record_state == "wrong_session" else session_id,
+            msg_id="m1",
+            timeout=600,
+            start_time=time.monotonic(),
+            user_identity="" if record_state == "unowned" else "job-owner@tenant",
+        )
+    set_current_user_identity("ambient@tenant")
+    try:
+        server.activity_publisher.publish_nowait(
+            {"type": "job_finished", "session_id": session_id, "job_id": "job-1", "user_identity": "claimed@tenant"}
+        )
+        assert server.activity_publisher._queue[0]["user_identity"] is None
+    finally:
+        await manager.aclose_session(session_id)
 
 
 @pytest.mark.parametrize("context_identity", [None, "stale-context@tenant"])
