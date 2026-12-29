@@ -124,6 +124,8 @@ def parse_molecule(smiles: str) -> dict:
     compile-only check, before applying the server's policy screening. Top-level
     `await` is accepted when the interpreter supports it; IPython magics and shell
     escapes are not supported. Validation does not execute submitted code.
+    Large integer constants are transferred losslessly without relaxing Python's
+    decimal-conversion limits.
     Async execution runs validation in a worker thread so interpreter checks do
     not block the server's event loop. This is static policy screening, not an
     operating-system sandbox.

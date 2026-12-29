@@ -44,6 +44,8 @@ def _encode_tree(value):
                 records.append(None)
                 pending.append(item)
             return {"ref": indices[key]}
+        if isinstance(item, int) and not isinstance(item, bool):
+            return {"int": hex(item)}
         if isinstance(item, bytes):
             return {"bytes": item.hex()}
         if isinstance(item, complex):
@@ -77,6 +79,8 @@ def _decode_tree(value):
             return item
         if "ref" in item:
             return decoded[item["ref"]]
+        if "int" in item:
+            return int(item["int"], 16)
         if "bytes" in item:
             return bytes.fromhex(item["bytes"])
         if "complex" in item:

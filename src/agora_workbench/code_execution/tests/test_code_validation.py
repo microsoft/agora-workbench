@@ -2,6 +2,7 @@
 
 import ast
 import asyncio
+import json
 import shutil
 import sys
 import threading
@@ -53,6 +54,23 @@ class TestBasicValidation:
         ok, msg = server.validate_code('print("hello")')
         assert ok is True
         assert msg is None
+
+    def test_large_hex_integer_accepted(self, server):
+        code = "value = 0x" + "f" * 4096
+        compile(code, "<test>", "exec")
+        assert server.validate_code(code) == (True, None)
+
+    def test_integer_transport_preserves_values_and_booleans(self):
+        large = int("f" * 4096, 16)
+        values = [True, False, 0, large, -large]
+        tree = ast.Expression(body=ast.List(elts=[ast.Constant(value=value) for value in values], ctx=ast.Load()))
+        payload = json.dumps(syntax_validation._encode_tree(tree))
+        restored = syntax_validation._decode_tree(json.loads(payload))
+        assert isinstance(restored, ast.Expression)
+        actual = [node.value for node in ast.walk(restored) if isinstance(node, ast.Constant)]
+
+        assert actual == values
+        assert [type(value) for value in actual] == [type(value) for value in values]
 
     def test_deep_valid_expression_accepted(self, server):
         code = "value = " + " - ".join(["1"] * 600)
@@ -267,6 +285,11 @@ class TestExecutionInterpreterGrammar:
     )
     def test_python312_syntax_accepted(self, server, python312, code):
         server._python_executable = python312
+        assert server.validate_code(code) == (True, None)
+
+    def test_python312_large_integer_accepted(self, server, python312):
+        server._python_executable = python312
+        code = "type Alias = int\nvalue = 0x" + "f" * 4096
         assert server.validate_code(code) == (True, None)
 
     def test_python312_deep_addition_accepted(self, server, python312):
