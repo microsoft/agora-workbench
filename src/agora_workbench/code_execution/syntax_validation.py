@@ -27,7 +27,73 @@ def _limit_validation_memory(budget):
 def _parse_and_compile(code):
     tree = ast.parse(code)
     compile(tree, "<unknown>", "exec", flags=getattr(ast, "PyCF_ALLOW_TOP_LEVEL_AWAIT", 0), dont_inherit=True)
+    if tree.body and getattr(tree.body[0], "end_lineno", None) is None:
+        _add_legacy_end_locations(tree, code)
     return tree
+
+
+def _add_legacy_end_locations(tree, code):
+    """Recover replacement/prologue spans inside the limited worker on Python 3.6/3.7."""
+    import io
+    import tokenize
+
+    literals = {}
+    for node in ast.walk(tree):
+        if type(node).__name__ in ("Str", "Bytes", "Constant") and isinstance(
+            getattr(node, "value", getattr(node, "s", None)), (str, bytes)
+        ):
+            position = (getattr(node, "lineno", None), getattr(node, "col_offset", None))
+            literals.setdefault(position, []).append(node)
+    statements = {
+        (node.lineno, node.col_offset): node for node in tree.body if isinstance(node, (ast.Expr, ast.ImportFrom))
+    }
+    reader = io.StringIO(code, newline=None)
+    lines = reader.readlines()
+    reader.seek(0)
+    columns = {}
+
+    def byte_position(position):
+        line, column = position
+        if line > len(lines):
+            return position
+        previous_column, previous_bytes = columns.get(line, (0, 0))
+        if column < previous_column:
+            previous_column, previous_bytes = 0, 0
+        byte_column = previous_bytes + len(lines[line - 1][previous_column:column].encode("utf-8"))
+        columns[line] = (column, byte_column)
+        return line, byte_column
+
+    def set_end(nodes, position):
+        for node in nodes:
+            node.end_lineno, node.end_col_offset = position
+            node._attributes = tuple(node._attributes) + tuple(
+                name for name in ("end_lineno", "end_col_offset") if name not in node._attributes
+            )
+
+    string_start = None
+    string_end = None
+    statement = None
+    statement_end = None
+    for token in tokenize.generate_tokens(reader.readline):
+        start, end = byte_position(token.start), byte_position(token.end)
+        if token.type == tokenize.STRING:
+            if string_start is None:
+                string_start = start
+            string_end = end
+        elif token.type not in (tokenize.NL, tokenize.COMMENT):
+            if string_start is not None:
+                set_end(literals.get(string_start, ()), string_end)
+                string_start = None
+
+        if statement is None:
+            statement = statements.get(start)
+        if statement is not None:
+            if token.type in (tokenize.NEWLINE, tokenize.ENDMARKER) or token.string == ";":
+                set_end((statement,), statement_end)
+                statement = None
+                statement_end = None
+            elif token.type not in (tokenize.NL, tokenize.COMMENT):
+                statement_end = end
 
 
 def _encode_tree(value):

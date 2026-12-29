@@ -110,6 +110,37 @@ class TestBasicValidation:
         monkeypatch.setattr(syntax_validation, "_limit_validation_memory", unexpected_compile)
         assert isinstance(syntax_validation.parse_code("value = 1"), ast.Module)
 
+    @pytest.mark.parametrize(
+        "code",
+        [
+            '"λ docs"; from __future__ import annotations; π = "<blob>example</blob>"',
+            '"""module\ndocs"""\r\nfrom __future__ import (\r\n annotations,\r\n)\r\n'
+            'path = ("<blob>" # comment\r\n "example</blob>")',
+        ],
+    )
+    def test_legacy_source_ranges_preserved(self, monkeypatch, code):
+        tree = ast.parse(code)
+        expected = [
+            (node, node.end_lineno, node.end_col_offset)
+            for node in ast.walk(tree)
+            if (isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)))
+            or (node in tree.body and isinstance(node, (ast.Expr, ast.ImportFrom)))
+        ]
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.expr, ast.stmt)):
+                del node.end_lineno
+                del node.end_col_offset
+                node._attributes = tuple(name for name in node._attributes if not name.startswith("end_"))
+        monkeypatch.setattr(ast, "parse", lambda *_: tree)
+
+        restored = syntax_validation._parse_and_compile(code)
+
+        assert restored is tree
+        for node, end_line, end_column in expected:
+            assert (node.end_lineno, node.end_col_offset) == (end_line, end_column)
+            assert "end_lineno" in node._attributes
+            assert "end_col_offset" in node._attributes
+
     def test_compilation_memory_budget_rejects_input(self, server, monkeypatch):
         monkeypatch.setattr(syntax_validation, "_VALIDATION_MEMORY_LIMIT_BYTES", 32 * 1024 * 1024)
         assert server.validate_code("value = 1") == (True, None)
@@ -425,6 +456,137 @@ class TestExecutionInterpreterGrammar:
         ok, msg = server.validate_code(code)
         assert ok is False
         assert "outside the allowed" in msg
+
+
+# =====================================================================
+# Public execution integration
+# =====================================================================
+
+
+class TestPublicExecutionValidation:
+    @pytest.fixture
+    async def public_execution(self, server, monkeypatch):
+        session_id = server.session_manager.create_session(
+            data={}, user_identity="test", user_token="test", token_claims={}
+        )
+        session = server.session_manager.get_session(session_id)
+        kernel = AsyncMock(return_value=("ok", "", True, [], []))
+        monkeypatch.setattr(server, "_get_or_create_session", AsyncMock(return_value=session))
+        monkeypatch.setattr(server, "_inject_tool_proxies", AsyncMock(return_value=None))
+        monkeypatch.setattr(server.session_manager, "execute_code_for_session", kernel)
+        monkeypatch.setattr(
+            session.data_manager, "get_cache_path", AsyncMock(return_value=Path("/tmp/cache/example.csv"))
+        )
+        try:
+            yield code_execution.build_tool(server), session, kernel
+        finally:
+            await server.session_manager.aclose_session(session_id)
+
+    async def test_no_host_parser(self, public_execution, monkeypatch):
+        execute, _, kernel = public_execution
+        code = "value = 1"
+        original_parse = ast.parse
+
+        def unexpected_parse(source, *args, **kwargs):
+            if source == code:
+                raise AssertionError("Submitted code must not be parsed in the server process")
+            return original_parse(source, *args, **kwargs)
+
+        with monkeypatch.context() as host_parser:
+            host_parser.setattr(ast, "parse", unexpected_parse)
+            payload = json.loads(await execute(None, code))
+
+        assert payload["success"] is True
+        kernel.assert_awaited_once()
+
+    async def test_configured_grammar_resolves_assets(self, server, public_execution):
+        python = shutil.which("python3.12")
+        if python is None:
+            pytest.skip("Python 3.12 is not installed")
+        server._python_executable = Path(python)
+        execute, session, kernel = public_execution
+
+        payload = json.loads(await execute(None, "type Alias = int\npath = '<blob>example</blob>'"))
+
+        assert payload["success"] is True
+        session.data_manager.get_cache_path.assert_awaited_once_with("<blob>example</blob>")
+        assert "<blob>example</blob>" not in kernel.await_args.kwargs["code"]
+
+    @pytest.mark.parametrize("execution_mode", ["sync", "async_only", "adaptive"])
+    async def test_invalid_future_import_does_not_resolve_assets(self, server, public_execution, execution_mode):
+        server.server_config.execution_mode = execution_mode
+        execute, session, kernel = public_execution
+
+        payload = json.loads(await execute(None, "path = '<blob>example</blob>'\nfrom __future__ import annotations"))
+
+        assert payload["success"] is False
+        assert "SyntaxError" in payload["error"]
+        assert "line 2" in payload["error"]
+        session.data_manager.get_cache_path.assert_not_awaited()
+        kernel.assert_not_awaited()
+
+    async def test_public_compilation_memory_budget(self, public_execution, monkeypatch):
+        execute, _, kernel = public_execution
+        monkeypatch.setattr(syntax_validation, "_VALIDATION_MEMORY_LIMIT_BYTES", 32 * 1024 * 1024)
+
+        payload = json.loads(await execute(None, "value = " + repr("x" * (8 * 1024 * 1024))))
+
+        assert payload["success"] is False
+        assert "memory budget" in payload["error"]
+        assert "operator" not in payload["error"]
+        kernel.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        "prologue",
+        [
+            "from __future__ import annotations\n",
+            '"""module docs"""\nfrom __future__ import (annotations,)\nfrom __future__ import division\n',
+            '"module docs"; from __future__ import annotations; ',
+            '"λ\u2028docs"; from __future__ import annotations; ',
+        ],
+    )
+    async def test_asset_preamble_preserves_future_imports(self, public_execution, prologue):
+        execute, _, kernel = public_execution
+
+        payload = json.loads(await execute(None, prologue + "path = '<blob>example</blob>'"))
+
+        assert payload["success"] is True
+        kernel.assert_awaited_once()
+
+    async def test_configured_deep_expression(self, server, public_execution):
+        python = shutil.which("python3.12")
+        if python is None:
+            pytest.skip("Python 3.12 is not installed")
+        server._python_executable = Path(python)
+        execute, _, kernel = public_execution
+
+        payload = json.loads(await execute(None, "value = " + " + ".join(["1"] * 3000)))
+
+        assert payload["success"] is True
+        kernel.assert_awaited_once()
+
+    async def test_extraction_does_not_block_event_loop(self, public_execution, monkeypatch):
+        execute, _, kernel = public_execution
+        started = threading.Event()
+        release = threading.Event()
+        request_context = ContextVar("extraction_request_context")
+        request_context.set("request")
+
+        def extract(*args, **kwargs):
+            assert request_context.get() == "request"
+            started.set()
+            release.wait(timeout=5)
+            raise ValueError("extraction rejected")
+
+        monkeypatch.setattr(code_execution, "extract_references", extract)
+        task = asyncio.create_task(execute(None, "value = 1"))
+        try:
+            assert await asyncio.wait_for(asyncio.to_thread(started.wait, 5), timeout=6)
+            assert not task.done(), "Asset extraction blocked the server event loop"
+            kernel.assert_not_awaited()
+        finally:
+            release.set()
+            await task
 
 
 # =====================================================================

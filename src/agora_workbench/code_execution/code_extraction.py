@@ -8,6 +8,7 @@ replacements so the user's code can reference assets by their raw IDs inline.
 """
 
 import ast
+import io
 from typing import Sequence, Set
 
 from .types import ASSET_TAG_RE, ASSET_TAG_UNCLOSED_RE
@@ -95,13 +96,15 @@ RefKind = str  # Always "asset" now
 
 
 def extract_references(
-    code: str,
+    code: str | ast.AST,
 ) -> tuple[
     list[tuple[ast.Constant, RefKind, str]],
     dict[str, list[tuple[ast.Constant, str]]],
     Set[str],
 ]:
     """Find string literals that are asset tags in valid contexts.
+
+    Accept an AST from the execution interpreter to avoid host-side parsing.
 
     Returns a 3-tuple of:
       - A deduplicated list of ``(ast_node, kind, value)`` — one per unique value.
@@ -110,10 +113,13 @@ def extract_references(
       - A set of all identifier names (``ast.Name`` nodes) found in the code,
         useful for collision-free synthetic variable generation.
     """
-    try:
-        tree = ast.parse(code)
-    except SyntaxError:
-        return [], {}, set()
+    if isinstance(code, ast.AST):
+        tree = code
+    else:
+        try:
+            tree = ast.parse(code)
+        except SyntaxError:
+            return [], {}, set()
 
     _add_parents(tree)
 
@@ -157,6 +163,33 @@ def extract_references(
     return unique_refs, all_occurrences, code_names
 
 
+def insert_asset_preamble(code: str, preamble: str, tree: ast.Module) -> str:
+    """Insert generated code after the module docstring and future imports."""
+    header = None
+    for index, node in enumerate(tree.body):
+        if (
+            index == 0
+            and isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ) or (isinstance(node, ast.ImportFrom) and node.module == "__future__" and node.level == 0):
+            header = node
+        else:
+            break
+    if header is None:
+        return preamble + code
+
+    end_line, end_column = header.end_lineno, header.end_col_offset
+    if end_line is None or end_column is None:
+        raise ValueError("Unable to locate the module prologue with the execution interpreter.")
+    lines = io.StringIO(code, newline="").readlines()
+    last_line = end_line - 1
+    line = lines[last_line].encode("utf-8")
+    before = "".join(lines[:last_line]) + line[:end_column].decode("utf-8")
+    after = line[end_column:].decode("utf-8") + "".join(lines[last_line + 1 :])
+    return before + "\n" + preamble.rstrip("\n") + after
+
+
 def replace_literals_in_source(
     source_lines: Sequence[str],
     replacements: list[tuple[ast.Constant, str]],
@@ -183,13 +216,13 @@ def replace_literals_in_source(
         end_col = node.end_col_offset  # type: ignore[assignment]
 
         if start_line == end_line:
-            line = lines[start_line]
-            lines[start_line] = line[:start_col] + var_name + line[end_col:]
+            line = lines[start_line].encode("utf-8")
+            lines[start_line] = line[:start_col].decode("utf-8") + var_name + line[end_col:].decode("utf-8")
         else:
             # Multi-line string literal — replace the full span
-            first_line = lines[start_line]
-            last_line = lines[end_line]
-            lines[start_line] = first_line[:start_col] + var_name + last_line[end_col:]
+            first_line = lines[start_line].encode("utf-8")
+            last_line = lines[end_line].encode("utf-8")
+            lines[start_line] = first_line[:start_col].decode("utf-8") + var_name + last_line[end_col:].decode("utf-8")
             del lines[start_line + 1 : end_line + 1]
 
     return lines

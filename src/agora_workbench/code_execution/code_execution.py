@@ -2,6 +2,7 @@
 
 import ast
 import asyncio
+import io
 import json
 import logging
 import os
@@ -21,6 +22,7 @@ from .code_extraction import (
     build_asset_preamble,
     extract_references,
     generate_safe_varname,
+    insert_asset_preamble,
     replace_literals_in_source,
 )
 from .sessions import get_current_user_identity, set_current_session
@@ -188,6 +190,9 @@ _BLOCKED_MODULES: set[str] = {
 # /tmp covers the data-lake temp directories
 _ALLOWED_PATH_PREFIXES: tuple[str, ...] = ("/tmp",)
 
+_VALIDATION_DEPTH_ERROR = "Code is too deeply nested to validate. Simplify the expression and try again."
+_VALIDATION_MEMORY_ERROR = "Code exceeds the validation memory budget. Simplify the code and try again."
+
 
 def _saved_files_for_event(server: "CodeExecutionServer", session_id: str, artifacts: list[dict]) -> list[dict]:
     """Build saved-file metadata (name, mime, direct download URL) for the activity event.
@@ -302,6 +307,26 @@ def _absolute_path_error(val: str, allowed_prefixes: "tuple[str, ...]") -> str:
     )
 
 
+def _parse_code_for_validation(server: "CodeExecutionServer", code: str) -> ast.Module:
+    if not code or not code.strip():
+        raise ValueError("Code cannot be empty")
+    try:
+        return parse_code(code, server._python_executable)
+    except SyntaxError as exc:
+        raise ValueError(
+            f"Code must be valid Python. SyntaxError: {exc}. IPython magics and shell escapes are not supported."
+        ) from exc
+    except RecursionError as exc:
+        raise ValueError(_VALIDATION_DEPTH_ERROR) from exc
+    except MemoryError as exc:
+        raise ValueError(_VALIDATION_MEMORY_ERROR) from exc
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        LOGGER.warning("Code validation failed with the execution interpreter", exc_info=True)
+        raise ValueError(
+            "Unable to validate code with the execution interpreter. Contact the server operator."
+        ) from exc
+
+
 def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optional[str]]:
     """
     Validate code before execution.
@@ -341,25 +366,17 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
     try:
         return _validate_code(server, code)
     except RecursionError:
-        return False, "Code is too deeply nested to validate. Simplify the expression and try again."
+        return False, _VALIDATION_DEPTH_ERROR
     except MemoryError:
-        return False, "Code exceeds the validation memory budget. Simplify the code and try again."
+        return False, _VALIDATION_MEMORY_ERROR
 
 
 def _validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optional[str]]:
-    if not code or not code.strip():
-        return False, "Code cannot be empty"
-
     # --- AST-based analysis ---
     try:
-        tree = parse_code(code, server._python_executable)
-    except SyntaxError as exc:
-        return False, (
-            f"Code must be valid Python. SyntaxError: {exc}. IPython magics and shell escapes are not supported."
-        )
-    except (OSError, subprocess.SubprocessError, ValueError):
-        LOGGER.warning("Code validation failed with the execution interpreter", exc_info=True)
-        return False, "Unable to validate code with the execution interpreter. Contact the server operator."
+        tree = _parse_code_for_validation(server, code)
+    except ValueError as exc:
+        return False, str(exc)
 
     blocked_calls = server._BLOCKED_FS_CALLS
     blocked_dangerous_calls = getattr(server, "_BLOCKED_DANGEROUS_CALLS", set())
@@ -1562,7 +1579,8 @@ def build_tool(server: "CodeExecutionServer") -> "Callable[..., Awaitable[str]]"
             # Single-pass extraction: refs is the deduplicated list,
             # all_occurrences maps each value to every matching AST node,
             # code_names is the set of all identifiers in user code.
-            refs, all_occurrences, code_names = extract_references(code)
+            tree = await asyncio.to_thread(_parse_code_for_validation, server, code)
+            refs, all_occurrences, code_names = await asyncio.to_thread(extract_references, tree)
 
             preamble_lines: list[str] = []
             all_replacements: list[tuple[ast.Constant, str]] = []
@@ -1590,7 +1608,7 @@ def build_tool(server: "CodeExecutionServer") -> "Callable[..., Awaitable[str]]"
                     all_replacements.append((occ_node, var_name))
 
             if all_replacements:
-                source_lines = code.splitlines(keepends=True)
+                source_lines = io.StringIO(code, newline="").readlines()
                 source_lines = replace_literals_in_source(source_lines, all_replacements)
                 code = "".join(source_lines)
 
@@ -1599,7 +1617,7 @@ def build_tool(server: "CodeExecutionServer") -> "Callable[..., Awaitable[str]]"
                 if has_assets:
                     preamble_lines.insert(0, ASSET_PATHLIB_IMPORT)
                 preamble = "\n".join(preamble_lines) + "\n\n"
-                code = preamble + code
+                code = insert_asset_preamble(code, preamble, tree)
 
             suspend_request_snapshot = getattr(
                 getattr(catalog_binding, "resolver", None),

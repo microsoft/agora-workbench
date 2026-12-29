@@ -98,6 +98,49 @@ async def test_execute_code_resumes_explicit_execution_session(test_server):
 
 
 @pytest.mark.asyncio
+async def test_public_asset_resolution_preserves_future_annotations(test_server, tmp_path, monkeypatch):
+    session_id = test_server.session_manager.create_session(
+        data={},
+        user_identity="test-user-oid@test-tenant-id",
+        user_token="fresh-token",
+        token_claims={"oid": "test-user-oid", "tid": "test-tenant-id"},
+    )
+    session = test_server.session_manager.get_session(session_id)
+    asset = tmp_path / "asset.txt"
+    asset.write_text("resolved asset", encoding="utf-8")
+    resolve = AsyncMock(return_value=asset)
+    monkeypatch.setattr(session.data_manager, "get_cache_path", resolve)
+    monkeypatch.setattr(test_server, "_ALLOWED_PATH_PREFIXES", (str(tmp_path),))
+    set_current_user_identity("test-user-oid@test-tenant-id")
+    set_current_request_token("fresh-token")
+    set_current_token_claims({"oid": "test-user-oid", "tid": "test-tenant-id"})
+
+    try:
+        execute = execution_defaults.build_tool(test_server)
+        payload = json.loads(
+            await execute(
+                ctx=SimpleNamespace(session_id=None),
+                execution_session_id=session_id,
+                code='"""module docs"""\nfrom __future__ import (annotations,)\n'
+                "path = '<blob>example</blob>'\n"
+                "def label(value: Unresolved): pass\n"
+                "print(path.read_text())\nprint(label.__annotations__['value'])",
+            )
+        )
+
+        assert payload["success"] is True, payload.get("error")
+        assert "resolved asset" in payload["stdout"]
+        assert "Unresolved" in payload["stdout"]
+        resolve.assert_awaited_once_with("<blob>example</blob>")
+    finally:
+        set_current_session(None)
+        set_current_user_identity(None)
+        set_current_request_token(None)
+        set_current_token_claims(None)
+        await test_server.session_manager.aclose_session(session_id)
+
+
+@pytest.mark.asyncio
 async def test_execute_code_holds_session_resources_through_asset_resolution(test_server, tmp_path):
     session_id = test_server.session_manager.create_session(
         data={},

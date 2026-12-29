@@ -128,6 +128,10 @@ def parse_molecule(smiles: str) -> dict:
     decimal-conversion limits.
     Legacy literal nodes are normalized before policy screening, including on
     newer hosts that no longer provide their compatibility aliases.
+    Public asset extraction reuses the bounded target-interpreter AST rather
+    than parsing submitted code on the host. Generated asset bindings are placed
+    after the module docstring and any future imports. On Python 3.6/3.7, source
+    ranges needed for replacements are recovered inside the same limited worker.
     Async execution runs validation in a worker thread so interpreter checks do
     not block the server's event loop. This is static policy screening, not an
     operating-system sandbox.
