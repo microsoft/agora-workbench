@@ -1,14 +1,28 @@
 """Owner capture at the activity publisher's queue boundary."""
 
 import asyncio
-from unittest.mock import MagicMock
+from contextvars import Context as TaskContext
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
+from fastmcp import Context
+from mcp.server.lowlevel.server import request_ctx
+from mcp.shared.context import RequestContext
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
 
-from agora_workbench.code_execution import CodeExecutionServer, ServerConfig
+from agora_workbench.code_execution import CodeExecutionServer, ServerConfig, ToolDefinition, ToolRegistry
 from agora_workbench.code_execution.activity_publisher import ActivityPublisher
 from agora_workbench.code_execution.auth import create_noop_auth_config
+from agora_workbench.code_execution.catalog_tools import CatalogToolsContext, register_catalog_tools
+from agora_workbench.code_execution.data_access.catalog import CatalogConfig
 from agora_workbench.code_execution.sessions.context import get_current_user_identity, set_current_user_identity
+from agora_workbench.code_execution.skills import Skill
+from agora_workbench.code_execution.tool_registry import StateTransition
 
 pytestmark = pytest.mark.unit
 
@@ -67,6 +81,109 @@ def test_discovery_before_session_creation_keeps_the_request_owner(event_type):
     publisher.publish_nowait({"type": event_type, "session_id": "transport-session", "user_identity": "bob@tenant"})
 
     assert publisher._queue[0]["user_identity"] == "alice@tenant"
+
+
+@pytest.mark.parametrize("existing_session", [False, True])
+@pytest.mark.parametrize(
+    ("tool_name", "arguments", "event_type"),
+    [
+        ("search_test_tools", {"query": "prepare"}, "tool_search"),
+        ("search_data", {"query": "dataset"}, "data_searched"),
+        ("load_test_skill", {"skill_name": "guide"}, "skill_loaded"),
+        ("plan_test_workflow", {}, "workflow_planned"),
+    ],
+)
+async def test_discovery_tasks_capture_validated_http_identity(
+    monkeypatch, existing_session, tool_name, arguments, event_type
+):
+    monkeypatch.setenv("ACTIVITY_UI_URL", "http://activity-ui")
+    registry = ToolRegistry()
+    registry.register_tool(
+        ToolDefinition(
+            name="prepare",
+            description="Prepare data",
+            module="test.tools",
+            state_transition=StateTransition(produces=frozenset({"ready"})),
+        )
+    )
+    server = CodeExecutionServer(
+        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
+        auth_config=create_noop_auth_config(),
+        tool_registry=registry,
+        skills=[Skill(name="guide", content="Prepare the data.")],
+    )
+    monkeypatch.setattr(server, "validate_token", AsyncMock(side_effect=lambda token, **kwargs: {"sub": token}))
+    monkeypatch.setattr(server, "_extract_user_identity", lambda claims: claims["sub"])
+    server.session_manager = MagicMock()
+    if existing_session:
+        server.session_manager.get_session.return_value = SimpleNamespace(user_identity="session-owner@tenant")
+    else:
+        server.session_manager.get_session.side_effect = KeyError("No execution session yet")
+    register_catalog_tools(
+        server.mcp,
+        CatalogToolsContext(
+            db=MagicMock(search=MagicMock(return_value=[])), embedding_provider=None, config=CatalogConfig()
+        ),
+        activity_publisher=server.activity_publisher,
+    )
+
+    async def dispatch(request):
+        async def run_tool():
+            assert get_current_user_identity() is None
+            # The SDK carries the HTTP request in MCP metadata, independently
+            # of the HTTP handler's task-local ContextVars.
+            token = request_ctx.set(
+                RequestContext(
+                    request_id=1,
+                    meta=None,
+                    session=MagicMock(_fastmcp_state_prefix=None),
+                    lifespan_context={},
+                    request=request,
+                )
+            )
+            try:
+                async with Context(server.mcp):
+                    tool = await server.mcp.get_tool(tool_name)
+                    await tool.run(arguments)
+            finally:
+                request_ctx.reset(token)
+
+        await asyncio.create_task(run_tool(), context=TaskContext())
+        return JSONResponse({"ok": True})
+
+    app = Starlette(routes=[Route("/mcp", dispatch, methods=["POST"])])
+    for middleware, options in server._create_middleware():
+        app.add_middleware(middleware, **options)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        responses = await asyncio.gather(
+            *(
+                client.post("/mcp", headers={"Authorization": f"Bearer {owner}", "mcp-session-id": "transport-session"})
+                for owner in ("alice@tenant", "bob@tenant")
+            )
+        )
+
+    assert all(response.status_code == 200 for response in responses)
+    events = list(server.activity_publisher._queue)
+    assert len(events) == 2
+    assert {event["type"] for event in events} == {event_type}
+    assert {event["user_identity"] for event in events} == {"alice@tenant", "bob@tenant"}
+    assert all(event["session_id"] == "transport-session" for event in events)
+    server.session_manager.get_session.assert_not_called()
+
+
+@pytest.mark.parametrize("with_request", [False, True])
+def test_discovery_does_not_trust_unvalidated_request_metadata(with_request):
+    publisher = ActivityPublisher(server_name="test", ui_url="http://activity-ui")
+    request = Request({"type": "http", "headers": [(b"user_identity", b"alice@tenant")]}) if with_request else None
+    token = request_ctx.set(
+        RequestContext(request_id=1, meta=None, session=MagicMock(), lifespan_context={}, request=request)
+    )
+    try:
+        publisher.publish_nowait({"type": "tool_search", "user_identity": "alice@tenant"})
+    finally:
+        request_ctx.reset(token)
+
+    assert publisher._queue[0]["user_identity"] is None
 
 
 @pytest.mark.parametrize("failure", [KeyError("closed"), RuntimeError("unavailable")])

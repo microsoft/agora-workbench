@@ -96,6 +96,10 @@ The `AuthMiddleware` (Starlette level) runs on every request:
 - **On success**: stores token, claims, and user identity in request context
 - **On failure**: returns 401 with RFC 9728 `WWW-Authenticate` header for OAuth discovery
 
+The validated identity also travels with MCP HTTP request metadata, so discovery
+activity remains caller-owned even before an execution session exists or when a
+StreamableHTTP tool task does not inherit the HTTP handler's context variables.
+
 Artifact downloads additionally require the authenticated caller to own the
 referenced session. A download URL alone no longer grants access. In authenticated
 deployments, use a download client that supplies a bearer token accepted by the

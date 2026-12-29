@@ -347,6 +347,7 @@ class BaseMCPServer(ABC):
         Subclasses can override to add additional middleware or change behavior.
         """
         from agora_workbench.code_execution.sessions.context import (
+            AUTHENTICATED_USER_SCOPE_KEY,
             set_current_request_token,
             set_current_token_claims,
             set_current_user_identity,
@@ -450,6 +451,9 @@ class BaseMCPServer(ABC):
                     set_current_request_token(token or "noop-dev-token")
                     set_current_token_claims(token_data)
                     set_current_user_identity(user_identity)
+                    # MCP request metadata carries this scope into transport tasks
+                    # that do not inherit the HTTP handler's ContextVars.
+                    scope[AUTHENTICATED_USER_SCOPE_KEY] = user_identity
 
                 except HTTPException as e:
                     resp_headers: list[tuple[bytes, bytes]] = [(b"content-type", b"text/plain")]

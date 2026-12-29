@@ -33,8 +33,9 @@ import time
 from typing import Any, Callable, Optional
 
 import httpx
+from fastmcp.server.dependencies import get_http_request
 
-from agora_workbench.code_execution.sessions.context import get_current_user_identity
+from agora_workbench.code_execution.sessions.context import AUTHENTICATED_USER_SCOPE_KEY, get_current_user_identity
 
 LOGGER = logging.getLogger(__name__)
 
@@ -110,6 +111,12 @@ class ActivityPublisher:
         user_identity = get_current_user_identity()
         # Discovery can precede an execution session and belongs to the caller.
         request_scoped = event.get("type") in {"tool_search", "data_searched", "skill_loaded", "workflow_planned"}
+        if request_scoped and user_identity is None:
+            try:
+                user_identity = get_http_request().scope.get(AUTHENTICATED_USER_SCOPE_KEY)
+            except RuntimeError:
+                # Local calls may have neither HTTP request metadata nor a session.
+                pass
         if not request_scoped and self._session_owner is not None and event.get("session_id"):
             try:
                 user_identity = self._session_owner(event["session_id"])
