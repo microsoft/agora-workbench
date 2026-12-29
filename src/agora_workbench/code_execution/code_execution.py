@@ -116,6 +116,29 @@ _FS_DATA_SOURCES = {
     )
 }
 
+_BUILTIN_DATA_TYPES = {
+    f"builtins.{name}"
+    for name in (
+        "bool",
+        "bytearray",
+        "bytes",
+        "complex",
+        "dict",
+        "float",
+        "frozenset",
+        "int",
+        "list",
+        "memoryview",
+        "range",
+        "set",
+        "slice",
+        "str",
+        "tuple",
+    )
+}
+
+_MAX_NAMESPACE_CONTAINER_DEPTH = 8
+
 # block calls and modules that can be used to directly circumvent the other blocks
 _BLOCKED_KERNEL_ACCESSORS: set[str] = {"get_ipython"}
 
@@ -799,6 +822,7 @@ def _build_taint_set(
     bindings: list[tuple[str, ast.expr]] = []
     # Loop elements and parameter defaults may be string data rather than modules.
     value_bindings: list[tuple[str, ast.expr]] = []
+    iterable_bindings: list[tuple[str, ast.expr]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign):
             for target in node.targets:
@@ -806,9 +830,11 @@ def _build_taint_set(
         elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
             bindings.extend(_assignment_bindings(node.target, node.value))
         elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
-            values = node.iter.elts if isinstance(node.iter, (ast.Tuple, ast.List, ast.Set)) else [node.iter]
-            for value in values:
-                value_bindings.extend(_assignment_bindings(node.target, value))
+            if isinstance(node.iter, (ast.Tuple, ast.List, ast.Set)):
+                for value in node.iter.elts:
+                    value_bindings.extend(_assignment_bindings(node.target, value))
+            else:
+                iterable_bindings.extend(_assignment_bindings(node.target, node.iter))
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             args = node.args
             positional = args.posonlyargs + args.args
@@ -821,8 +847,8 @@ def _build_taint_set(
             )
 
     work_bindings = [
-        (name, part, data_value)
-        for group, data_value in ((bindings, False), (value_bindings, True))
+        (name, part, kind)
+        for group, kind in ((bindings, "binding"), (value_bindings, "value"), (iterable_bindings, "iterable"))
         for name, value in group
         for part in _rhs_source_parts(value)
     ]
@@ -838,9 +864,11 @@ def _build_taint_set(
     while pending:
         index = pending.popleft()
         queued.remove(index)
-        name, value, data_value = work_bindings[index]
+        name, value, kind = work_bindings[index]
         sources = _resolve_rhs_sources(value, tainted)
-        if data_value:
+        if kind == "iterable":
+            sources = {source[:-2] if source.endswith("[]") else source for source in sources}
+        if kind != "binding":
             sources = sources - _FS_DATA_SOURCES
         previous = tainted.setdefault(name, set())
         if not sources - previous:
@@ -854,11 +882,11 @@ def _build_taint_set(
 
 
 def _rhs_source_parts(node: ast.expr) -> list[ast.expr]:
-    """Distribute source unions through member/constructor lookups into small work items."""
+    """Distribute source unions while retaining lookup and container boundaries."""
     if isinstance(node, (ast.Tuple, ast.List)):
-        return [part for item in node.elts for part in _rhs_source_parts(item)]
+        return [type(node)(elts=[part], ctx=node.ctx) for item in node.elts for part in _rhs_source_parts(item)]
     if isinstance(node, ast.Dict):
-        return [part for value in node.values for part in _rhs_source_parts(value)]
+        return [ast.Dict(keys=[None], values=[part]) for value in node.values for part in _rhs_source_parts(value)]
     if isinstance(node, ast.BoolOp):
         return [part for value in node.values for part in _rhs_source_parts(value)]
     if isinstance(node, ast.IfExp):
@@ -915,12 +943,17 @@ def _canonical_fs_source(source: str) -> str:
     return _FS_MODULE_FAMILIES.get(module, module) + separator + member
 
 
-def _resolve_lookup_sources(value: ast.AST, key: ast.AST, tainted: dict[str, set[str]]) -> set[str]:
+def _namespace_wildcard_sources(families: set[str]) -> set[str]:
+    """Include known module re-exports when a namespace member is unknown."""
+    return {f"{family}.*" for family in families} | {
+        f"{target}.*" for export, target in _STDLIB_MODULE_REEXPORTS.items() if export.split(".")[0] in families
+    }
+
+
+def _resolve_lookup_sources(sources: set[str], key: ast.AST) -> set[str]:
     """Resolve namespace members without treating an unknown key as a safe callable."""
-    sources = _resolve_rhs_sources(value, tainted)
+    contained = {source for source in sources if source.endswith("[]")}
     namespaces = {source for source in sources if source.endswith(".__dict__")}
-    if not namespaces:
-        return sources - _FS_DATA_SOURCES
 
     def literal_string(node: ast.AST) -> str | None:
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -932,37 +965,62 @@ def _resolve_lookup_sources(value: ast.AST, key: ast.AST, tainted: dict[str, set
         return None
 
     member = literal_string(key)
-    return sources - namespaces | {
+    members = {
         _canonical_fs_source(f"{source.split('.')[0]}.{member if member is not None else '*'}") for source in namespaces
     }
+    if member is None:
+        members.update(_namespace_wildcard_sources({source.split(".")[0] for source in namespaces}))
+    return (
+        (sources - namespaces - contained | {source[:-2] for source in contained} | members)
+        - _FS_DATA_SOURCES
+        - _BUILTIN_DATA_TYPES
+    )
+
+
+def _container_sources(sources: set[str]) -> set[str]:
+    """Keep namespace nesting bounded, using wildcard provenance beyond the depth limit."""
+    result = set()
+    for source in sources:
+        if source.endswith(".__dict__") or source.endswith("[]"):
+            if source.count("[]") >= _MAX_NAMESPACE_CONTAINER_DEPTH:
+                result.update(_namespace_wildcard_sources({source.split(".")[0]}))
+                continue
+            source = f"{source}[]"
+        result.add(source)
+    return result
 
 
 def _resolve_rhs_sources(node: ast.AST, tainted: dict[str, set[str]]) -> set[str]:
-    """Resolve restricted sources as a family and optional member, without growing paths."""
+    """Resolve bounded module, callable, namespace and container provenance."""
     if isinstance(node, ast.Name):
         if node.id in _DANGEROUS_CONSTRUCTORS:
             # Cell-wide bindings cannot prove that a known constructor was shadowed.
             return tainted.get(node.id, set()) | {f"{_DANGEROUS_CONSTRUCTORS[node.id]}.{node.id}"}
         if node.id in tainted:
-            return tainted[node.id]
+            return tainted[node.id] - _FS_DATA_SOURCES - _BUILTIN_DATA_TYPES
         if node.id in _FS_MODULE_FAMILIES:
             return {_FS_MODULE_FAMILIES[node.id]}
     if isinstance(node, ast.Attribute):
+        value_sources = _resolve_rhs_sources(node.value, tainted)
         if node.attr == "__call__":
-            return _resolve_rhs_sources(node.value, tainted)
-        sources = {f"{source.split('.')[0]}.{node.attr}" for source in _resolve_rhs_sources(node.value, tainted)}
-        return {_canonical_fs_source(source) for source in sources}
+            return value_sources
+        if node.attr in {"get", "__getitem__"}:
+            return {source if source.endswith(".__lookup__") else f"{source}.__lookup__" for source in value_sources}
+        sources = {f"{source.split('.')[0]}.{node.attr}" for source in value_sources}
+        return {_canonical_fs_source(source) for source in sources} - _FS_DATA_SOURCES - _BUILTIN_DATA_TYPES
     if isinstance(node, ast.Subscript):
-        return _resolve_lookup_sources(node.value, node.slice, tainted)
+        return _resolve_lookup_sources(_resolve_rhs_sources(node.value, tainted), node.slice)
     if isinstance(node, (ast.NamedExpr, ast.Starred)):
         return _resolve_rhs_sources(node.value, tainted)
     if isinstance(node, ast.Call):
-        if isinstance(node.func, ast.Attribute) and node.func.attr in {"get", "__getitem__"} and node.args:
-            return _resolve_lookup_sources(node.func.value, node.args[0], tainted)
         func_sources = _resolve_rhs_sources(node.func, tainted)
+        lookup_sources = {
+            source.removesuffix(".__lookup__") for source in func_sources if source.endswith(".__lookup__")
+        }
+        sources = _resolve_lookup_sources(lookup_sources, node.args[0]) if lookup_sources and node.args else set()
         if "builtins.vars" in func_sources and len(node.args) == 1:
-            return {f"{source.split('.')[0]}.__dict__" for source in _resolve_rhs_sources(node.args[0], tainted)}
-        return {
+            sources.update(f"{source.split('.')[0]}.__dict__" for source in _resolve_rhs_sources(node.args[0], tainted))
+        return sources | {
             source
             for source in func_sources
             if _DANGEROUS_CONSTRUCTORS.get(source.rsplit(".", 1)[-1]) == source.split(".")[0]
@@ -972,9 +1030,9 @@ def _resolve_rhs_sources(node: ast.AST, tainted: dict[str, set[str]]) -> set[str
     if isinstance(node, ast.BoolOp):
         return {source for value in node.values for source in _resolve_rhs_sources(value, tainted)}
     if isinstance(node, (ast.Tuple, ast.List)):
-        return {source for item in node.elts for source in _resolve_rhs_sources(item, tainted)}
+        return _container_sources({source for item in node.elts for source in _resolve_rhs_sources(item, tainted)})
     if isinstance(node, ast.Dict):
-        return {source for value in node.values for source in _resolve_rhs_sources(value, tainted)}
+        return _container_sources({source for value in node.values for source in _resolve_rhs_sources(value, tainted)})
     return set()
 
 

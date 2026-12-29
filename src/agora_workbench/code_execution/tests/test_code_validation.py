@@ -108,6 +108,9 @@ class TestDynamicCallableValidation:
             "import importlib\nsp = importlib.import_module('sub' + 'process')\nsp.run(['echo', 'example'])",
             "import ctypes\nctypes.CDLL(None).system(b'echo example')",
             "import os\nvars(os)['system']('echo example')",
+            "import glob\nkey = 'os'\nvars(glob)[key].system('example')",
+            "import os\nlookup = vars(os).get\nlookup('system')('example')",
+            "import os\nwrapper = {'module': vars(os)}\nwrapper['module']['system']('example')",
             "get_ipython().system('echo example')",
             "from IPython import get_ipython as shell\nshell().system('echo example')",
             "__builtins__['exec']('print(1)')",
@@ -183,6 +186,73 @@ class TestDynamicCallableValidation:
     )
     def test_ordinary_introspection_and_dispatch_remain_allowed(self, server, code):
         assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize("module", ["glob", "pathlib"])
+    @pytest.mark.parametrize("namespace", ["vars({module})", "{module}.__dict__"])
+    def test_dynamic_namespace_keys_retain_reexport_policy(self, server, module, namespace):
+        code = f"import {module}\nkey = 'os'\n{namespace.format(module=module)}[key].system('example')"
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize("accessor", ["get", "__getitem__"])
+    @pytest.mark.parametrize("invocation", ["lookup('system')", "lookup.__call__('system')"])
+    def test_bound_namespace_accessors_retain_callable_policy(self, server, accessor, invocation):
+        code = f"import os\nlookup = vars(os).{accessor}\n{invocation}('example')"
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import os\nvars(os).get.__call__('system')('example')",
+            "import os\nlookup = vars(os).get\nother = lookup\nother('system')('example')",
+            "import os\nwrapper = {'module': vars(os)}\nwrapper['module']['system']('example')",
+            "import os\nwrapper = [os.__dict__]\nwrapper[0].get('system')('example')",
+            "import os\nwrapper = ({'module': vars(os)},)\nwrapper[0]['module']['system']('example')",
+            "import os\n{'module': vars(os)}['module']['system']('example')",
+            "import os\nwrappers = [vars(os)]\nfor namespace in wrappers:\n    namespace['system']('example')",
+            "import os\nwrappers = [vars(os)]\n[namespace['system']('example') for namespace in wrappers]",
+        ],
+    )
+    def test_stored_namespace_and_accessor_provenance(self, server, code):
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import builtins\nbuiltins.str.replace('a_b', '_', '-')",
+            "import builtins\nbuiltins.set.remove({1, 2}, 1)",
+            "from builtins import str as text\ntext.replace('a_b', '_', '-')",
+            "from builtins import set as values\nvalues.remove({1, 2}, 1)",
+            "import os\nname = vars(os)['name']\nprint(name.replace('posix', 'unix'))",
+            "import os\nname = os.__dict__.get('name')\nprint(name.replace('posix', 'unix'))",
+            "import os\nlookup = vars(os).get.__call__\nlookup('getenv')('HOME')",
+            "import os\nwrapper = {'module': vars(os)}\nwrapper['module']['getenv']('HOME')",
+            "import os\nwrapper = [vars(os)]\nprint(wrapper[0]['name'].replace('posix', 'unix'))",
+        ],
+    )
+    def test_namespace_and_builtin_data_operations_remain_allowed(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    def test_self_referential_namespace_container_propagation_is_bounded(self, server, monkeypatch):
+        resolve = code_execution._resolve_rhs_sources
+        resolutions = 0
+
+        def bounded_resolve(node, tainted):
+            nonlocal resolutions
+            resolutions += 1
+            assert resolutions < 256
+            return resolve(node, tainted)
+
+        monkeypatch.setattr(code_execution, "_resolve_rhs_sources", bounded_resolve)
+        code = "import glob\nwrapper = vars(glob)\nwrapper = [wrapper]\nwrapper[0]['os'].system('example')"
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
 
     def test_reverse_namespace_alias_propagation_is_bounded(self, server, monkeypatch):
         length = 128
