@@ -174,6 +174,10 @@ these settings. When upgrading, rerun registration setup and redeploy with the
 updated `activity-ui.bicep`, which disables the old EasyAuth interception. Neither
 an EasyAuth token store nor a client secret is needed.
 
+If silent token renewal times out, the UI offers the **sign in** button again.
+Interactive sign-in remains user-triggered; transient network failures continue
+to retry without redirecting the browser.
+
 `POST /stream-token` independently checks the Entra signature, tenant issuer,
 audience, expiry, user identity, and `Activity.Read` scope. It ignores proxy
 principal headers, including on direct requests. `/events` separately requires

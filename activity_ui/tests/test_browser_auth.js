@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { InteractionRequiredAuthError } from "@azure/msal-browser";
+import { AuthError, BrowserAuthError, BrowserAuthErrorCodes, InteractionRequiredAuthError } from "@azure/msal-browser";
 import { createStreamAuth, SignInRequired } from "../browser/auth.js";
 
 function setup({ config = {}, account = { homeAccountId: "user" }, redirectResult = null, silentError } = {}) {
@@ -72,12 +72,36 @@ test("expired consent/session asks for interaction without accepting unsigned id
   await assert.rejects(auth.headers(), SignInRequired);
 });
 
-test("network failures remain retryable rather than prompting for sign-in", async () => {
-  const error = new Error("network unavailable");
-  const { options } = setup({ silentError: error });
-  const auth = await createStreamAuth(options);
-  await assert.rejects(auth.headers(), error);
-});
+for (const [name, error] of [
+  ["iframe bridge", new BrowserAuthError(BrowserAuthErrorCodes.timedOut, "test-correlation", "redirect_bridge_timeout")],
+  ["iframe monitor", new AuthError(BrowserAuthErrorCodes.timedOut, "test-correlation", undefined, "monitor_window_timeout")],
+]) {
+  test(`${name} timeout offers user-triggered sign-in instead of retrying silently`, async () => {
+    const { calls, options } = setup({ silentError: error });
+    const auth = await createStreamAuth(options);
+    for (const forceRefresh of [false, true]) {
+      await assert.rejects(auth.headers(forceRefresh), SignInRequired);
+    }
+    assert.equal(calls.some(([name]) => name === "signIn"), false);
+    await auth.signIn();
+    assert.deepEqual(calls.at(-1), ["signIn", {
+      scopes: ["client/Activity.Read"], account: { homeAccountId: "user" },
+    }]);
+  });
+}
+
+for (const error of [
+  new Error("network unavailable"),
+  new BrowserAuthError(BrowserAuthErrorCodes.noNetworkConnectivity, "test-correlation"),
+  new BrowserAuthError(BrowserAuthErrorCodes.postRequestFailed, "test-correlation"),
+]) {
+  test(`${error.errorCode || error.message}: network failures remain retryable rather than prompting for sign-in`, async () => {
+    const { calls, options } = setup({ silentError: error });
+    const auth = await createStreamAuth(options);
+    await assert.rejects(auth.headers(), error);
+    assert.equal(calls.some(([name]) => name === "signIn"), false);
+  });
+}
 
 test("missing auth configuration never enables anonymous mode", async () => {
   const { options } = setup({ config: { enabled: undefined } });

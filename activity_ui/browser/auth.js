@@ -1,4 +1,4 @@
-import { InteractionRequiredAuthError, PublicClientApplication } from "@azure/msal-browser";
+import { AuthError, BrowserAuthErrorCodes, InteractionRequiredAuthError, PublicClientApplication } from "@azure/msal-browser";
 
 export class SignInRequired extends Error {}
 
@@ -36,7 +36,12 @@ export async function createStreamAuth({
       try {
         result = await client.acquireTokenSilent({ ...request, forceRefresh });
       } catch (error) {
-        if (error instanceof InteractionRequiredAuthError) throw new SignInRequired("Sign in again to view activity");
+        if (
+          error instanceof InteractionRequiredAuthError ||
+          (error instanceof AuthError && error.errorCode === BrowserAuthErrorCodes.timedOut)
+        ) {
+          throw new SignInRequired("Sign in again to view activity");
+        }
         throw error;
       }
       if (!result.accessToken) throw new Error("No access token returned");
