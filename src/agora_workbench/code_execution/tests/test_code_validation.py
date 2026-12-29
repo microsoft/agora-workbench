@@ -316,6 +316,68 @@ class TestDynamicCallableValidation:
         assert "not allowed" in message.lower()
 
     @pytest.mark.parametrize(
+        "traversal",
+        [
+            "for handler in handlers.values():\n    handler('example')",
+            "for key, handler in handlers.items():\n    handler('example')",
+            "handler, = handlers.values()\nhandler('example')",
+            "(key, handler), = handlers.items()\nhandler('example')",
+            "for pair in handlers.items():\n    pair[-1]('example')",
+            "fetch = handlers.items\nfor key, handler in fetch():\n    handler('example')",
+            "fetch = {'fetch': handlers.values}.get('fetch')\nfor handler in fetch():\n    handler('example')",
+            "for *keys, handler in handlers.items():\n    handler('example')",
+            "for key, *callbacks in handlers.items():\n    callbacks[0]('example')",
+        ],
+    )
+    def test_mapping_views_retain_callable_restrictions(self, server, traversal):
+        code = "import os\nhandlers = {'run': os.system}\n" + traversal
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import os\nhandlers = {'run': os.system}\nfor key, handler in handlers.items():\n    print(key.replace('_', '-'), handler.__name__)",
+            "import os\nhandlers = {'read': os.getenv}\nfor key, handler in handlers.items():\n    print(key.replace('_', '-'), handler('HOME'))",
+            "import os\nhandlers = {'run': os.system}\nfor key in handlers.keys():\n    print(key.replace('_', '-'))",
+            "import os\nhandlers = {'run': os.system}\nfor *keys, handler in handlers.items():\n    print(keys[0].replace('_', '-'))",
+            "import os\nhandlers = {'read': os.getenv}\nfor key, *callbacks in handlers.items():\n    print(key.replace('_', '-'), callbacks[0]('HOME'))",
+            "import os\nhandlers = {'namespace': vars(os)}\nfor key, namespace in handlers.items():\n    namespace['getenv']('HOME')",
+            "import pandas as pd\nimport numpy as np\nframe = pd.DataFrame({'x': np.arange(3)})\nfor name, column in frame.items():\n    print(name.replace('_', '-'), column.mean())",
+        ],
+    )
+    def test_mapping_views_preserve_data_and_scientific_operations(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize(
+        "reference",
+        [
+            "invoke(vars(api)[key])",
+            "invoke(api.__dict__.get(key))",
+            "candidate = vars(api)[key]\ninvoke(candidate)",
+            "invoke(vars(api).items())",
+        ],
+    )
+    def test_dynamic_control_module_references_remain_restricted(self, server, reference):
+        code = "import IPython.core.getipython as api\nkey = 'get_ipython'\n" + reference
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import IPython.display as rich\nkey = 'display'\ninspect(vars(rich)[key])",
+            "import IPython.core.display as rich\nkey = 'HTML'\ninspect(vars(rich)[key])",
+            "import IPython.core.getipython as api\nnamespace = vars(api)\nprint(namespace['__name__'])",
+            "import IPython.display as rich\ninspect(vars(rich).items())",
+        ],
+    )
+    def test_dynamic_public_module_inspection_remains_allowed(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize(
         "code",
         [
             "import os\nvars(os).get.__call__('system')('example')",
@@ -435,6 +497,9 @@ class TestDynamicCallableValidation:
             "import os\nwrapper = vars(os)\nwrapper = [wrapper.get]\nwrapper[0]('system')('example')",
             "import IPython.core.getipython as api\nwrapper = api\nwrapper = vars(wrapper)\nwrapper['get_ipython']()",
             "import os\nwrapper = os.system\nwrapper = {wrapper: 1}\nfor handler in wrapper:\n    handler('example')",
+            "import os\nwrapper = vars(os)\nwrapper = {'namespace': wrapper}.values()\nfor namespace in wrapper:\n    namespace['system']('example')",
+            "import os\nwrapper = {'run': os.system}\nwrapper = {'run': wrapper['run']}.items()\nfor key, handler in wrapper:\n    handler('example')",
+            "import IPython.core.getipython as api\nkey = 'get_ipython'\nwrapper = api\nwrapper = vars(wrapper)[key]\ninvoke(wrapper)",
         ],
     )
     def test_self_referential_namespace_container_propagation_is_bounded(self, server, monkeypatch, code):
@@ -451,6 +516,21 @@ class TestDynamicCallableValidation:
         ok, message = server.validate_code(code)
         assert ok is False
         assert "not allowed" in message.lower()
+
+    def test_public_namespace_lookup_propagation_is_bounded(self, server, monkeypatch):
+        resolve = code_execution._resolve_rhs_sources
+        resolutions = 0
+
+        def bounded_resolve(node, tainted):
+            nonlocal resolutions
+            resolutions += 1
+            assert resolutions < 256
+            return resolve(node, tainted)
+
+        monkeypatch.setattr(code_execution, "_resolve_rhs_sources", bounded_resolve)
+        code = "import IPython.display as api\nkey = 'HTML'\nwrapper = api\nwrapper = vars(wrapper)[key]\nprint(wrapper.__name__)"
+
+        assert server.validate_code(code) == (True, None)
 
     def test_reverse_namespace_alias_propagation_is_bounded(self, server, monkeypatch):
         length = 128

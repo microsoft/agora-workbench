@@ -49,8 +49,8 @@ supported.
 
 Screening tracks supported callable aliases and namespace lookups, including
 fallback values and namespaces or their accessors stored in or unpacked from
-containers. Mapping-key iteration, starred expansion, and supported submodule
-inspection remain available for ordinary data processing. Unknown namespace
+containers. Mapping-key, value, and item iteration, starred expansion, and supported
+submodule inspection remain available for ordinary data processing. Unknown namespace
 members are treated conservatively, while known data values, string-valued module
 metadata, and ordinary built-in data types remain available for string and
 collection operations.
