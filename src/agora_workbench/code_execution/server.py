@@ -2288,6 +2288,10 @@ class CodeExecutionServer(BaseMCPServer):
             "The `data_ref` parameter accepts either:\n"
             "- A Python variable name from the kernel namespace (for server-to-server transfers)\n"
             "- A filename written to AGORA_OUTPUT_DIR during a previous execute call\n\n"
+            "Peer object transfers execute trusted reconstruction code in the receiving kernel outside "
+            "submitted-code validation. The receiver requires validating authentication and matching session "
+            "ownership; no-op/open-auth receipt requires a separate operator acknowledgement for trusted "
+            "single-user development. Prefer portable data files for untrusted inputs.\n\n"
             "Examples:\n"
             f"{examples_text}\n\n"
             "Parameters:\n"
@@ -3760,7 +3764,29 @@ else:
             The received object is deserialized and injected directly into the
             target session's Jupyter kernel namespace so the agent can reference
             it by variable name in subsequent code execution calls.
+
+            Reconstruction is trusted code execution outside submitted-code
+            validation, not a data-only import. No-op/open authentication requires
+            a separate operator acknowledgement for trusted single-user development.
             """
+            if self._allows_unauthenticated_access():
+                if self.server_config.allow_unauthenticated_object_transfer is not True:
+                    return JSONResponse(
+                        {
+                            "success": False,
+                            "error": "Object transfer requires validating authentication.",
+                            "hint": (
+                                "Configure a validating AuthConfig, or set "
+                                "ServerConfig.allow_unauthenticated_object_transfer=True only for "
+                                "trusted, single-user development."
+                            ),
+                        },
+                        status_code=403,
+                    )
+                LOGGER.warning(
+                    "Accepting object transfer without validating authentication (trusted development only)."
+                )
+
             import keyword
             import os
             import stat

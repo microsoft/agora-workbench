@@ -11,8 +11,6 @@ import time
 from typing import Optional
 from urllib.parse import urlparse
 
-import jwt
-
 from .base import (
     AccessToken,
     AuthConfig,
@@ -32,9 +30,9 @@ class NoOpTokenValidator(TokenValidator):
     for local development and integration testing where no identity provider
     is available.
 
-    If a token is provided it is decoded as a JWT (without signature
-    verification) to extract claims. If no token or an opaque string is
-    provided, a synthetic claims dict is returned with a default identity.
+    Always returns a synthetic claims dict with the configured development
+    identity. Bearer tokens are ignored, including their identity claims.
+    All callers share this identity; this is not multi-user authentication.
     """
 
     accepts_unvalidated_tokens = True
@@ -46,12 +44,6 @@ class NoOpTokenValidator(TokenValidator):
     async def validate(self, token: str, *, request_path: str = "/mcp", request_method: str = "POST") -> dict:
         LOGGER.warning("NoOpTokenValidator: accepting token without validation (development mode)")
 
-        # Attempt to decode JWT payload for claims (no signature check)
-        claims = self._try_decode_jwt(token)
-        if claims:
-            return claims
-
-        # Fall back to synthetic claims
         return {
             "oid": self._default_user_id,
             "tid": self._default_tenant_id,
@@ -59,14 +51,6 @@ class NoOpTokenValidator(TokenValidator):
             "name": "Development User",
             "preferred_username": "dev@localhost",
         }
-
-    @staticmethod
-    def _try_decode_jwt(token: str) -> Optional[dict]:
-        """Best-effort JWT payload decode without verification."""
-        try:
-            return jwt.decode(token, options={"verify_signature": False}, algorithms=["RS256", "HS256"])
-        except Exception:
-            return None
 
 
 class NoOpIdentityExtractor(IdentityExtractor):
@@ -142,11 +126,12 @@ def create_noop_auth_config(
     Suitable for:
     - Local development without Azure/identity provider
     - Integration tests
-    - Environments behind a trusted reverse proxy that handles auth
+    - Trusted, single-user environments with an external access boundary
 
     Args:
-        default_user_id: Default user identity when token has no claims.
-        default_tenant_id: Default tenant when token has no tenant claim.
+        default_user_id: Development user identity used for every request.
+        default_tenant_id: Development tenant used for every request.
+            Bearer token claims are ignored; all callers share this identity.
 
     Returns:
         An AuthConfig with no-op implementations.
