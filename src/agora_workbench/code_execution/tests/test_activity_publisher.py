@@ -11,6 +11,7 @@ import pytest
 from fastmcp import Context
 from mcp.server.lowlevel.server import request_ctx
 from mcp.shared.context import RequestContext
+from mcp.types import RequestParams
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -225,6 +226,115 @@ async def test_pre_session_execution_failure_uses_validated_request_owner(monkey
     assert event["type"] == "code_failed"
     assert event["session_id"] is None
     assert event["user_identity"] == "request-owner@tenant"
+
+
+@pytest.mark.parametrize("context_identity", [None, "stale-context@tenant"])
+@pytest.mark.parametrize("outcome", ["missing_batch", "access_denied", "cancellation_failed", "cancelled"])
+async def test_cancellation_activity_is_visible_only_to_its_trusted_owner(monkeypatch, context_identity, outcome):
+    import activity_ui.auth as ui_auth
+    from activity_ui.server import create_app
+
+    monkeypatch.setenv("ACTIVITY_UI_URL", "http://activity-ui")
+    server = CodeExecutionServer(
+        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
+        auth_config=create_noop_auth_config(),
+    )
+    monkeypatch.setattr(server, "validate_token", AsyncMock(return_value={"sub": "caller@tenant"}))
+    monkeypatch.setattr(server, "_extract_user_identity", lambda claims: claims["sub"])
+    monkeypatch.setattr(
+        server,
+        "_get_batch_parent_session_id",
+        AsyncMock(return_value=None if outcome == "missing_batch" else "parent-session"),
+    )
+    monkeypatch.setattr(server, "_verify_session_ownership", AsyncMock(return_value=outcome != "access_denied"))
+    cancel_payload = (
+        AsyncMock(return_value={"status": "cancelled", "parent_session_id": "parent-session"})
+        if outcome == "cancelled"
+        else AsyncMock(side_effect=RuntimeError("Cancellation unavailable"))
+    )
+    monkeypatch.setattr(server, "_cancel_batch_payload", cancel_payload)
+    parent = SimpleNamespace(user_identity="session-owner@tenant")
+    server.session_manager = MagicMock()
+
+    def get_session(session_id):
+        if session_id == "parent-session":
+            return parent
+        raise KeyError("No execution session for this transport")
+
+    server.session_manager.get_session.side_effect = get_session
+
+    async def dispatch(request):
+        async def run_tool():
+            assert get_current_user_identity() == context_identity
+            token = request_ctx.set(
+                RequestContext(
+                    request_id=1,
+                    meta=RequestParams.Meta(user_identity="forged@tenant"),
+                    session=MagicMock(_fastmcp_state_prefix=None),
+                    lifespan_context={},
+                    request=request,
+                )
+            )
+            try:
+                async with Context(server.mcp):
+                    tool = await server.mcp.get_tool("test_cancel_batch")
+                    result = await tool.run({"batch_id": "test-batch"})
+                    return JSONResponse(json.loads(result.content[0].text))
+            finally:
+                request_ctx.reset(token)
+
+        task_context = TaskContext()
+        task_context.run(set_current_user_identity, context_identity)
+        return await asyncio.create_task(run_tool(), context=task_context)
+
+    app = Starlette(routes=[Route("/mcp", dispatch, methods=["POST"])])
+    for middleware, options in server._create_middleware():
+        app.add_middleware(middleware, **options)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await asyncio.create_task(
+            client.post(
+                "/mcp",
+                headers={
+                    "Authorization": "Bearer caller-token",
+                    "mcp-session-id": "fresh-transport",
+                    "user_identity": "forged@tenant",
+                },
+            ),
+            context=TaskContext(),
+        )
+
+    assert response.status_code == 200
+    authorized = outcome in {"cancellation_failed", "cancelled"}
+    if outcome == "cancelled":
+        assert response.json()["status"] == "cancelled"
+    else:
+        assert response.json()["success"] is False
+        expected_error = {
+            "missing_batch": "404: Batch 'test-batch' not found",
+            "access_denied": "403: Not authorized to access this batch",
+            "cancellation_failed": "Cancellation unavailable",
+        }
+        assert response.json()["error"] == expected_error[outcome]
+    if authorized:
+        cancel_payload.assert_awaited_once_with("test-batch")
+    else:
+        cancel_payload.assert_not_awaited()
+    assert len(server.activity_publisher._queue) == 1
+    event = server.activity_publisher._queue[0]
+    assert event["type"] == "batch_cancelled"
+    assert event["success"] is (outcome == "cancelled")
+
+    monkeypatch.setattr(ui_auth, "_validator", MagicMock(validate=AsyncMock(return_value={})))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://ui") as ui:
+        ingested = await ui.post("/events", json=event, headers={"Authorization": "Bearer writer-token"})
+        assert ingested.status_code == 200
+        owner = "session-owner@tenant" if authorized else "caller@tenant"
+        for reader in ["caller@tenant", "session-owner@tenant", "stale-context@tenant", "forged@tenant"]:
+            token = ui_auth.mint_stream_token("reader", user_identity=reader)
+            feed = await ui.get("/events/recent", params={"token": token})
+            assert feed.status_code == 200
+            assert [entry["batch_id"] for entry in feed.json()] == (["test-batch"] if reader == owner else [])
+    assert event["session_id"] == ("parent-session" if authorized else None)
 
 
 @pytest.mark.parametrize("context_identity", [None, "context-owner@tenant"])

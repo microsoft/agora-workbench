@@ -3317,22 +3317,16 @@ else:
                 self._clear_auth_context()
 
         async def cancel_batch(ctx: Context, batch_id: str) -> str:
-            transport_session_id = None
-            if ctx:
-                try:
-                    transport_session_id = ctx.session_id
-                except (RuntimeError, AttributeError):
-                    # ctx/session metadata may be unavailable for some transports; fall back to None.
-                    pass
+            parent_session_id = None
             try:
-                await _restore_auth_and_verify_batch_access(ctx, batch_id)
+                parent_session_id = await _restore_auth_and_verify_batch_access(ctx, batch_id)
                 payload = await self._cancel_batch_payload(batch_id)
                 self.activity_publisher.publish_nowait(
                     {
                         "type": "batch_cancelled",
                         "description": f"cancel_batch {batch_id} ({payload.get('status')})",
                         "batch_id": batch_id,
-                        "session_id": payload.get("parent_session_id") or transport_session_id,
+                        "session_id": parent_session_id,
                         "success": True,
                     }
                 )
@@ -3344,7 +3338,7 @@ else:
                         "type": "batch_cancelled",
                         "description": f"cancel_batch {batch_id} failed: {type(e).__name__}",
                         "batch_id": batch_id,
-                        "session_id": transport_session_id,
+                        "session_id": parent_session_id,
                         "success": False,
                         "error": str(e),
                     }
