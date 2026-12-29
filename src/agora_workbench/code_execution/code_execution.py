@@ -98,7 +98,7 @@ _STDLIB_MODULE_REEXPORTS: dict[str, str] = {
     "pathlib.os": "os",
 }
 
-_FS_DATA_SOURCES = {
+_DATA_SOURCES = {
     f"os.{name}"
     for name in (
         "altsep",
@@ -114,6 +114,10 @@ _FS_DATA_SOURCES = {
         "pathsep",
         "sep",
     )
+} | {
+    f"{module}.{member}"
+    for module in set(_FS_MODULE_FAMILIES.values()) | {"builtins", "IPython"}
+    for member in ("__name__", "__package__", "__doc__", "__file__", "__cached__")
 }
 
 _BUILTIN_DATA_TYPES = {
@@ -789,7 +793,7 @@ def _is_safe_imported_module_call(
     base_name = func.value.id
 
     # Check import aliases
-    canonical_modules = module_aliases.get(base_name)
+    canonical_modules = module_aliases.get(base_name, set()) - _DATA_SOURCES
     if not canonical_modules:
         # Even without an explicit import, recognise well-known dangerous
         # module names (the import may have happened in a previous cell).
@@ -887,7 +891,7 @@ def _build_taint_set(
         name, value, data_value = work_bindings[index]
         sources = _resolve_rhs_sources(value, tainted)
         if data_value:
-            sources = sources - _FS_DATA_SOURCES
+            sources = sources - _DATA_SOURCES
         previous = tainted.setdefault(name, set())
         if not sources - previous:
             continue
@@ -1012,7 +1016,7 @@ def _resolve_lookup_sources(sources: set[str], key: ast.AST) -> set[str]:
         members.update(_namespace_wildcard_sources({source.split(".")[0] for source in namespaces}))
     return (
         (sources - namespaces - contained | {source[:-2] for source in contained} | members)
-        - _FS_DATA_SOURCES
+        - _DATA_SOURCES
         - _BUILTIN_DATA_TYPES
     )
 
@@ -1040,7 +1044,7 @@ def _resolve_rhs_sources(node: ast.AST, tainted: dict[str, set[str]]) -> set[str
             # Cell-wide bindings cannot prove that a known constructor was shadowed.
             return tainted.get(node.id, set()) | {f"{_DANGEROUS_CONSTRUCTORS[node.id]}.{node.id}"}
         if node.id in tainted:
-            return tainted[node.id] - _FS_DATA_SOURCES - _BUILTIN_DATA_TYPES
+            return tainted[node.id] - _DATA_SOURCES - _BUILTIN_DATA_TYPES
         if node.id in _FS_MODULE_FAMILIES:
             return {_FS_MODULE_FAMILIES[node.id]}
     if isinstance(node, ast.Attribute):
@@ -1050,7 +1054,7 @@ def _resolve_rhs_sources(node: ast.AST, tainted: dict[str, set[str]]) -> set[str
         if node.attr in {"get", "__getitem__"}:
             return {source if source.endswith(".__lookup__") else f"{source}.__lookup__" for source in value_sources}
         sources = {f"{source.split('.')[0]}.{node.attr}" for source in value_sources}
-        return {_canonical_fs_source(source) for source in sources} - _FS_DATA_SOURCES - _BUILTIN_DATA_TYPES
+        return {_canonical_fs_source(source) for source in sources} - _DATA_SOURCES - _BUILTIN_DATA_TYPES
     if isinstance(node, ast.Subscript):
         return _resolve_lookup_sources(_resolve_rhs_sources(node.value, tainted), node.slice)
     if isinstance(node, (ast.NamedExpr, ast.Starred)):

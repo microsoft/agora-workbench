@@ -338,6 +338,36 @@ class TestDynamicCallableValidation:
     def test_namespace_and_builtin_data_operations_remain_allowed(self, server, code):
         assert server.validate_code(code) == (True, None)
 
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import os\nos.__name__.replace('os', 'system')",
+            "import builtins\nbuiltins.__name__.replace('builtins', 'core')",
+            "import os\nlabel = os.__name__\nlabel.replace('_', '-')",
+            "from os import __name__ as label\nlabel.replace('_', '-')",
+            "import os\nvars(os)['__name__'].replace('_', '-')",
+            "import os\nos.__dict__.get('__name__').replace('_', '-')",
+            "import glob\nglob.__doc__.replace('Filename', 'Path')",
+            "import pathlib\npathlib.__package__.replace('_', '-')",
+            "import os\nos.__file__.replace('_', '-')",
+        ],
+    )
+    def test_module_metadata_string_operations_remain_allowed(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import os\nvalue = os.__name__ if enabled else os.system\nvalue('example')",
+            "from os import __name__ as value\nimport os\nvalue = os.system\nvalue('example')",
+            "import builtins\nvalue = builtins.__name__ if enabled else builtins.eval\nvalue('1 + 1')",
+        ],
+    )
+    def test_module_metadata_does_not_clear_restricted_callable_provenance(self, server, code):
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
     def test_self_referential_namespace_container_propagation_is_bounded(self, server, monkeypatch):
         resolve = code_execution._resolve_rhs_sources
         resolutions = 0
