@@ -111,7 +111,8 @@ class ActivityPublisher:
         user_identity = get_current_user_identity()
         # Discovery can precede an execution session and belongs to the caller.
         request_scoped = event.get("type") in {"tool_search", "data_searched", "skill_loaded", "workflow_planned"}
-        if request_scoped:
+        # Early execution failures also belong to the caller, before a session exists.
+        if request_scoped or not event.get("session_id"):
             try:
                 user_identity = get_http_request().scope.get(AUTHENTICATED_USER_SCOPE_KEY, user_identity)
             except RuntimeError:

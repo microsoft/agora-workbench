@@ -1,6 +1,7 @@
 """Owner capture at the activity publisher's queue boundary."""
 
 import asyncio
+import json
 from contextvars import Context as TaskContext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -20,7 +21,11 @@ from agora_workbench.code_execution.activity_publisher import ActivityPublisher
 from agora_workbench.code_execution.auth import create_noop_auth_config
 from agora_workbench.code_execution.catalog_tools import CatalogToolsContext, register_catalog_tools
 from agora_workbench.code_execution.data_access.catalog import CatalogConfig
-from agora_workbench.code_execution.sessions.context import get_current_user_identity, set_current_user_identity
+from agora_workbench.code_execution.sessions.context import (
+    AUTHENTICATED_USER_SCOPE_KEY,
+    get_current_user_identity,
+    set_current_user_identity,
+)
 from agora_workbench.code_execution.skills import Skill
 from agora_workbench.code_execution.tool_registry import StateTransition
 
@@ -36,8 +41,13 @@ def identity_context():
 
 
 @pytest.mark.parametrize("event_type", ["job_finished", "code_executed", "code_failed", "batch_cancelled"])
-def test_server_captures_session_owner_without_request_context(monkeypatch, event_type):
+@pytest.mark.parametrize("request_owner", [None, "request-owner@tenant"])
+def test_server_captures_session_owner_independently_of_request_context(monkeypatch, event_type, request_owner):
     monkeypatch.setenv("ACTIVITY_UI_URL", "http://activity-ui")
+    monkeypatch.setattr(
+        "agora_workbench.code_execution.activity_publisher.get_http_request",
+        lambda: Request({"type": "http", AUTHENTICATED_USER_SCOPE_KEY: request_owner}),
+    )
     server = CodeExecutionServer(
         server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
         auth_config=create_noop_auth_config(),
@@ -174,9 +184,55 @@ async def test_discovery_tasks_capture_validated_http_identity(
     server.session_manager.get_session.assert_not_called()
 
 
+@pytest.mark.parametrize("context_identity", [None, "stale-context@tenant"])
+async def test_pre_session_execution_failure_uses_validated_request_owner(monkeypatch, context_identity):
+    monkeypatch.setenv("ACTIVITY_UI_URL", "http://activity-ui")
+    server = CodeExecutionServer(
+        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
+        auth_config=create_noop_auth_config(),
+    )
+    create_session = AsyncMock()
+    monkeypatch.setattr(server, "_get_or_create_session", create_session)
+    set_current_user_identity(context_identity)
+    request = Request(
+        {
+            "type": "http",
+            "headers": [(b"mcp-session-id", b"transport-session")],
+            AUTHENTICATED_USER_SCOPE_KEY: "request-owner@tenant",
+        }
+    )
+    token = request_ctx.set(
+        RequestContext(
+            request_id=1,
+            meta=None,
+            session=MagicMock(_fastmcp_state_prefix=None),
+            lifespan_context={},
+            request=request,
+        )
+    )
+    try:
+        async with Context(server.mcp):
+            tool = await server.mcp.get_tool("execute_test_code")
+            result = await tool.run({"code": "print('hello')", "timeout": 0})
+    finally:
+        request_ctx.reset(token)
+
+    payload = json.loads(result.content[0].text)
+    assert payload["success"] is False
+    assert "Timeout must be greater than 0" in payload["error"]
+    create_session.assert_not_awaited()
+    event = server.activity_publisher._queue[0]
+    assert event["type"] == "code_failed"
+    assert event["session_id"] is None
+    assert event["user_identity"] == "request-owner@tenant"
+
+
 @pytest.mark.parametrize("context_identity", [None, "context-owner@tenant"])
 @pytest.mark.parametrize("with_request", [False, True])
-def test_discovery_without_validated_metadata_uses_only_context_identity(with_request, context_identity):
+@pytest.mark.parametrize("event_type", ["tool_search", "code_failed"])
+def test_request_activity_without_validated_metadata_uses_only_context_identity(
+    with_request, context_identity, event_type
+):
     set_current_user_identity(context_identity)
     publisher = ActivityPublisher(server_name="test", ui_url="http://activity-ui")
     request = Request({"type": "http", "headers": [(b"user_identity", b"alice@tenant")]}) if with_request else None
@@ -184,7 +240,7 @@ def test_discovery_without_validated_metadata_uses_only_context_identity(with_re
         RequestContext(request_id=1, meta=None, session=MagicMock(), lifespan_context={}, request=request)
     )
     try:
-        publisher.publish_nowait({"type": "tool_search", "user_identity": "alice@tenant"})
+        publisher.publish_nowait({"type": event_type, "user_identity": "alice@tenant"})
     finally:
         request_ctx.reset(token)
 
