@@ -48,9 +48,10 @@ access. Normal `open()` calls and file I/O through installed libraries remain
 supported.
 
 Screening tracks supported callable aliases and namespace lookups, including
-namespaces stored in or unpacked from containers. Unknown namespace members are
-treated conservatively, while known data values and ordinary built-in data types
-remain available for string and collection operations.
+fallback values and namespaces stored in or unpacked from containers. Namespace-key
+iteration remains available for ordinary string processing. Unknown namespace
+members are treated conservatively, while known data values and ordinary built-in
+data types remain available for string and collection operations.
 
 If a deployment must resist intentionally hostile code, provide an external
 OS-enforced boundary, such as per-kernel containers with restricted mounts or

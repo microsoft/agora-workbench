@@ -439,6 +439,7 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
 
         # --- 2. Blocked function calls ---
         elif isinstance(node, ast.Call):
+            func = _unwrap_callable(node.func)
             local_helper = id(node) in local_helper_calls
             if not local_helper and any(
                 source == module or source.startswith(module + ".")
@@ -455,12 +456,12 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
                     ],
                 )
             func_names = (
-                {node.func.id}
-                if local_helper and isinstance(node.func, ast.Name)
+                {func.id}
+                if local_helper and isinstance(func, ast.Name)
                 else _resolve_call_names(node, tainted_vars, blocked_dangerous_calls)
             )
-            if isinstance(node.func, ast.Name):
-                bare_name = node.func.id
+            if isinstance(func, ast.Name):
+                bare_name = func.id
                 # Alias information cannot erase the original bare-name restriction.
                 if bare_name in blocked_dangerous_calls or bare_name in blocked_calls:
                     func_names.add(bare_name)
@@ -547,12 +548,19 @@ def _references_kernel_control(node: ast.AST, tainted_vars: dict[str, set[str]],
     )
 
 
+def _unwrap_callable(func: ast.expr) -> ast.expr:
+    """Treat explicit callable wrappers like the underlying call target."""
+    while isinstance(func, ast.Attribute) and func.attr == "__call__":
+        func = func.value
+    return func
+
+
 def _resolve_call_names(
     node: ast.Call, tainted_vars: dict[str, set[str]], blocked_dangerous_calls: set[str]
 ) -> set[str]:
     """Resolve callable provenance while retaining family-specific call policies."""
-    func = node.func
-    if isinstance(func, ast.Attribute) and func.attr != "__call__":
+    func = _unwrap_callable(node.func)
+    if isinstance(func, ast.Attribute):
         return {func.attr}
     sources = _resolve_rhs_sources(func, tainted_vars)
     if not sources:
@@ -589,7 +597,8 @@ def _local_helper_call_ids(tree: ast.Module) -> set[int]:
     functions = (ast.FunctionDef, ast.AsyncFunctionDef)
     comprehensions = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
     scopes = (ast.Module, *functions, ast.Lambda, ast.ClassDef, *comprehensions)
-    call_names = {node.func.id for node in nodes if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
+    call_functions = {node: _unwrap_callable(node.func) for node in nodes if isinstance(node, ast.Call)}
+    call_names = {func.id for func in call_functions.values() if isinstance(func, ast.Name)}
 
     def enclosing_scope(node: ast.AST) -> ast.AST:
         child = node
@@ -701,10 +710,10 @@ def _local_helper_call_ids(tree: ast.Module) -> set[int]:
                 positions[suite] = min(positions.get(suite, position), position)
 
     allowed: set[int] = set()
-    for node in nodes:
-        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+    for node, func in call_functions.items():
+        if not isinstance(func, ast.Name):
             continue
-        name = node.func.id
+        name = func.id
         if name in forbidden:
             continue
         scope = enclosing_scope(node)
@@ -759,9 +768,10 @@ def _is_safe_imported_module_call(
     Calls on unknown domain objects (e.g. ``df.rename()``) remain allowed;
     receivers tracing to restricted modules retain their family-specific policy.
     """
-    if not func_name or func_name in _BLOCKED_KERNEL_ACCESSORS or not isinstance(node.func, ast.Attribute):
+    func = _unwrap_callable(node.func)
+    if not func_name or func_name in _BLOCKED_KERNEL_ACCESSORS or not isinstance(func, ast.Attribute):
         return False
-    taint_sources = _resolve_rhs_sources(node.func.value, tainted_vars)
+    taint_sources = _resolve_rhs_sources(func.value, tainted_vars)
     if taint_sources:
         taint_families = {source.split(".")[0] for source in taint_sources}
         if "builtins" in taint_families:
@@ -774,9 +784,9 @@ def _is_safe_imported_module_call(
             return False
         return True
 
-    if not isinstance(node.func.value, ast.Name):
+    if not isinstance(func.value, ast.Name):
         return True
-    base_name = node.func.value.id
+    base_name = func.value.id
 
     # Check import aliases
     canonical_modules = module_aliases.get(base_name)
@@ -797,6 +807,13 @@ def _is_safe_imported_module_call(
     if func_name in _PATHLIB_BLOCKED_FS_CALLS:
         return "pathlib" not in module_families
     return False
+
+
+class _IterationElement(ast.expr):
+    """Analysis-only expression for an iterable's element rather than an indexed value."""
+
+    _fields = ("value",)
+    value: ast.expr
 
 
 def _build_taint_set(
@@ -836,7 +853,7 @@ def _build_taint_set(
                 for value in node.iter.elts:
                     value_bindings.extend(_assignment_bindings(node.target, value))
             else:
-                value = ast.Subscript(value=node.iter, slice=ast.Constant(value=0), ctx=ast.Load())
+                value = _IterationElement(value=node.iter)
                 value_bindings.extend(_assignment_bindings(node.target, value))
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             args = node.args
@@ -884,6 +901,11 @@ def _build_taint_set(
 
 def _rhs_source_parts(node: ast.expr) -> list[ast.expr]:
     """Distribute source unions while retaining lookup and container boundaries."""
+    if isinstance(node, _IterationElement):
+        parts: list[ast.expr] = []
+        for part in _rhs_source_parts(node.value):
+            parts.append(_IterationElement(value=part))
+        return parts
     if isinstance(node, (ast.Tuple, ast.List)):
         return [
             type(node)(
@@ -935,12 +957,9 @@ def _assignment_bindings(target: ast.expr, value: ast.expr) -> list[tuple[str, a
                 ]
     if isinstance(target, (ast.Tuple, ast.List)):
         bindings = []
-        for index, item in enumerate(target.elts):
-            item_value = (
-                value
-                if isinstance(item, ast.Starred)
-                else ast.Subscript(value=value, slice=ast.Constant(value=index), ctx=ast.Load())
-            )
+        for item in target.elts:
+            element = _IterationElement(value=value)
+            item_value = ast.List(elts=[element], ctx=ast.Load()) if isinstance(item, ast.Starred) else element
             bindings.extend(_assignment_bindings(item, item_value))
         return bindings
     return []
@@ -1013,6 +1032,9 @@ def _container_sources(sources: set[str]) -> set[str]:
 
 def _resolve_rhs_sources(node: ast.AST, tainted: dict[str, set[str]]) -> set[str]:
     """Resolve bounded module, callable, namespace and container provenance."""
+    if isinstance(node, _IterationElement):
+        sources = _resolve_rhs_sources(node.value, tainted)
+        return {source.removesuffix("[]") for source in sources if not source.endswith(".__dict__")}
     if isinstance(node, ast.Name):
         if node.id in _DANGEROUS_CONSTRUCTORS:
             # Cell-wide bindings cannot prove that a known constructor was shadowed.
@@ -1039,6 +1061,8 @@ def _resolve_rhs_sources(node: ast.AST, tainted: dict[str, set[str]]) -> set[str
             source.removesuffix(".__lookup__") for source in func_sources if source.endswith(".__lookup__")
         }
         sources = _resolve_lookup_sources(lookup_sources, node.args[0]) if lookup_sources and node.args else set()
+        if lookup_sources and len(node.args) > 1:
+            sources.update(_resolve_rhs_sources(node.args[1], tainted))
         if "builtins.vars" in func_sources and len(node.args) == 1:
             sources.update(f"{source.split('.')[0]}.__dict__" for source in _resolve_rhs_sources(node.args[0], tainted))
         return sources | {

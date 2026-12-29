@@ -203,6 +203,58 @@ class TestDynamicCallableValidation:
         assert ok is False
         assert "not allowed" in message.lower()
 
+    @pytest.mark.parametrize("name", ["system", "walk", "remove"])
+    @pytest.mark.parametrize("wrapper", ["__call__", "__call__.__call__"])
+    def test_wrapped_bare_calls_preserve_cross_cell_restrictions(self, server, name, wrapper):
+        assert server.validate_code(f"from os import {name}") == (True, None)
+
+        ok, message = server.validate_code(f"{name}.{wrapper}('example')")
+
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import os\nvars(os).get('__missing__', os.system)('example')",
+            "import os\nlookup = vars(os).get\nlookup('__missing__', os.system)('example')",
+            "import os\nvars(os).get.__call__('__missing__', os.system)('example')",
+            "import os\nvars(os).get('__missing__', vars(os))['system']('example')",
+        ],
+    )
+    def test_namespace_lookup_defaults_retain_callable_policy(self, server, code):
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "def walk(value):\n    return value\nwalk.__call__(1)",
+            "remove = lambda value: value\nremove.__call__.__call__(1)",
+            "frame.rename.__call__(columns={'old': 'new'})",
+            "from pathlib import Path\nPath('data').glob.__call__('*.csv')",
+            "import os\nvars(os).get('name', 'unknown').replace('_', '-')",
+            "import os\nlookup = vars(os).get\nlookup('getenv', lambda name: None)('HOME')",
+        ],
+    )
+    def test_callable_wrappers_and_safe_lookup_defaults_remain_allowed(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import os\nfor key in vars(os):\n    print(key.replace('_', '-'))",
+            "import os\nnamespace = os.__dict__\nfor key in namespace:\n    print(key.replace('_', '-'))",
+            "import os\n[key.replace('_', '-') for key in vars(os)]",
+            "import os\nnamespace = {**vars(os)}\n[key.replace('_', '-') for key in namespace]",
+            "import os\nwrappers = [vars(os)]\nfor namespace in wrappers:\n    for key in namespace:\n        print(key.replace('_', '-'))",
+            "import os\nkey, *others = vars(os)\nprint(key.replace('_', '-'), others[0].replace('_', '-'))",
+        ],
+    )
+    def test_namespace_key_iteration_remains_allowed(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
     @pytest.mark.parametrize(
         "code",
         [
