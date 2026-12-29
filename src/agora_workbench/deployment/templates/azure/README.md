@@ -231,6 +231,10 @@ you can wire `ACTIVITY_UI_URL` into their environment.
    - `ActivityEventWriter` app role assigned to the MCP managed identity
 2. Use `setup-app-registrations.sh` to create all of the above automatically.
 
+The SPA and API share this registration, so browser token requests use
+`<client-id>/Activity.Read` with the bare application GUID rather than the App ID
+URI. The configured App ID URI and exposed delegated scope remain as listed above.
+
 ### Deploy
 
 ```bash

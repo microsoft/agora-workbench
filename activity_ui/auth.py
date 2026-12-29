@@ -223,7 +223,8 @@ def browser_auth_config() -> dict:
         "enabled": True,
         "clientId": client_id,
         "authority": f"https://login.microsoftonline.com/{os.environ['ENTRA_TENANT_ID']}",
-        "scope": f"api://{client_id}/{_REQUIRED_SCOPE}",
+        # Entra self-resource requests must identify the resource by its bare app GUID.
+        "scope": f"{client_id}/{_REQUIRED_SCOPE}",
     }
 
 

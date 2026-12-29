@@ -22,7 +22,7 @@ function setup({ config = {}, account = { homeAccountId: "user" }, redirectResul
     origin: "https://activity.example",
     fetchConfig: async () => ({
       ok: true,
-      json: async () => ({ enabled: true, clientId: "client", authority: "https://login.example/tenant", scope: "api://client/Activity.Read", ...config }),
+      json: async () => ({ enabled: true, clientId: "client", authority: "https://login.example/tenant", scope: "client/Activity.Read", ...config }),
     }),
     createClient(config) { calls.push(["config", config]); return client; },
   };
@@ -44,7 +44,7 @@ test("signed-in browser sends an access token and can force a refresh", async ()
   assert.equal(calls[0][1].auth.redirectUri, "https://activity.example/auth/redirect");
   assert.equal(calls[0][1].cache.cacheLocation, "sessionStorage");
   assert.deepEqual(calls.at(-1), ["silent", {
-    scopes: ["api://client/Activity.Read"], account: { homeAccountId: "user" }, forceRefresh: true,
+    scopes: ["client/Activity.Read"], account: { homeAccountId: "user" }, forceRefresh: true,
   }]);
 });
 
@@ -55,7 +55,7 @@ test("sign-in is user-triggered, not an automatic redirect loop", async () => {
   assert.equal(calls.some(([name]) => name === "signIn"), false);
   await auth.signIn();
   assert.equal(calls.at(-1)[0], "signIn");
-  assert.deepEqual(calls.at(-1)[1].scopes, ["api://client/Activity.Read"]);
+  assert.deepEqual(calls.at(-1)[1].scopes, ["client/Activity.Read"]);
 });
 
 test("redirect result selects the freshly authenticated account", async () => {

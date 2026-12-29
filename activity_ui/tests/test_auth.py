@@ -270,7 +270,7 @@ class TestStreamToken:
             "enabled": True,
             "clientId": "test-client-id",
             "authority": "https://login.microsoftonline.com/test-tenant-id",
-            "scope": "api://test-client-id/Activity.Read",
+            "scope": "test-client-id/Activity.Read",
         }
 
     @pytest.mark.usefixtures("_auth_enabled")

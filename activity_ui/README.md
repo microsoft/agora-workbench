@@ -164,6 +164,11 @@ Library (MSAL) and authorization code flow with PKCE. Configure the Entra app wi
   tenant policy.
 - The existing `ActivityEventWriter` application role for publisher identities.
 
+The same app registration acts as the SPA client and API resource. The browser
+therefore requests `<client-id>/Activity.Read` using the bare application GUID,
+as required by Entra for self-resource requests. Keep the exposed permission's
+`api://<client-id>` App ID URI unchanged.
+
 The Azure `setup-app-registrations.sh` and `deploy-server.sh` templates configure
 these settings. When upgrading, rerun registration setup and redeploy with the
 updated `activity-ui.bicep`, which disables the old EasyAuth interception. Neither

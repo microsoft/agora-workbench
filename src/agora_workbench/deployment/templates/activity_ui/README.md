@@ -25,7 +25,9 @@ app with a **SPA** redirect URI `https://<ui-host>/auth/redirect`, the delegated
 `api://<client-id>/Activity.Read` scope, and v2 access tokens. The Azure registration
 setup script configures these settings. The browser uses the bundled MSAL sign-in
 flow; the app validates bearer tokens before issuing its short-lived stream
-cookie. Do not enable EasyAuth interception or trust identity headers.
+cookie. Since the SPA and API share an app registration, browser token requests
+use `<client-id>/Activity.Read` with the bare application GUID; keep the exposed
+App ID URI unchanged. Do not enable EasyAuth interception or trust identity headers.
 
 Publisher identities separately require the `ActivityEventWriter` application
 role. Every authorized reader can see the shared feed, including code and stdout;
