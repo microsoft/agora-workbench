@@ -577,6 +577,8 @@ def _resolve_call_names(
             names.update(_BLOCKED_FS_CALLS_BY_FAMILY.get(family, set()))
             if family == "builtins":
                 names.update(blocked_dangerous_calls)
+            elif family == "IPython":
+                names.update(_BLOCKED_KERNEL_ACCESSORS & blocked_dangerous_calls)
         elif (
             name not in _BLOCKED_FS_CALLS
             or name in blocked_dangerous_calls
@@ -922,7 +924,7 @@ def _rhs_source_parts(node: ast.expr) -> list[ast.expr]:
         return [
             ast.Dict(keys=[key], values=[part])
             for key, value in zip(node.keys, node.values)
-            for part in _rhs_source_parts(value)
+            for part in _rhs_source_parts(value) or [value]
         ]
     if isinstance(node, ast.BoolOp):
         return [part for value in node.values for part in _rhs_source_parts(value)]
@@ -982,6 +984,8 @@ def _assignment_target_names(target: ast.expr) -> list[ast.Name]:
 
 def _canonical_fs_source(source: str) -> str:
     """Normalize native modules and known re-exports to filesystem policy families."""
+    if source.endswith(".__builtins__"):
+        return "builtins.__dict__"
     source = _STDLIB_MODULE_REEXPORTS.get(source, source)
     module, separator, member = source.partition(".")
     return _FS_MODULE_FAMILIES.get(module, module) + separator + member
@@ -996,7 +1000,8 @@ def _namespace_wildcard_sources(families: set[str]) -> set[str]:
 
 def _resolve_lookup_sources(sources: set[str], key: ast.AST) -> set[str]:
     """Resolve namespace members without treating an unknown key as a safe callable."""
-    contained = {source for source in sources if source.endswith("[]")}
+    contained = {source for source in sources if source.endswith(("[]", "{}"))}
+    keys = {source for source in sources if source.endswith(".__key__")}
     namespaces = {source for source in sources if source.endswith(".__dict__")}
 
     def literal_string(node: ast.AST) -> str | None:
@@ -1015,30 +1020,51 @@ def _resolve_lookup_sources(sources: set[str], key: ast.AST) -> set[str]:
     if member is None:
         members.update(_namespace_wildcard_sources({source.split(".")[0] for source in namespaces}))
     return (
-        (sources - namespaces - contained | {source[:-2] for source in contained} | members)
+        (sources - namespaces - contained - keys | {source[:-2] for source in contained} | members)
         - _DATA_SOURCES
         - _BUILTIN_DATA_TYPES
     )
 
 
-def _container_sources(sources: set[str]) -> set[str]:
-    """Keep namespace and accessor nesting bounded with conservative wildcard provenance."""
+def _container_sources(sources: set[str], tag: str = "[]") -> set[str]:
+    """Keep sequence elements, mapping values and mapping keys distinct and bounded."""
     result = set()
     for source in sources:
-        if source.endswith((".__dict__", ".__lookup__", "[]")):
-            if source.count("[]") >= _MAX_NAMESPACE_CONTAINER_DEPTH:
+        if tag != "[]" or source.endswith((".__dict__", ".__lookup__", ".__key__", "[]", "{}")):
+            if sum(source.count(marker) for marker in ("[]", "{}", ".__key__")) >= _MAX_NAMESPACE_CONTAINER_DEPTH:
                 result.update(_namespace_wildcard_sources({source.split(".")[0]}))
                 continue
-            source = f"{source}[]"
+            source = f"{source}{tag}"
         result.add(source)
+    return result
+
+
+def _iteration_sources(sources: set[str]) -> set[str]:
+    """Iterate mapping keys and sequence elements without reading mapping values."""
+    return {
+        source[:-2] if source.endswith("[]") else source.removesuffix(".__key__")
+        for source in sources
+        if not source.endswith((".__dict__", "{}"))
+    }
+
+
+def _namespace_sources(sources: set[str]) -> set[str]:
+    """Retain submodule identity without growing recursive namespace paths."""
+    result = set()
+    for source in sources:
+        if source.endswith(".__dict__"):
+            result.add(source)
+            continue
+        if source.endswith(("[]", "{}", ".__lookup__", ".__key__")):
+            source = source.split(".")[0]
+        result.add(f"{source}.__dict__")
     return result
 
 
 def _resolve_rhs_sources(node: ast.AST, tainted: dict[str, set[str]]) -> set[str]:
     """Resolve bounded module, callable, namespace and container provenance."""
     if isinstance(node, _IterationElement):
-        sources = _resolve_rhs_sources(node.value, tainted)
-        return {source.removesuffix("[]") for source in sources if not source.endswith(".__dict__")}
+        return _iteration_sources(_resolve_rhs_sources(node.value, tainted))
     if isinstance(node, ast.Name):
         if node.id in _DANGEROUS_CONSTRUCTORS:
             # Cell-wide bindings cannot prove that a known constructor was shadowed.
@@ -1051,6 +1077,8 @@ def _resolve_rhs_sources(node: ast.AST, tainted: dict[str, set[str]]) -> set[str
         value_sources = _resolve_rhs_sources(node.value, tainted)
         if node.attr == "__call__":
             return value_sources
+        if node.attr == "__dict__":
+            return _namespace_sources(value_sources)
         if node.attr in {"get", "__getitem__"}:
             return {source if source.endswith(".__lookup__") else f"{source}.__lookup__" for source in value_sources}
         sources = {f"{source.split('.')[0]}.{node.attr}" for source in value_sources}
@@ -1068,7 +1096,7 @@ def _resolve_rhs_sources(node: ast.AST, tainted: dict[str, set[str]]) -> set[str
         if lookup_sources and len(node.args) > 1:
             sources.update(_resolve_rhs_sources(node.args[1], tainted))
         if "builtins.vars" in func_sources and len(node.args) == 1:
-            sources.update(f"{source.split('.')[0]}.__dict__" for source in _resolve_rhs_sources(node.args[0], tainted))
+            sources.update(_namespace_sources(_resolve_rhs_sources(node.args[0], tainted)))
         return sources | {
             source
             for source in func_sources
@@ -1082,13 +1110,17 @@ def _resolve_rhs_sources(node: ast.AST, tainted: dict[str, set[str]]) -> set[str
         sources = set()
         for item in node.elts:
             item_sources = _resolve_rhs_sources(item, tainted)
-            sources.update(item_sources if isinstance(item, ast.Starred) else _container_sources(item_sources))
+            if isinstance(item, ast.Starred):
+                item_sources = _iteration_sources(item_sources)
+            sources.update(_container_sources(item_sources))
         return sources
     if isinstance(node, ast.Dict):
         sources = set()
         for key, value in zip(node.keys, node.values):
             value_sources = _resolve_rhs_sources(value, tainted)
-            sources.update(value_sources if key is None else _container_sources(value_sources))
+            sources.update(value_sources if key is None else _container_sources(value_sources, "{}"))
+            if key is not None:
+                sources.update(_container_sources(_resolve_rhs_sources(key, tainted), ".__key__"))
         return sources
     return set()
 

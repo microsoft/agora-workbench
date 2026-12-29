@@ -284,6 +284,40 @@ class TestDynamicCallableValidation:
     @pytest.mark.parametrize(
         "code",
         [
+            "import os\nhandlers = {'namespace': vars(os)}\nfor key in handlers:\n    print(key.replace('_', '-'))",
+            "import os\nhandlers = {'module': os}\n[key.replace('_', '-') for key in handlers]",
+            "import os\nhandlers = {'namespace': vars(os)}\ncopy = {**handlers}\nfor key in copy:\n    print(key.replace('_', '-'))",
+            "import os\nkeys = [*vars(os)]\nkeys[0].replace('_', '-')",
+            "import os\nkeys = (*vars(os),)\nkeys[0].replace('_', '-')",
+            "import os\nhandlers = {'namespace': vars(os)}\nkeys = [*handlers]\nkeys[0].replace('_', '-')",
+            "import IPython.display\nattributes = vars(IPython.display)\nprint(attributes['__name__'])",
+            "import IPython.display\nattributes = IPython.display.__dict__\nprint(attributes['__name__'])",
+            "import IPython.display as rich\nattributes = vars(rich)\nprint(attributes['__name__'])",
+            "import IPython.display\nfor key in vars(IPython.display):\n    print(key.replace('_', '-'))",
+        ],
+    )
+    def test_mapping_keys_expansion_and_submodule_inspection_remain_allowed(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import os\nhandlers = {'run': os.system}\ncopy = {**handlers}\ncopy['run']('example')",
+            "import os\nhandlers = {os.system: 'value'}\nfor handler in handlers:\n    handler('example')",
+            "import os\nhandlers = [vars(os).get]\ncopy = [*handlers]\ncopy[0]('system')('example')",
+            "import IPython.core.getipython as api\nnamespace = vars(api)\nnamespace['get_ipython']()",
+            "import IPython.core.getipython as api\nnamespace = vars(api)\nnamespace[name]()",
+            "import IPython.display\nnamespace = vars(IPython.display)\nnamespace['__builtins__']['eval']('1 + 1')",
+        ],
+    )
+    def test_container_roles_and_submodule_inspection_retain_restrictions(self, server, code):
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
             "import os\nvars(os).get.__call__('system')('example')",
             "import os\nlookup = vars(os).get\nother = lookup\nother('system')('example')",
             "import os\nwrapper = {'module': vars(os)}\nwrapper['module']['system']('example')",
@@ -399,6 +433,8 @@ class TestDynamicCallableValidation:
         [
             "import glob\nwrapper = vars(glob)\nwrapper = [wrapper]\nwrapper[0]['os'].system('example')",
             "import os\nwrapper = vars(os)\nwrapper = [wrapper.get]\nwrapper[0]('system')('example')",
+            "import IPython.core.getipython as api\nwrapper = api\nwrapper = vars(wrapper)\nwrapper['get_ipython']()",
+            "import os\nwrapper = os.system\nwrapper = {wrapper: 1}\nfor handler in wrapper:\n    handler('example')",
         ],
     )
     def test_self_referential_namespace_container_propagation_is_bounded(self, server, monkeypatch, code):

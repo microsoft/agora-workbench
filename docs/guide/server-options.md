@@ -49,10 +49,11 @@ supported.
 
 Screening tracks supported callable aliases and namespace lookups, including
 fallback values and namespaces or their accessors stored in or unpacked from
-containers. Namespace-key iteration remains available for ordinary string
-processing. Unknown namespace members are treated conservatively, while known
-data values, string-valued module metadata, and ordinary built-in data types
-remain available for string and collection operations.
+containers. Mapping-key iteration, starred expansion, and supported submodule
+inspection remain available for ordinary data processing. Unknown namespace
+members are treated conservatively, while known data values, string-valued module
+metadata, and ordinary built-in data types remain available for string and
+collection operations.
 
 If a deployment must resist intentionally hostile code, provide an external
 OS-enforced boundary, such as per-kernel containers with restricted mounts or
