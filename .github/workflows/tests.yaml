@@ -118,6 +118,16 @@ jobs:
         continue-on-error: true
         run: |
           uv run pytest activity_ui/tests/ -m "not live" -v --json-report --json-report-file=activity-ui-report.json
+
+      - name: Run browser authentication tests and verify bundles
+        if: ${{ needs.changes.outputs.tests == 'true' }}
+        id: browser_auth_tests
+        continue-on-error: true
+        run: |
+          npm --prefix activity_ui ci --ignore-scripts
+          npm --prefix activity_ui test
+          npm --prefix activity_ui run build
+          git diff --exit-code -- activity_ui/static/auth.js activity_ui/static/auth-redirect.js
       
       - name: Test Summary
         if: ${{ always() && needs.changes.outputs.tests == 'true' }}
@@ -128,6 +138,7 @@ jobs:
           deployment_status="${{ steps.deployment_tests.outcome }}"
           servers_status="${{ steps.servers_tests.outcome }}"
           activity_ui_status="${{ steps.activity_ui_tests.outcome }}"
+          browser_auth_status="${{ steps.browser_auth_tests.outcome }}"
           
           echo "## Test Results"
           if [ "$code_execution_status" == "success" ]; then
@@ -166,7 +177,13 @@ jobs:
             echo "❌ Activity UI tests failed"
           fi
           
-          if [ "$code_execution_status" == "success" ] && [ "$data_lake_status" == "success" ] && [ "$connector_status" == "success" ] && [ "$deployment_status" == "success" ] && [ "$servers_status" == "success" ] && [ "$activity_ui_status" == "success" ]; then
+          if [ "$browser_auth_status" == "success" ]; then
+            echo "✅ Browser authentication tests and bundles passed"
+          else
+            echo "❌ Browser authentication tests or bundles failed"
+          fi
+
+          if [ "$code_execution_status" == "success" ] && [ "$data_lake_status" == "success" ] && [ "$connector_status" == "success" ] && [ "$deployment_status" == "success" ] && [ "$servers_status" == "success" ] && [ "$activity_ui_status" == "success" ] && [ "$browser_auth_status" == "success" ]; then
             exit 0
           else
             exit 1

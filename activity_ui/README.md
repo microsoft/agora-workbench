@@ -24,6 +24,9 @@ Endpoints:
 | Endpoint | Purpose |
 |---|---|
 | `POST /events` | Ingest — MCP servers publish here |
+| `GET /auth/config` | Public Entra browser sign-in configuration |
+| `GET /auth/redirect` | MSAL authorization-code/PKCE callback |
+| `POST /stream-token` | Exchange a validated delegated bearer token for an HttpOnly stream cookie |
 | `GET /events/recent` | JSON snapshot of the 200-event ring buffer (browser fetches on load) |
 | `GET /stream` | Server-Sent Events — browser tails for live updates |
 | `GET /` | Serves `static/index.html` |
@@ -142,7 +145,51 @@ Every event also carries `server` (the MCP server's name) and `timestamp`
 The UI groups events by `session_id` in the feed. Events without a
 `session_id` land in a `(no session)` bucket.
 
+## Remote authentication
+
+For remote deployments, leave `ACTIVITY_UI_AUTH_DISABLED` unset and configure
+`ENTRA_TENANT_ID` and `ACTIVITY_UI_CLIENT_ID`. Optionally set
+`ACTIVITY_UI_AUDIENCE` to an additional API audience for event publishers.
+Serve the UI over HTTPS: its stream cookie is Secure and HttpOnly.
+
+The browser's **sign in** button uses a locally bundled Microsoft Authentication
+Library (MSAL) and authorization code flow with PKCE. Configure the Entra app with:
+
+- A **Single-page application** redirect URI of `https://<ui-host>/auth/redirect`
+  (not a Web redirect URI).
+- An exposed delegated permission `api://<client-id>/Activity.Read` and v2 access
+  tokens (`api.requestedAccessTokenVersion=2`). Grant consent according to your
+  tenant policy.
+- The existing `ActivityEventWriter` application role for publisher identities.
+
+The Azure `setup-app-registrations.sh` and `deploy-server.sh` templates configure
+these settings. When upgrading, rerun registration setup and redeploy with the
+updated `activity-ui.bicep`, which disables the old EasyAuth interception. Neither
+an EasyAuth token store nor a client secret is needed.
+
+`POST /stream-token` independently checks the Entra signature, tenant issuer,
+audience, expiry, user identity, and `Activity.Read` scope. It ignores proxy
+principal headers, including on direct requests. `/events` separately requires
+`ActivityEventWriter`; `/stream` and `/events/recent` require the short-lived
+stream cookie. All authorized readers see the **shared** feed, not a per-user
+partition; grant `Activity.Read` only to users allowed to inspect it.
+
 ## Development
+
+### Browser authentication assets
+
+The generated MSAL bundles in `static/` are checked in, so Python and Docker
+deployments do not need Node.js. After changing `browser/` or its dependencies:
+
+```bash
+npm --prefix activity_ui ci
+npm --prefix activity_ui test
+npm --prefix activity_ui run build
+```
+
+Commit the regenerated `static/auth.js` and `static/auth-redirect.js` with the
+source changes. Authentication scripts, including the redirect bridge, are
+served from the UI's own origin rather than a third-party CDN.
 
 ### Iterating on `static/index.html`
 
@@ -190,8 +237,8 @@ These are intentional, not bugs:
   container clears history. Sessions and live publishes are unaffected.
 - **Local compose disables auth.** The provided compose file binds to
   `127.0.0.1:8030` and sets `ACTIVITY_UI_AUTH_DISABLED=true` for single-user
-  development. For remote deployment, enable Entra ID authentication and do
-  not expose the unauthenticated service directly; events contain agent code,
+  development. For remote deployment, configure browser Entra ID authentication;
+  events contain agent code,
   stdout, and tool arguments.
 - **No real-time intra-call streaming.** Events fire at MCP-tool-call
   boundaries, not while code is running. A long `execute_code` shows

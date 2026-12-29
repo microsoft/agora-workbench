@@ -275,6 +275,7 @@
         <h1>Agora Activity</h1>
         <span id="conn" class="conn">connecting…</span>
         <span class="stats" id="stats"></span>
+        <button class="toolbar-btn" id="sign-in-btn" hidden>sign in</button>
         <button class="toolbar-btn" id="clear-btn" title="Clear local view (server buffer is unaffected)">clear</button>
       </div>
       <div class="filters">
@@ -290,7 +291,9 @@
       </div>
     </main>
 
-    <script>
+    <script type="module">
+      import { createStreamAuth, SignInRequired } from "/static/auth.js";
+
       const TYPE_GROUPS = {
         exec:  ["code_executed", "code_failed"],
         job:   ["job_started", "job_finished", "batch_cancelled"],
@@ -836,21 +839,41 @@
       renderTypeChips();
       renderServerChips();
 
-      // Acquire stream token (sets HttpOnly cookie), then connect.
-      async function acquireStreamToken() {
-        const resp = await fetch("/stream-token", { method: "POST" });
-        if (!resp.ok) {
-          console.warn("stream-token fetch failed:", resp.status);
-          return false;
+      let streamAuth;
+      const signInButton = document.getElementById("sign-in-btn");
+      signInButton.onclick = async () => {
+        try {
+          await streamAuth.signIn();
+        } catch (err) {
+          setConn("down", "sign-in failed");
+          console.error("sign-in failed", err);
         }
-        return true;
+      };
+
+      async function acquireStreamToken() {
+        if (!streamAuth) streamAuth = await createStreamAuth();
+        let resp = await fetch("/stream-token", { method: "POST", headers: await streamAuth.headers() });
+        if (resp.status === 401) {
+          resp = await fetch("/stream-token", { method: "POST", headers: await streamAuth.headers(true) });
+        }
+        if (!resp.ok) {
+          throw new Error(`Stream authorization failed (${resp.status})`);
+        }
+        signInButton.hidden = true;
       }
 
       async function connect() {
-        const hasToken = await acquireStreamToken();
-        if (!hasToken) {
-          setConn("down", "auth failed — retrying");
-          setTimeout(connect, 5000);
+        try {
+          await acquireStreamToken();
+        } catch (err) {
+          console.error("stream authentication failed", err);
+          if (err instanceof SignInRequired) {
+            setConn("down", err.message);
+            signInButton.hidden = false;
+          } else {
+            setConn("down", "auth failed - retrying");
+            setTimeout(connect, 5000);
+          }
           return;
         }
 

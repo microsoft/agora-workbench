@@ -53,6 +53,10 @@ TEMPLATE_SETS = {
         "activity_ui/models.py",
         "activity_ui/server.py",
         "activity_ui/static/index.html",
+        "activity_ui/static/auth.js",
+        "activity_ui/static/auth-redirect.js",
+        "activity_ui/static/auth-redirect.html",
+        "activity_ui/static/auth-LICENSE.txt",
         "activity_ui/README.md",
     ],
 }

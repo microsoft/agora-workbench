@@ -130,8 +130,11 @@ These are intentional:
 - **No persistence** — the buffer is in-memory (200 events by default, configurable via `ACTIVITY_UI_BUFFER`). Restarting the UI clears history.
 - **Local compose disables auth** — the provided compose file binds to
   `127.0.0.1:8030` and sets `ACTIVITY_UI_AUTH_DISABLED=true`. Remote
-  deployments must enable Entra ID authentication or place an authenticating
-  proxy in front; events contain raw agent code and stdout.
+  deployments must configure `ENTRA_TENANT_ID` and `ACTIVITY_UI_CLIENT_ID`, a SPA
+  redirect URI `https://<ui-host>/auth/redirect`, and the delegated `Activity.Read`
+  scope. Browser MSAL sign-in supplies a bearer token that the app validates
+  before issuing its stream cookie; proxy identity headers are not trusted.
+  Readers see the shared feed, including raw agent code and stdout.
 - **No intra-call streaming** — events fire at MCP tool-call boundaries, not while code is running. A long `execute_code` shows nothing until it completes.
 - **No events for poll/housekeeping tools** — `check_job`, `check_batch`, `list_sessions`, `get_session_info` don't publish events. Only lifecycle transitions appear. (Note: `job_finished` events are emitted automatically when a background or promoted job reaches a terminal state — they are not triggered by `check_job` polling.)
 

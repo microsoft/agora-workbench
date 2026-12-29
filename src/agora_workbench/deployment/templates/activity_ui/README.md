@@ -17,3 +17,16 @@ docker compose -f activity_ui/docker-compose.yml down
 
 MCP servers publish to the UI by setting `ACTIVITY_UI_URL=http://activity-ui:8030` and joining the external
 `agora-activity` Docker network.
+
+Local compose explicitly disables authentication and binds only to loopback.
+For remote deployments, use HTTPS and set `ENTRA_TENANT_ID` and
+`ACTIVITY_UI_CLIENT_ID` without `ACTIVITY_UI_AUTH_DISABLED`. Configure the Entra
+app with a **SPA** redirect URI `https://<ui-host>/auth/redirect`, the delegated
+`api://<client-id>/Activity.Read` scope, and v2 access tokens. The Azure registration
+setup script configures these settings. The browser uses the bundled MSAL sign-in
+flow; the app validates bearer tokens before issuing its short-lived stream
+cookie. Do not enable EasyAuth interception or trust identity headers.
+
+Publisher identities separately require the `ActivityEventWriter` application
+role. Every authorized reader can see the shared feed, including code and stdout;
+grant `Activity.Read` only to intended viewers.

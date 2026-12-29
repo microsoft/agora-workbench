@@ -4,13 +4,13 @@
 #
 # Creates (idempotently):
 #   - MCP Servers app registration (token audience for client validation)
-#   - Activity UI app registration (EasyAuth + service-to-service audience)
-#   - Federated credential on Activity UI app (secretless EasyAuth via managed identity)
+#   - Activity UI app registration (browser SPA + service-to-service audience)
+#   - Delegated Activity.Read scope for authenticated browser readers
 #   - App role on Activity UI for managed identity (service-to-service auth)
 #   - App role assignment granting the managed identity access to the Activity UI
 #
 # No secrets are created or required — the entire auth chain is credential-based
-# using managed identity and workload identity federation.
+# using managed identity and browser authorization-code/PKCE sign-in.
 #
 # After running, copy the printed values into deployment/.env.server.
 #
@@ -59,7 +59,7 @@ Optional:
   --service-management-reference ID  Service Tree ID (required on Microsoft tenant)
   --mcp-app-name        NAME    Display name for MCP app registration (default: "Agora MCP Servers")
   --activity-ui-name    NAME    Display name for Activity UI app registration (default: "Agora Activity UI")
-  --activity-ui-fqdn    FQDN    Activity UI hostname (sets redirect URI for EasyAuth callback)
+  --activity-ui-fqdn    FQDN    Activity UI hostname (sets SPA redirect URI for browser sign-in)
   -h, --help                    Show this help message
 EOF
     exit 0
@@ -176,18 +176,10 @@ UI_APP_ID=$(find_app_by_uri "$UI_IDENTIFIER_URI")
 if [[ -n "$UI_APP_ID" ]]; then
     echo "   Found existing: $UI_APP_ID"
 else
-    # Set redirect URI if FQDN is known, otherwise use placeholder
-    if [[ -n "$ACTIVITY_UI_FQDN" ]]; then
-        REDIRECT_URI="https://${ACTIVITY_UI_FQDN}/.auth/login/aad/callback"
-    else
-        REDIRECT_URI="https://localhost/.auth/login/aad/callback"
-    fi
-
     echo "   Creating app registration '$ACTIVITY_UI_APP_NAME'..."
     UI_APP_ID=$(az ad app create \
         --display-name "$ACTIVITY_UI_APP_NAME" \
         --sign-in-audience AzureADMyOrg \
-        --web-redirect-uris "$REDIRECT_URI" \
         ${SERVICE_MGMT_REF:+--service-management-reference "$SERVICE_MGMT_REF"} \
         --query appId -o tsv)
     echo "   Created: $UI_APP_ID"
@@ -202,23 +194,38 @@ az ad app update --id "$UI_APP_ID" \
     --identifier-uris "api://$UI_APP_ID" "$UI_IDENTIFIER_URI" \
     --output none
 
-# Update redirect URI if FQDN provided (appends to existing URIs)
-if [[ -n "$ACTIVITY_UI_FQDN" ]]; then
-    NEW_URI="https://${ACTIVITY_UI_FQDN}/.auth/login/aad/callback"
-    EXISTING_URIS=$(az ad app show --id "$UI_APP_ID" \
-        --query "web.redirectUris" -o tsv 2>/dev/null || true)
-    if echo "$EXISTING_URIS" | grep -qF "$NEW_URI"; then
-        echo "   Redirect URI already configured."
-    else
-        # Collect existing + new into a space-separated list
-        ALL_URIS=$(echo "$EXISTING_URIS" | tr '\n' ' ')
-        ALL_URIS="${ALL_URIS}${NEW_URI}"
-        echo "   Adding redirect URI for FQDN: $ACTIVITY_UI_FQDN"
-        az ad app update --id "$UI_APP_ID" \
-            --web-redirect-uris $ALL_URIS \
-            --output none
-    fi
-fi
+# Preserve existing API scopes and SPA redirects when configuring browser auth.
+UI_OBJECT_ID=$(az ad app show --id "$UI_APP_ID" --query id -o tsv)
+UI_BROWSER_CONFIG=$(az rest --method GET \
+    --uri "https://graph.microsoft.com/v1.0/applications/${UI_OBJECT_ID}?\$select=api,spa")
+READER_SCOPE_ID=$(generate_uuid "Activity.Read-${UI_APP_ID}")
+REDIRECT_URI="https://${ACTIVITY_UI_FQDN:-localhost}/auth/redirect"
+UI_BROWSER_PATCH=$(python3 -c '
+import json, sys
+config = json.loads(sys.argv[1])
+api = config.get("api") or {}
+scopes = api.get("oauth2PermissionScopes") or []
+if not any(scope.get("value") == "Activity.Read" for scope in scopes):
+    scopes.append({
+        "id": sys.argv[2], "value": "Activity.Read", "type": "User", "isEnabled": True,
+        "adminConsentDisplayName": "Read Activity UI events",
+        "adminConsentDescription": "Read all events in the shared Activity UI feed.",
+        "userConsentDisplayName": "Read Activity UI events",
+        "userConsentDescription": "Read all events in the shared Activity UI feed.",
+    })
+api["oauth2PermissionScopes"] = scopes
+api["requestedAccessTokenVersion"] = 2
+spa = config.get("spa") or {}
+redirects = spa.get("redirectUris") or []
+if sys.argv[3] not in redirects:
+    redirects.append(sys.argv[3])
+spa["redirectUris"] = redirects
+print(json.dumps({"api": api, "spa": spa}))
+' "$UI_BROWSER_CONFIG" "$READER_SCOPE_ID" "$REDIRECT_URI")
+az rest --method PATCH \
+    --uri "https://graph.microsoft.com/v1.0/applications/${UI_OBJECT_ID}" \
+    --headers "Content-Type=application/json" \
+    --body "$UI_BROWSER_PATCH" --output none
 
 echo "   Done."
 echo ""
@@ -282,29 +289,6 @@ else
 fi
 echo ""
 
-# ── 6. Add federated credential for EasyAuth (secretless browser login) ──────
-# This allows ACA EasyAuth to authenticate as the app registration using the
-# managed identity — no client secret needed for the OAuth code exchange.
-
-echo ">> Configuring federated credential for EasyAuth..."
-EXISTING_FED_CRED=$(az ad app federated-credential list --id "$UI_APP_ID" \
-    --query "[?name=='aca-easyauth'].name" -o tsv 2>/dev/null || true)
-
-if [[ -n "$EXISTING_FED_CRED" ]]; then
-    echo "   Federated credential 'aca-easyauth' already exists."
-else
-    echo "   Adding federated credential (managed identity → EasyAuth)..."
-    az ad app federated-credential create --id "$UI_APP_ID" \
-        --parameters "{
-            \"name\": \"aca-easyauth\",
-            \"issuer\": \"https://login.microsoftonline.com/${TENANT_ID}/v2.0\",
-            \"subject\": \"${MI_CLIENT_ID}\",
-            \"audiences\": [\"api://AzureADTokenExchange\"]
-        }" --output none
-    echo "   Done."
-fi
-echo ""
-
 # ── Summary ──────────────────────────────────────────────────────────────────
 
 echo "============================================================"
@@ -316,7 +300,7 @@ echo "   # MCP Server auth (token validation)"
 echo "   ENTRA_CLIENT_ID=$MCP_APP_ID"
 echo "   ENTRA_TENANT_ID=$TENANT_ID"
 echo ""
-echo "   # Activity UI (deploy.sh uses this for EasyAuth + redirect URI)"
+echo "   # Activity UI (browser sign-in + API validation)"
 echo "   ACTIVITY_UI_CLIENT_ID=$UI_APP_ID"
 echo ""
 echo "   # Activity UI (MCP servers use this to acquire tokens for event publishing)"
