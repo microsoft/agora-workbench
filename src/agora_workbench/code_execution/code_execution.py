@@ -558,13 +558,22 @@ def _resolve_call_names(
 
 
 def _stdlib_regex_compile_call_ids(tree: ast.Module, module_aliases: dict[str, set[str]]) -> set[int]:
-    """Recognize conventional re.compile calls without conflicting same-cell bindings.
+    """Recognize regex compilation after a same-cell, module-body import.
 
-    Like implicit filesystem module names, ``re`` may have been imported in a prior cell.
+    Persistent bindings cannot establish provenance for this exception.
     Only the unchanged default metaprogramming policy uses this narrow exception.
     """
+    regex_imports: dict[str, tuple[int, int]] = {}
+    for statement in tree.body:
+        if isinstance(statement, ast.Import):
+            for alias in statement.names:
+                name = alias.asname or alias.name
+                if alias.name == "re" and module_aliases.get(name) == {"re"}:
+                    regex_imports.setdefault(name, (statement.lineno, statement.col_offset))
+    if not regex_imports:
+        return set()
     nodes = list(ast.walk(tree))
-    regex_names = {"re"} | {name for name, sources in module_aliases.items() if sources == {"re"}}
+    regex_names = set(regex_imports)
     for node in nodes:
         if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
             regex_names.discard(node.id)
@@ -597,6 +606,7 @@ def _stdlib_regex_compile_call_ids(tree: ast.Module, module_aliases: dict[str, s
         and node.func.attr == "compile"
         and isinstance(node.func.value, ast.Name)
         and node.func.value.id in regex_names
+        and regex_imports[node.func.value.id] < (node.lineno, node.col_offset)
     }
 
 
@@ -922,6 +932,22 @@ def _build_taint_set(tree: ast.AST, module_aliases: dict[str, set[str]]) -> dict
 
 def _rhs_source_parts(node: ast.expr) -> list[ast.expr]:
     """Distribute source unions through member/constructor lookups into small work items."""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        pending: list[ast.expr] = [node]
+        parts = []
+        while pending:
+            operand = pending.pop()
+            if isinstance(operand, ast.BinOp) and isinstance(operand.op, ast.Div):
+                pending.extend((operand.right, operand.left))
+            else:
+                parts.extend(_rhs_source_parts(operand))
+        # Normalize each operand to a Path result without rebuilding the division chain.
+        return [
+            part
+            if isinstance(part, ast.BinOp) and isinstance(part.op, ast.Div)
+            else ast.BinOp(left=part, op=ast.Div(), right=ast.Constant(value=""))
+            for part in parts
+        ]
     if isinstance(node, (ast.Tuple, ast.List)):
         return [part for item in node.elts for part in _rhs_source_parts(item)]
     if isinstance(node, ast.BoolOp):

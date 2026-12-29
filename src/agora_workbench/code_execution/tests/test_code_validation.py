@@ -43,9 +43,25 @@ class TestBasicValidation:
         assert ok is True
         assert msg is None
 
-    def test_prior_cell_regex_compilation_allowed(self, server):
-        assert server.validate_code("import re") == (True, None)
-        assert server.validate_code("re.compile('example')") == (True, None)
+    @pytest.mark.parametrize("prior_cell", ["import re", "re = provider"])
+    def test_prior_cell_regex_binding_does_not_establish_exemption(self, server, prior_cell):
+        assert server.validate_code(prior_cell) == (True, None)
+        ok, message = server.validate_code("re.compile('example')")
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "re.compile('example')\nimport re",
+            "if enabled:\n    import re\nre.compile('example')",
+            "def load_regex():\n    import re\nre.compile('example')",
+        ],
+    )
+    def test_regex_exception_requires_preceding_unconditional_import(self, server, code):
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
 
     @pytest.mark.parametrize(
         "code", ["import re\nre.compile('example')", "import re as regex\nregex.compile('example')"]
@@ -786,20 +802,25 @@ collect({'cost': 1})
         assert server.validate_code(code) == (True, None)
 
     @pytest.mark.parametrize(
-        ("expression", "source", "method"),
+        ("expression", "source", "method", "separator"),
         [
-            ("{}", "os", "listdir"),
-            ("({} if enabled else [])", "os", "listdir"),
-            ("({} or [])", "os", "listdir"),
-            ("(*{},)", "os", "listdir"),
-            ("(saved := {})", "os", "listdir"),
-            ("{}.path", "os", "listdir"),
-            ("{}()", "Path", "iterdir"),
+            ("{}", "os", "listdir", ","),
+            ("({} if enabled else [])", "os", "listdir", ","),
+            ("({} or [])", "os", "listdir", ","),
+            ("(*{},)", "os", "listdir", ","),
+            ("(saved := {})", "os", "listdir", ","),
+            ("{}.path", "os", "listdir", ","),
+            ("{}()", "Path", "iterdir", ","),
+            ("{}", "Path('tmp')", "iterdir", " / "),
+            ("({}).joinpath('child')", "Path('tmp')", "iterdir", " / "),
         ],
     )
-    def test_aggregate_alias_propagation_work_is_bounded(self, server, monkeypatch, expression, source, method):
+    def test_aggregate_alias_propagation_work_is_bounded(
+        self, server, monkeypatch, expression, source, method, separator
+    ):
         length = 128
-        aggregate = "(" + ",".join(f"a{i}" for i in range(length)) + ",)"
+        names = [f"a{i}" for i in range(length)]
+        aggregate = "(" + ",".join(names) + ",)" if separator == "," else separator.join(names)
         code = (
             f"items = {expression.format(aggregate)}\n"
             + "\n".join(f"a{i} = a{i - 1}" for i in range(length - 1, 0, -1))
@@ -1185,7 +1206,7 @@ class TestSubclassCustomisation:
     @pytest.mark.parametrize("policy", ["_BLOCKED_FS_CALLS", "_BLOCKED_DANGEROUS_CALLS"])
     def test_regex_exception_does_not_override_explicit_prohibition(self, server, policy):
         setattr(server, policy, getattr(server, policy) | {"compile"})
-        ok, message = server.validate_code("re.compile('example')")
+        ok, message = server.validate_code("import re\nre.compile('example')")
         assert ok is False
         assert "not allowed" in message.lower()
 
