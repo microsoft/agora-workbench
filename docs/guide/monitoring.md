@@ -125,6 +125,15 @@ Refresh the browser — the event appears in a session block.
 
 ## Design choices
 
+For remote browser access, stream-token issuance requires
+`ACTIVITY_UI_TRUST_PROXY_IDENTITY=true`. Enable it only behind an authenticating
+proxy that authorizes readers on `POST /stream-token`, strips client-supplied
+`X-MS-CLIENT-PRINCIPAL-ID` headers, and supplies the verified identity instead.
+Block direct access to the backend. The setting is disabled by default and is
+not a substitute for proxy authentication; existing proxy deployments must opt
+in explicitly. Bearer-token validation on `POST /events` alone does not provide
+browser authentication.
+
 These are intentional:
 
 - **No persistence** — the buffer is in-memory (200 events by default, configurable via `ACTIVITY_UI_BUFFER`). Restarting the UI clears history.

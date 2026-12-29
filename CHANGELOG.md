@@ -15,6 +15,39 @@ changes that require action from existing users. Each entry there states who is 
 - Local asset references use type-appropriate fetchers and configured access
   rules while preserving catalog-backed loading and provisioning workflows
   ([#443](https://github.com/microsoft/agora-workbench/pull/443)).
+- Code validation now handles supported Python workflows more consistently,
+  with bounded provenance tracking and clearer execution trust documentation
+  ([#440](https://github.com/microsoft/agora-workbench/pull/440)).
+- Object-transfer request handling consistently enforces server-to-server use
+  while preserving supported transfer clients
+  ([#445](https://github.com/microsoft/agora-workbench/pull/445)).
+
+### Changed
+
+- Documentation deployment separates preparation from publication, including
+  reusable-workflow handoffs, while preserving version history, aliases, and
+  default-page behavior
+  ([#444](https://github.com/microsoft/agora-workbench/pull/444)).
+
+### Breaking
+
+- Authenticated-proxy Activity UI deployments must explicitly set
+  `ACTIVITY_UI_TRUST_PROXY_IDENTITY=true` to use proxy-provided identities
+  ([#437](https://github.com/microsoft/agora-workbench/pull/437)).
+- Batch Python-object export and collection now require explicit server opt-in;
+  data-only batch summaries remain available
+  ([#438](https://github.com/microsoft/agora-workbench/pull/438)).
+- Development-mode deployments must explicitly enable object receipt;
+  authenticated, owner-only object transfers remain supported
+  ([#439](https://github.com/microsoft/agora-workbench/pull/439)).
+- Server-to-server object transfers now require protocol v2; unversioned v1
+  requests are no longer accepted. Upgrade older sending servers before
+  receivers, and migrate custom senders to the current `ServerPublisher`, which
+  already supplies the required headers and streaming body. Current peer
+  configurations do not require changes. This change belongs in the next minor
+  release, not a backward-compatible patch release
+  ([#450](https://github.com/microsoft/agora-workbench/pull/450)).
+
 
 ## [0.4.5] - 2026-11-10
 

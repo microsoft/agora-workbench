@@ -157,12 +157,16 @@ catalog layer owns cleanup of a failed conditional create.
 The peer `ServerPublisher.publish()` copies the serialized object into an
 immutable bounded snapshot, validates size/quota/checksum/cancellation, and
 streams its base64 JSON body with backpressure under the remaining timeout.
-It marks that backward-compatible JSON body as protocol version 2 so updated
-receivers incrementally decode it directly to a bounded temporary file; older
-receivers can continue parsing the same JSON envelope through the legacy path.
-Updated receivers also incrementally parse absent-version legacy v1 envelopes,
-enforcing declared and observed encoded-body limits before bounded base64
-decoding; they never materialize the full JSON request body.
+Peer receivers require `X-Agora-Object-Transfer-Version: 2` and a valid
+`X-Agora-Object-Transfer-Info` header containing the transfer metadata, decoded
+size, and checksum. They incrementally decode the compact JSON/base64 body
+directly to a bounded temporary file without materializing the full request body.
+Unversioned legacy v1 requests are no longer supported and return HTTP 400 before
+the body is consumed. Upgrade older sending servers before upgrading receivers;
+custom senders should use the current `ServerPublisher` rather than merely
+adding a version header to a legacy request. The current publisher already sends
+v2, including both headers and the required body framing, so existing current-version
+peer configurations need no changes.
 The peer protocol does not expose a durable storage locator or conditional
 creation result, so `publish_with_result()` still raises
 `UnsupportedOperationError` rather than claiming that detailed capability.

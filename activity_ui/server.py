@@ -103,23 +103,22 @@ def create_app() -> FastAPI:
     async def issue_stream_token(request: Request) -> Response:
         """Mint a short-lived stream token for browser SSE access.
 
-        In production (EasyAuth/proxy), this endpoint is NOT in excludedPaths,
-        so the browser must be logged in via EasyAuth and the identity header
-        ``X-MS-CLIENT-PRINCIPAL-ID`` is set by the proxy.
+        With ACTIVITY_UI_TRUST_PROXY_IDENTITY=true, an authenticating proxy must
+        protect this endpoint, replace client-supplied identity headers, and set
+        ``X-MS-CLIENT-PRINCIPAL-ID``. Direct backend access must be blocked.
 
         In local development, when ``NoOpTokenValidator`` is active, anonymous
-        stream tokens are issued without requiring EasyAuth.
+        stream tokens are issued without requiring a proxy.
 
         The token is set as an HttpOnly cookie.
         """
-        # Trust this header only behind EasyAuth or a proxy that strips
-        # client-supplied identity headers.
-        subject = request.headers.get("X-MS-CLIENT-PRINCIPAL-ID")
-        if not subject:
-            # In local dev (NoOp mode), allow anonymous stream tokens
-            if isinstance(_get_validator(), NoOpTokenValidator):
-                subject = "anonymous"
-            else:
+        if isinstance(_get_validator(), NoOpTokenValidator):
+            subject = "anonymous"
+        else:
+            if os.getenv("ACTIVITY_UI_TRUST_PROXY_IDENTITY", "").lower() != "true":
+                raise HTTPException(status_code=401, detail="Trusted proxy identity is not enabled")
+            subject = request.headers.get("X-MS-CLIENT-PRINCIPAL-ID", "").strip()
+            if not subject:
                 raise HTTPException(status_code=401, detail="Missing identity header")
         token = mint_stream_token(subject)
         response = Response(content='{"status":"ok"}', media_type="application/json")

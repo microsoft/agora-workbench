@@ -97,6 +97,12 @@ is the correct default in all environments.
 - Avoiding token-heavy serialization of large data in chat context.
 - Multi-domain workflows where one server produces input for another.
 
+Object reconstruction is trusted code execution in the receiving kernel, not
+a data-only import constrained by submitted-code validation. Only transfer
+objects from trusted producers. Receivers require validating authentication and
+matching session ownership; no-op/open auth needs an operator-only development
+acknowledgement. Agents cannot enable it through tool arguments or metadata.
+
 ## Publishing Artifacts
 
 To produce downloadable files for the user:
