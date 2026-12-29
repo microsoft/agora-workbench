@@ -203,6 +203,32 @@ class TestDynamicCallableValidation:
         assert ok is False
         assert "not allowed" in message.lower()
 
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import os\nlookup = {'lookup': vars(os).get}.get('lookup')\nlookup('system')('example')",
+            "import os\nhandlers = {'lookup': vars(os).get}\nfetch = handlers.get\nlookup = fetch('lookup')\nlookup('system')('example')",
+            "import os\nlookup = {'lookup': vars(os).__getitem__}.__getitem__('lookup')\nlookup('system')('example')",
+            "import os\nlookup = [vars(os).get].__getitem__(0)\nlookup('system')('example')",
+            "import os\nwrapper = {'level': {'lookup': vars(os).get}}\nlookup = wrapper.get('level').get('lookup')\nlookup('system')('example')",
+            "import os\nlookup = {'lookup': vars(os).get}.get('lookup')\nlookup('__missing__', os.system)('example')",
+        ],
+    )
+    def test_stored_namespace_accessors_retain_lookup_boundaries(self, server, code):
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import os\nlookup = {'lookup': vars(os).get}.get('lookup')\nlookup('getenv')('HOME')",
+            "import os\nlookup = {'lookup': vars(os).get}.get('lookup')\nlookup('__name__').replace('_', '-')",
+        ],
+    )
+    def test_stored_namespace_accessors_preserve_allowed_operations(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
     @pytest.mark.parametrize("name", ["system", "walk", "remove"])
     @pytest.mark.parametrize("wrapper", ["__call__", "__call__.__call__"])
     def test_wrapped_bare_calls_preserve_cross_cell_restrictions(self, server, name, wrapper):
@@ -368,7 +394,14 @@ class TestDynamicCallableValidation:
         assert ok is False
         assert "not allowed" in message.lower()
 
-    def test_self_referential_namespace_container_propagation_is_bounded(self, server, monkeypatch):
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import glob\nwrapper = vars(glob)\nwrapper = [wrapper]\nwrapper[0]['os'].system('example')",
+            "import os\nwrapper = vars(os)\nwrapper = [wrapper.get]\nwrapper[0]('system')('example')",
+        ],
+    )
+    def test_self_referential_namespace_container_propagation_is_bounded(self, server, monkeypatch, code):
         resolve = code_execution._resolve_rhs_sources
         resolutions = 0
 
@@ -379,7 +412,6 @@ class TestDynamicCallableValidation:
             return resolve(node, tainted)
 
         monkeypatch.setattr(code_execution, "_resolve_rhs_sources", bounded_resolve)
-        code = "import glob\nwrapper = vars(glob)\nwrapper = [wrapper]\nwrapper[0]['os'].system('example')"
         ok, message = server.validate_code(code)
         assert ok is False
         assert "not allowed" in message.lower()

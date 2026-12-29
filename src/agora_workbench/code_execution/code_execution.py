@@ -1022,10 +1022,10 @@ def _resolve_lookup_sources(sources: set[str], key: ast.AST) -> set[str]:
 
 
 def _container_sources(sources: set[str]) -> set[str]:
-    """Keep namespace nesting bounded, using wildcard provenance beyond the depth limit."""
+    """Keep namespace and accessor nesting bounded with conservative wildcard provenance."""
     result = set()
     for source in sources:
-        if source.endswith(".__dict__") or source.endswith("[]"):
+        if source.endswith((".__dict__", ".__lookup__", "[]")):
             if source.count("[]") >= _MAX_NAMESPACE_CONTAINER_DEPTH:
                 result.update(_namespace_wildcard_sources({source.split(".")[0]}))
                 continue
