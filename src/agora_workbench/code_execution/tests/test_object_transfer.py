@@ -615,7 +615,13 @@ def browser_guard_receive_case(request, tmp_path):
     from agora_workbench.code_execution.server import CodeExecutionServer
 
     server = CodeExecutionServer(
-        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
+        server_config=ServerConfig(
+            name="test",
+            type="uv",
+            description="Test",
+            dependency_file="# Test",
+            allow_unauthenticated_object_transfer=True,
+        ),
         auth_config=create_noop_auth_config(),
         working_dir=tmp_path,
     )
