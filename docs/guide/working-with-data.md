@@ -107,7 +107,10 @@ data = pd.read_parquet("<blob>abc123</blob>")
 ### Local asset access
 
 `<local>path</local>` references accept filesystem paths and `file://` URIs,
-not remote storage URLs. A default `DataLakeDataManager` permits local reads
+not remote storage URLs. A colon in a relative filename does not make it a URI;
+non-local fetcher locators use an explicit `scheme://` prefix. Discovery and
+resolution use this same distinction when applying local-path policies.
+A default `DataLakeDataManager` permits local reads
 only inside its own private cache. To expose additional directories, configure
 them on the server's per-session data-manager factory:
 

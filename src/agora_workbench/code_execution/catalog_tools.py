@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from typing import Any, Optional, TYPE_CHECKING
-from urllib.parse import urlsplit
 
 from fastmcp import Context
 
@@ -17,12 +16,13 @@ if TYPE_CHECKING:
 from . import agent_guidance
 from .data_access.catalog import CatalogConfig, CatalogDB
 from .data_access.catalog.embeddings import EmbeddingProvider
+from .data_access.fetchers import LocalFileFetcher
 
 LOGGER = logging.getLogger(__name__)
 
 
 def _legacy_load_path(artifact_id: str, storage_uri: str) -> str:
-    if urlsplit(storage_uri).scheme in {"", "file"}:
+    if LocalFileFetcher.is_local_reference(storage_uri):
         return f"<local>{storage_uri}</local>"
     return f"<blob>{artifact_id}</blob>"
 

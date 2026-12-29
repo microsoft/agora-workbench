@@ -12,6 +12,7 @@ Authentication:
 
 import logging
 import os
+import re
 import stat
 import asyncio
 import ipaddress
@@ -566,6 +567,11 @@ class LocalFileFetcher(AssetFetcher):
             or qualified_name.startswith("file://")
         )
 
+    @staticmethod
+    def is_local_reference(qualified_name: str) -> bool:
+        """Treat filenames as local unless they carry an explicit scheme:// prefix."""
+        return qualified_name.startswith("file://") or re.match(r"[A-Za-z][A-Za-z0-9+.-]*://", qualified_name) is None
+
     async def fetch(self, qualified_name: str) -> bytes:
         """
         Read a local file into memory.
@@ -721,7 +727,7 @@ class LocalFileFetcher(AssetFetcher):
         return self._validate_reference(qualified_name, allow_reserved=False)
 
     def _validate_reference(self, qualified_name: str, *, allow_reserved: bool) -> Path:
-        if "://" in qualified_name and not qualified_name.startswith("file://"):
+        if not self.is_local_reference(qualified_name):
             raise InvalidRequestError(
                 "Local asset references must be filesystem paths or file:// URIs.",
                 operation="download",

@@ -108,13 +108,20 @@ class TestGetArtifact:
 
 
 @pytest.mark.parametrize("tool_name", ["search_data", "get_artifact"])
-@pytest.mark.parametrize("scheme", ["local", "file", "az", "abfss", "https"])
-async def test_legacy_discovery_load_path_resolves_through_catalog(tools, ctx, tmp_path, tool_name, scheme):
-    source = tmp_path / "roundtrip.csv"
+@pytest.mark.parametrize("scheme", ["local", "file", "colon", "prefixed-colon", "az", "abfss", "https"])
+async def test_legacy_discovery_load_path_resolves_through_catalog(
+    tools, ctx, tmp_path, monkeypatch, tool_name, scheme
+):
+    filename = "catalog-v1:local-file" if "colon" in scheme else "roundtrip.csv"
+    source = tmp_path / filename
     source.write_bytes(b"payload")
+    monkeypatch.chdir(tmp_path)
+    local = scheme in {"local", "file", "colon", "prefixed-colon"}
     storage_uri = {
         "local": str(source),
         "file": source.as_uri(),
+        "colon": filename,
+        "prefixed-colon": f"./{filename}",
         "az": "az://account/container/roundtrip.csv",
         "abfss": "abfss://container@account.dfs.core.windows.net/roundtrip.csv",
         "https": "https://account.blob.core.windows.net/container/roundtrip.csv",
@@ -122,9 +129,9 @@ async def test_legacy_discovery_load_path_resolves_through_catalog(tools, ctx, t
     ctx.db.upsert_artifact(
         artifact_id="roundtrip",
         source_id="roundtrip-source",
-        name="roundtrip.csv",
+        name=filename,
         storage_uri=storage_uri,
-        source_type="local" if scheme in {"local", "file"} else "blob",
+        source_type="local" if local else "blob",
         indexed_at="2026-01-01T00:00:00Z",
         embedding=[1.0, 0.0, 0.0, 0.0],
     )
@@ -133,7 +140,6 @@ async def test_legacy_discovery_load_path_resolves_through_catalog(tools, ctx, t
         hit = next(hit for hit in hits if hit["id"] == "roundtrip")
     else:
         hit = await tools[tool_name]("roundtrip")
-    local = scheme in {"local", "file"}
     assert hit["load_path"] == (f"<local>{storage_uri}</local>" if local else "<blob>roundtrip</blob>")
 
     fetched = []

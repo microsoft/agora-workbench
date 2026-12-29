@@ -20,7 +20,7 @@ from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, BinaryIO, TYPE_CHECKING
-from urllib.parse import urlparse, urlsplit
+from urllib.parse import urlparse
 
 from agora_workbench.data_lake import ResourceOwnership
 from agora_workbench.data_lake.errors import (
@@ -609,7 +609,7 @@ class DataLakeDataManager:
         Returns:
             Number of bytes written
         """
-        if urlsplit(qualified_name).scheme in {"", "file"} and not (
+        if LocalFileFetcher.is_local_reference(qualified_name) and not (
             trusted_catalog_reference and self._catalog_resolved_local_paths
         ):
             self._local_fetcher._validate_reference(qualified_name, allow_reserved=trusted_catalog_reference)

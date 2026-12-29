@@ -318,13 +318,20 @@ class TestLocalAssetPolicy:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("root_policy", ["omitted", "empty", "allowed"])
     @pytest.mark.parametrize("fetcher_kind", ["local", "custom"])
-    @pytest.mark.parametrize("locator_kind", ["absolute", "file-uri", "relative"])
+    @pytest.mark.parametrize("locator_kind", ["absolute", "file-uri", "relative", "colon", "prefixed-colon"])
     async def test_catalog_local_policy_precedes_extra_fetchers(
         self, tmp_path, monkeypatch, root_policy, fetcher_kind, locator_kind
     ):
-        source = tmp_path / "catalog.csv"
+        filename = "catalog-v1:local-file" if "colon" in locator_kind else "catalog.csv"
+        source = tmp_path / filename
         source.write_bytes(b"catalog")
-        locator = {"absolute": str(source), "file-uri": source.as_uri(), "relative": "catalog.csv"}[locator_kind]
+        locator = {
+            "absolute": str(source),
+            "file-uri": source.as_uri(),
+            "relative": filename,
+            "colon": filename,
+            "prefixed-colon": f"./{filename}",
+        }[locator_kind]
         monkeypatch.chdir(tmp_path)
         fetcher = (
             LocalFileFetcher(allowed_roots=[str(tmp_path)]) if fetcher_kind == "local" else RecordingFetcher(b"custom")
@@ -342,6 +349,20 @@ class TestLocalAssetPolicy:
                     cached = await manager.get_cache_path("<blob>catalog-v1:opaque</blob>")
                     assert cached.read_bytes() == (b"catalog" if fetcher_kind == "local" else b"custom")
                     can_handle.assert_called_once_with(locator)
+        finally:
+            await manager.aclose()
+
+    @pytest.mark.asyncio
+    async def test_custom_uri_locator_retains_fetcher_dispatch_with_empty_roots(self):
+        locator = "custom://catalog.csv"
+        fetcher = RecordingFetcher(b"custom")
+        manager = DataLakeDataManager(allowed_local_roots=[], extra_fetchers=[fetcher])
+        manager.bind_catalog_resolver(_StubResolver({"catalog-v1:opaque": locator}))
+        try:
+            with patch.object(fetcher, "can_handle", return_value=True) as can_handle:
+                cached = await manager.get_cache_path("<blob>catalog-v1:opaque</blob>")
+                assert cached.read_bytes() == b"custom"
+                can_handle.assert_called_once_with(locator)
         finally:
             await manager.aclose()
 
