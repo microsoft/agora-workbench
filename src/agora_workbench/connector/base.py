@@ -410,6 +410,8 @@ class ConnectorServer(BaseMCPServer):
                 Field(
                     description=(
                         "Optional top-level variable to snapshot with dill as each successful child finishes. "
+                        "Requires the upstream operator's trusted-code opt-in allow_unsafe_batch_exports=True; "
+                        "disabled by default because reconstruction can execute unvalidated code. "
                         "Use result_variable for small summaries and export_variable for objects to collect later. "
                         "Convert live handles to portable data inside code; children cannot run repair code later. "
                         "Empty disables exports and preserves one-time terminal polling."
@@ -496,6 +498,8 @@ class ConnectorServer(BaseMCPServer):
                 "Child sessions cannot accept follow-up execution or nested batches. "
                 + (
                     "Declare export_variable at launch to stage a Python object snapshot per successful child. "
+                    "Requires the upstream operator's trusted-code opt-in allow_unsafe_batch_exports=True "
+                    "(disabled by default); dill reconstruction can execute unvalidated code. "
                     "Execution and export status are separate; convert live handles to portable data inside code. "
                     f"Read summaries with {check_name}, then call {collect_name} with selected input indices. "
                     "Export-enabled terminal polls close children but retain snapshots until expires_at. "
@@ -533,6 +537,8 @@ class ConnectorServer(BaseMCPServer):
                 name=collect_name,
                 description=(
                     f"Collect completed batch exports into the recorded parent on {upstream_name}. "
+                    "Requires the upstream operator's trusted-code opt-in allow_unsafe_batch_exports=True "
+                    "(disabled by default); dill reconstruction can execute unvalidated code. "
                     "import_as becomes a dictionary keyed by input_index. Omit indices to select all staged exports; "
                     "success discards unselected exports. Existing names fail unless overwrite=True. "
                     "Errors preserve snapshots until expires_at; parent_busy supplies check_job guidance. "

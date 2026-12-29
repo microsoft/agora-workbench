@@ -55,11 +55,15 @@ async def test_parallel_execute_exposes_template_contract(test_server):
     assert "empty string disables capture" in properties["result_variable"]["description"]
     assert properties["result_variable"]["default"] == "result"
     assert "snapshot" in properties["export_variable"]["description"]
+    assert "disabled by default" in properties["export_variable"]["description"]
+    assert "allow_unsafe_batch_exports" not in properties
     assert "Existing owned parent" in properties["execution_session_id"]["description"]
 
 
 async def test_batch_object_collection_round_trips_between_real_kernels(test_server, monkeypatch):
     import dill
+
+    monkeypatch.setattr(test_server.server_config, "allow_unsafe_batch_exports", True)
 
     def forbidden_server_deserialization(*_args, **_kwargs):
         pytest.fail("Object deserialization must happen in the destination kernel, not the server.")
@@ -108,7 +112,8 @@ async def test_batch_object_collection_round_trips_between_real_kernels(test_ser
         await test_server.session_manager.aclose_session(parent_id)
 
 
-async def test_batch_collection_can_retry_after_real_parent_background_job(test_server):
+async def test_batch_collection_can_retry_after_real_parent_background_job(test_server, monkeypatch):
+    monkeypatch.setattr(test_server.server_config, "allow_unsafe_batch_exports", True)
     parent_id = test_server.session_manager.create_session(
         data={}, user_identity=TOOL_USER_IDENTITY, user_token=TOOL_USER_TOKEN, token_claims=TOOL_TOKEN_CLAIMS
     )

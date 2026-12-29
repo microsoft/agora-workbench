@@ -277,7 +277,7 @@ class ServerConfig(BaseModel):
 
     **Execution** — code execution policy:
         max_timeout, default_timeout, output_truncation_threshold,
-        parallel_max_concurrency, kernel_network_mode
+        parallel_max_concurrency, allow_unsafe_batch_exports, kernel_network_mode
 
     **Features** — optional server capabilities:
         tool_search_backend, peer_registry, allow_unauthenticated_object_transfer
@@ -447,6 +447,16 @@ class ServerConfig(BaseModel):
             "Maximum number of parallel code executions allowed. "
             "0 means unlimited. When None, falls back to the "
             "PARALLEL_EXECUTE_MAX_CONCURRENCY env var (default: 0)."
+        ),
+    )
+    allow_unsafe_batch_exports: bool = Field(
+        default=False,
+        strict=True,
+        description=(
+            "Server-operator opt-in for trusted-code-only batch object export and collection. "
+            "dill serialization and reconstruction can execute code outside submitted-code validation, "
+            "including in the parent kernel. Disabled by default; untrusted workloads must use "
+            "result_variable summaries or portable data files instead. Not an agent-controlled option."
         ),
     )
     kernel_network_mode: Optional[Literal["inherit", "isolated", "seccomp"]] = Field(

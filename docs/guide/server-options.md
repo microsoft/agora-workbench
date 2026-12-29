@@ -240,6 +240,7 @@ outputs are kept, but in-memory kernel state is lost.
 | `default_timeout` | Default timeout (default: 300s) |
 | `output_truncation_threshold` | Max chars in stdout/stderr before truncation |
 | `parallel_max_concurrency` | Max parallel executions (0 = unlimited) |
+| `allow_unsafe_batch_exports` | Trusted-code-only operator opt-in for arbitrary-object batch export and collection (default: `False`). Serialization and reconstruction can execute code outside submitted-code validation, including in the parent kernel. |
 | `kernel_network_mode` | `"inherit"` (effective default), `"isolated"` (network namespace), or `"seccomp"` (post-start syscall filter). Restricted kernels cannot open IP network connections. When omitted with a custom `SessionManager`, its `SessionConfig` setting is preserved. |
 
 ### Isolating kernels from IP networks
