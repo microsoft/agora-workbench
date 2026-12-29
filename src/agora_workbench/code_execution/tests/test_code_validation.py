@@ -359,6 +359,7 @@ class TestBlockedFilesystemCalls:
             "Path('tmp').resolve()",
             "Path('tmp').with_suffix('.csv')",
             "Path('tmp').parents[0]",
+            "Path.from_uri('file:///tmp/example')",
         ],
     )
     @pytest.mark.parametrize("assigned", [False, True])
@@ -380,6 +381,7 @@ class TestBlockedFilesystemCalls:
             "p.rglob('*')",
             "Path('tmp').read_text().replace('a', 'b')",
             "data.joinpath('child').iterdir()",
+            "data.from_uri('file:///tmp/example').iterdir()",
         ],
     )
     def test_allowed_call_accepted(self, server, code):
@@ -599,6 +601,7 @@ collect({'cost': 1})
         [
             "from pathlib import Path\np = Path('/tmp')\nscan = p.rglob\nscan('*')",
             "from pathlib import Path\np = Path('/tmp')\nscan = p.iterdir\nscan()",
+            "from pathlib import Path\nfactory = Path.from_uri\np = factory('file:///tmp/example')\np.rglob('*')",
             "import glob\nscan = glob.glob\nscan('*')",
             "import os\nmove = os.replace\nmove('/tmp/a', '/tmp/b')",
             "import glob\nfrom pathlib import Path\np = Path('/tmp')\nscan = p.glob\nscan = glob.glob\nscan('*')",

@@ -116,6 +116,7 @@ _PATHLIB_PATH_RETURNING_CALLS: set[str] = {
     "absolute",
     "cwd",
     "expanduser",
+    "from_uri",
     "home",
     "joinpath",
     "readlink",
