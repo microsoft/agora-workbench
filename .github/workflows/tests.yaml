@@ -37,7 +37,7 @@ jobs:
           git fetch origin "${{ github.base_ref }}"
           BASE="origin/${{ github.base_ref }}"
 
-          if git diff --name-only "$BASE"...HEAD | grep -qE '^(src/|activity_ui/|examples/|pyproject\.toml$|uv\.lock$|\.github/workflows/tests\.yaml$)'; then
+          if git diff --name-only "$BASE"...HEAD | grep -qE '^(src/|activity_ui/|examples/|pyproject\.toml$|uv\.lock$|\.github/workflows/(tests\.yaml|docs\.yml)$)'; then
             echo "tests=true" >> "$GITHUB_OUTPUT"
           else
             echo "tests=false" >> "$GITHUB_OUTPUT"

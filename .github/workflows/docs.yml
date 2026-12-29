@@ -46,20 +46,22 @@ on:
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: docs-deploy
   cancel-in-progress: false
 
 jobs:
-  deploy:
+  build:
+    name: Build documentation
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.ref || github.ref }}
           fetch-depth: 0
+          persist-credentials: false
 
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
@@ -73,7 +75,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-      - name: Deploy documentation
+      - name: Build documentation branch
         env:
           SOURCE_REF: ${{ inputs.ref || github.ref }}
           DOCS_VERSION: ${{ inputs.version }}
@@ -120,11 +122,57 @@ jobs:
           fi
 
           if ((${#aliases[@]})); then
-            uv run mike deploy --push --update-aliases "$version" "${aliases[@]}"
+            uv run mike deploy --update-aliases "$version" "${aliases[@]}"
           else
-            uv run mike deploy --push "$version"
+            uv run mike deploy "$version"
           fi
 
           if [[ "${SET_LATEST_DEFAULT:-false}" == "true" ]]; then
-            uv run mike set-default --push latest
+            uv run mike set-default latest
           fi
+
+      - name: Package documentation branch
+        run: git bundle create "$RUNNER_TEMP/gh-pages.bundle" refs/heads/gh-pages
+
+      - name: Upload documentation branch
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: documentation-branch
+          path: ${{ runner.temp }}/gh-pages.bundle
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy:
+    name: Publish documentation
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download documentation branch
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: documentation-branch
+          path: ${{ runner.temp }}/documentation-branch
+
+      - name: Import documentation branch
+        run: |
+          set -euo pipefail
+          git init --bare "$RUNNER_TEMP/docs-publish.git"
+          git --git-dir="$RUNNER_TEMP/docs-publish.git" bundle verify \
+            "$RUNNER_TEMP/documentation-branch/gh-pages.bundle"
+          git --git-dir="$RUNNER_TEMP/docs-publish.git" fetch --no-tags \
+            "$RUNNER_TEMP/documentation-branch/gh-pages.bundle" \
+            refs/heads/gh-pages:refs/heads/gh-pages
+
+      - name: Push documentation branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git --git-dir="$RUNNER_TEMP/docs-publish.git" \
+            -c "http.${GITHUB_SERVER_URL}/.extraheader=AUTHORIZATION: basic $auth" \
+            push "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" \
+            refs/heads/gh-pages:refs/heads/gh-pages
