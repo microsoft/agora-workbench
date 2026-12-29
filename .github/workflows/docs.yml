@@ -60,25 +60,8 @@ jobs:
     outputs:
       artifact_name: ${{ steps.deployment.outputs.artifact_name }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ inputs.ref || github.ref }}
-          fetch-depth: 0
-          persist-credentials: false
-
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
-        with:
-          enable-cache: true
-
-      - name: Install docs dependencies
-        run: uv sync --group docs
-
-      - name: Configure Git
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-      - name: Build documentation
+      - name: Validate documentation deployment
+        id: validation
         env:
           SOURCE_REF: ${{ inputs.ref || github.ref }}
           DOCS_VERSION: ${{ inputs.version }}
@@ -87,9 +70,14 @@ jobs:
         run: |
           set -euo pipefail
 
+          source_ref="$SOURCE_REF"
           if [[ -z "${DOCS_VERSION:-}" ]]; then
             version="dev"
             aliases=()
+            if [[ "$source_ref" != "refs/heads/main" ]]; then
+              echo "Development docs must be built from refs/heads/main, not $source_ref." >&2
+              exit 1
+            fi
           else
             version="$DOCS_VERSION"
             read -r -a aliases <<< "${DOCS_ALIASES:-}"
@@ -108,7 +96,6 @@ jobs:
           done
 
           if [[ -n "${DOCS_VERSION:-}" ]]; then
-            source_ref="$SOURCE_REF"
             if [[ "$source_ref" != refs/* ]]; then
               source_ref="refs/tags/$source_ref"
             fi
@@ -124,6 +111,39 @@ jobs:
             exit 1
           fi
 
+          echo "source_ref=$source_ref" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "aliases=${aliases[*]}" >> "$GITHUB_OUTPUT"
+          echo "set_latest_default=${SET_LATEST_DEFAULT:-false}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ steps.validation.outputs.source_ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          enable-cache: true
+
+      - name: Install docs dependencies
+        run: uv sync --group docs
+
+      - name: Configure Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Build versioned documentation
+        env:
+          DOCS_VERSION: ${{ steps.validation.outputs.version }}
+          DOCS_ALIASES: ${{ steps.validation.outputs.aliases }}
+          SET_LATEST_DEFAULT: ${{ steps.validation.outputs.set_latest_default }}
+        run: |
+          set -euo pipefail
+
+          version="$DOCS_VERSION"
+          read -r -a aliases <<< "${DOCS_ALIASES:-}"
           if ((${#aliases[@]})); then
             uv run mike deploy --update-aliases "$version" "${aliases[@]}"
           else
@@ -165,17 +185,24 @@ jobs:
       - name: Publish documentation
         env:
           GH_TOKEN: ${{ github.token }}
-          SERVER_URL: ${{ github.server_url }}
-          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_URL: ${{ github.server_url }}/${{ github.repository }}.git
+          GIT_CONFIG_NOSYSTEM: "1"
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_TERMINAL_PROMPT: "0"
         run: |
           set -euo pipefail
 
-          git init --bare "$RUNNER_TEMP/docs-publish.git"
-          git --git-dir="$RUNNER_TEMP/docs-publish.git" fetch --no-tags \
-            "$RUNNER_TEMP/docs-deployment/docs-site.bundle" refs/heads/gh-pages:refs/heads/gh-pages
+          bundle="$RUNNER_TEMP/docs-deployment/docs-site.bundle"
+          if [[ ! -f "$bundle" || -L "$bundle" ]]; then
+            echo "Expected a regular documentation bundle file." >&2
+            exit 1
+          fi
 
-          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
-          echo "::add-mask::$auth"
-          git --git-dir="$RUNNER_TEMP/docs-publish.git" \
-            -c "http.${SERVER_URL}/.extraheader=AUTHORIZATION: basic $auth" \
-            push "$SERVER_URL/$REPOSITORY.git" refs/heads/gh-pages:refs/heads/gh-pages
+          repository="$RUNNER_TEMP/docs-publish.git"
+          git init --bare --template= "$repository"
+          git --git-dir="$repository" -c core.hooksPath=/dev/null bundle verify "$bundle"
+          git --git-dir="$repository" -c core.hooksPath=/dev/null fetch --no-tags \
+            "$bundle" refs/heads/gh-pages:refs/heads/gh-pages
+          git --git-dir="$repository" -c core.hooksPath=/dev/null \
+            -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+            push "$REPOSITORY_URL" refs/heads/gh-pages:refs/heads/gh-pages
