@@ -1,11 +1,15 @@
 """Browser request defenses for protected endpoints using no-op/open auth."""
 
+import asyncio
 import base64
 import hashlib
 from unittest.mock import AsyncMock, MagicMock
 
 import dill
+import fastmcp
+import httpx
 import pytest
+import uvicorn
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import Route
@@ -85,6 +89,7 @@ def test_untrusted_host_is_rejected_before_authentication(http_server, bind_host
         ("10.0.0.5", "", "10.0.0.5:8000", 200),
         ("0.0.0.0", " server.internal, Proxy.Example ", "proxy.example:9000", 200),
         ("0.0.0.0", "server.internal", "server.internal:8000", 200),
+        ("::", "[2001:db8::1]", "[2001:db8::1]:8000", 200),
         ("0.0.0.0", "server.internal", "server.internal.untrusted.example:8000", 421),
         ("0.0.0.0", "*", "untrusted.example:8000", 421),
         ("0.0.0.0", "", "0.0.0.0:8000", 421),
@@ -175,6 +180,88 @@ def test_host_validation_with_real_mcp_transport(http_server, monkeypatch):
                 },
             )
             assert response.status_code == status
+
+
+@pytest.mark.parametrize("protection", [False, "auto", True])
+async def test_loopback_http_transport_preserves_configured_hosts_and_protections(http_server, monkeypatch, protection):
+    server, _ = http_server
+    server._startup = AsyncMock()
+    monkeypatch.setenv("AGORA_ALLOWED_HOSTS", "proxy.example, *, blocked.example:8000")
+    monkeypatch.setattr(fastmcp.settings, "http_host_origin_protection", protection)
+    monkeypatch.setattr(fastmcp.settings, "http_allowed_hosts", ["operator.example"])
+    monkeypatch.setattr(fastmcp.settings, "http_allowed_origins", None)
+    server_cls = uvicorn.Server
+    running_server = None
+
+    def create_server(config):
+        nonlocal running_server
+        running_server = server_cls(config)
+        return running_server
+
+    monkeypatch.setattr("agora_workbench.base.uvicorn.Server", create_server)
+    serving = asyncio.create_task(server.run_http(host="127.0.0.1", port=0))
+    try:
+        async with asyncio.timeout(10):
+            while running_server is None or not running_server.started:
+                if serving.done():
+                    await serving
+                    pytest.fail("HTTP server stopped before becoming ready")
+                await asyncio.sleep(0.01)
+        port = running_server.servers[0].sockets[0].getsockname()[1]
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", trust_env=False) as client:
+            for host, origin, status in [
+                ("127.0.0.1", None, 200),
+                ("proxy.example", "proxy.example", 200),
+                ("untrusted.example", "untrusted.example", 421),
+                ("proxy.example", "untrusted.example", 403),
+                ("operator.example", None, 421),
+            ]:
+                headers = {"Host": f"{host}:{port}", "Accept": "application/json, text/event-stream"}
+                if origin is not None:
+                    headers["Origin"] = f"http://{origin}:{port}"
+                response = await client.post(
+                    "/mcp",
+                    headers=headers,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2025-11-25",
+                            "capabilities": {},
+                            "clientInfo": {"name": "test", "version": "1"},
+                        },
+                    },
+                )
+                assert response.status_code == status, (host, origin, response.text)
+            response = await client.get("/health", headers={"Host": "operator.example"})
+            assert response.status_code == 200
+            for host in ["untrusted.example", "blocked.example"]:
+                response = await client.get("/health", headers={"Host": host})
+                assert response.status_code == (200 if protection is False else 421)
+        assert fastmcp.settings.http_allowed_hosts == ["operator.example"]
+    finally:
+        if running_server is not None:
+            running_server.should_exit = True
+        await asyncio.wait_for(serving, timeout=10)
+
+
+async def test_http_app_without_host_allowlist_api_remains_supported(http_server, monkeypatch):
+    server, app = http_server
+    server._startup = AsyncMock()
+    monkeypatch.setenv("AGORA_ALLOWED_HOSTS", "proxy.example")
+    monkeypatch.delattr(fastmcp.settings, "http_allowed_hosts")
+
+    def legacy_http_app(*, transport):
+        return app
+
+    monkeypatch.setattr(server.mcp, "http_app", legacy_http_app)
+    serve = AsyncMock()
+    monkeypatch.setattr("uvicorn.Server.serve", serve)
+
+    await server.run_http(host="127.0.0.1")
+
+    serve.assert_awaited_once()
 
 
 @pytest.mark.parametrize("path", ["/mcp", "/object-transfer/receive"])

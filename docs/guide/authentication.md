@@ -64,6 +64,10 @@ of exact hostnames or IP addresses without ports (for example,
 `AGORA_ALLOWED_HOSTS=mcp.internal,dev.example.com`). Wildcard hostname patterns
 are not supported. Untrusted or malformed Host headers receive HTTP 421;
 the remote-bind acknowledgement does not disable this check.
+`run_http()` also includes these exact names in FastMCP's HTTP host allowlist
+when that API is available, preserving any existing FastMCP host entries and
+host/origin protection mode. This keeps loopback reverse-proxy access working
+when FastMCP's own request guard is enabled.
 
 These endpoints also reject cross-origin browser requests,
 including opaque (`null`) origins and same-site requests from a different origin.

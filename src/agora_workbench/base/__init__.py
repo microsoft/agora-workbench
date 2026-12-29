@@ -27,6 +27,21 @@ LOGGER = logging.getLogger(__name__)
 ALLOW_UNAUTHENTICATED_REMOTE_ENV_VAR = "AGORA_ALLOW_UNAUTHENTICATED_REMOTE"
 
 
+def _configured_allowed_hosts() -> set[str]:
+    hosts = {host.strip().lower().strip("[]") for host in os.getenv("AGORA_ALLOWED_HOSTS", "").split(",")}
+    allowed_hosts = set()
+    for host in hosts:
+        if not host or any(character in host for character in "*?[]"):
+            continue
+        if ":" in host:
+            try:
+                ip_address(host)
+            except ValueError:
+                continue
+        allowed_hosts.add(host)
+    return allowed_hosts
+
+
 def _is_trusted_host(request: Request, bind_host: str) -> bool:
     hosts = request.headers.getlist("host")
     if len(hosts) != 1 or any(character.isspace() for character in hosts[0]):
@@ -50,7 +65,7 @@ def _is_trusted_host(request: Request, bind_host: str) -> bool:
     except ValueError:
         return False
 
-    trusted_hosts = {host.strip().lower().strip("[]") for host in os.getenv("AGORA_ALLOWED_HOSTS", "").split(",")}
+    trusted_hosts = _configured_allowed_hosts()
     normalized_bind_host = bind_host.strip().lower().strip("[]")
     # A wildcard listen address is not a trusted client-facing hostname.
     if normalized_bind_host not in {"", "0.0.0.0", "::"}:
@@ -267,8 +282,17 @@ class BaseMCPServer(ABC):
         if _is_loopback_bind_host(_fastmcp.settings.host) and not _is_loopback_bind_host(host):
             _fastmcp.settings.host = host
 
-        # Build the Streamable HTTP app
-        app = self.mcp.http_app(transport="streamable-http")
+        # Older FastMCP releases have no separate HTTP host allowlist.
+        http_app_options: dict[str, Any] = {}
+        allowed_hosts = _configured_allowed_hosts()
+        if self._allows_unauthenticated_access() and allowed_hosts and hasattr(_fastmcp.settings, "http_allowed_hosts"):
+            normalized_bind_host = host.strip().lower().strip("[]")
+            if normalized_bind_host not in {"", "0.0.0.0", "::"}:
+                allowed_hosts.add(normalized_bind_host)
+            http_app_options["allowed_hosts"] = [*(_fastmcp.settings.http_allowed_hosts or []), *sorted(allowed_hosts)]
+
+        # Build the Streamable HTTP app without changing FastMCP's protection mode.
+        app = self.mcp.http_app(transport="streamable-http", **http_app_options)
 
         # Add middleware (outermost-last ordering per Starlette convention)
         for middleware_cls, middleware_kwargs in self._create_middleware():
