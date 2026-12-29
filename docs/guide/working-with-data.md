@@ -100,6 +100,9 @@ be read; custom fetchers cannot override this policy. An empty root list also
 denies access. Prefer caller-authorized catalog references for shared data:
 catalog roots do not grant raw local-path access. Resolver-authorized local
 loads and operator-configured startup assets remain supported separately.
+Local cache hits recheck path authorization but remain usable if the original
+source was moved or deleted. Fetching an uncached asset still requires an
+existing regular file.
 
 ### Asset references in code execution
 
@@ -373,11 +376,11 @@ resolution occurs on demand.
 Per-artifact policy sessions conservatively omit `load_path` because source
 capabilities alone cannot prove that the caller may resolve a specific result.
 
-Do not also call the legacy `register_catalog_tools()` on the same MCP server:
-both surfaces own `search_data`, `get_artifact`, and `list_domains`, so
-registration fails explicitly rather than silently replacing handlers. The
-policy-aware integration deliberately does not expose legacy `query_catalog`;
-raw SQL remains available only through `register_catalog_admin_tools()` on a
+The legacy `register_catalog_tools()` API has been removed. Migrate discovery
+to `CatalogIntegration`, which supplies resolver-backed `<blob>` load paths for
+both local and Azure-backed artifacts without enabling raw local references.
+The policy-aware integration deliberately does not expose `query_catalog`;
+raw SQL is available only through `register_catalog_admin_tools()` on a
 separately authorized administrative MCP surface.
 
 For production, provide an application authorizer or `authorizer_factory`.
@@ -649,17 +652,15 @@ longer configured by that reader do not affect readiness or visibility.
 
 ### MCP tools exposed
 
-The synchronous SQLite catalog is not yet caller-aware. Its legacy registration
-surface is unscoped and should be used only when every catalog entry is already
-authorized to every caller with tool access, such as public development data.
-These tool names are **not** prefixed with the server name:
+`CatalogIntegration` exposes caller-authorized discovery tools. These tool names
+are **not** prefixed with the server name:
 
 | Tool | Description |
 |------|-------------|
 | `search_data` | Hybrid keyword + vector search over the catalog. Supports filters by domain and source type. |
-| `get_artifact` | Get full metadata for a specific artifact by ID |
+| `get_artifact` | Get authorized metadata and a supported `load_path` for an artifact by ID |
 | `list_domains` | List all unique domain labels in the catalog |
-| `query_catalog` | Legacy unscoped read-only SQL over all catalog metadata |
+| `get_catalog_capabilities` | Get the current session's authorized catalog capabilities |
 
 ### Example: agent using search_data
 
@@ -668,22 +669,17 @@ The agent calls `search_data` to find relevant files, then uses the returned met
 ```python
 # Agent finds relevant data
 results = search_data(query="wind speed measurements", domain="earthscience", top=5)
-# Returns: [{"id": "abc123", "name": "hourly_wind.parquet", "storage_uri": "/data/weather/hourly_wind.parquet", ...}]
+# Returns metadata with an opaque, revision-pinned `load_path` when loading is supported.
 
-# Agent then reads the file in code execution
+# Agent pastes the exact load_path from a hit into code execution
 import pandas as pd
-df = pd.read_parquet("/data/weather/hourly_wind.parquet")
+df = pd.read_parquet("<blob>catalog-v1:...</blob>")
 ```
 
 ### Privileged SQL administration
 
-For v0.2.x compatibility, `query_catalog` remains part of
-`register_catalog_tools`. That does not make it authorized: read-only SQLite
-prevents writes but does not enforce caller, source, row, or artifact policy.
-Use the legacy function only when the entire catalog is already visible to every
-caller.
-
-New applications may instead register SQL separately with
+Read-only SQLite prevents writes but does not enforce caller, source, row, or
+artifact policy. Register SQL separately with
 `register_catalog_admin_tools` on a separately authenticated and authorized
 administrative MCP surface:
 

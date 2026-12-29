@@ -37,7 +37,6 @@ from agora_workbench.code_execution.catalog_integration import (
 from agora_workbench.code_execution.catalog_tools import (
     CatalogToolsContext,
     register_catalog_admin_tools,
-    register_catalog_tools,
 )
 from agora_workbench.code_execution.data_access.fetchers import AssetFetcher
 from agora_workbench.code_execution.data_access.manager import DataLakeDataManager
@@ -1438,7 +1437,7 @@ async def test_server_shutdown_drains_each_cancelled_resource_once(tmp_path, can
     assert activity.stop_calls == 1
 
 
-async def test_two_sessions_isolate_policy_and_resolve_catalog_references(tmp_path):
+async def test_two_sessions_isolate_policy_and_resolve_catalog_references(tmp_path, monkeypatch):
     first_source = _write_manifest(tmp_path / "alice", "alice-source", "alice.txt", "alice-artifact")
     second_source = _write_manifest(tmp_path / "bob", "bob-source", "bob.txt", "bob-artifact")
     integration = CatalogIntegration.from_config(
@@ -1480,9 +1479,15 @@ async def test_two_sessions_isolate_policy_and_resolve_catalog_references(tmp_pa
         assert alice_binding.context.attributes["claims"] == {"tenant": "a"}
         assert bob_binding.context.attributes["claims"] == {"tenant": "b"}
 
-        reference = ArtifactReference("alice-artifact", "alice-source", alice_page.items[0].revision)
-        cached = await alice.data_manager.get_cache_path(f"<blob>{_encode_reference(reference)}</blob>")
+        monkeypatch.setattr(server, "_get_or_create_session", AsyncMock(return_value=alice))
+        hits = await (await server.mcp.get_tool("search_data")).fn("")
+        metadata = await (await server.mcp.get_tool("get_artifact")).fn("alice-artifact", source_id="alice-source")
+        assert [hit["id"] for hit in hits] == ["alice-artifact"]
+        assert hits[0]["load_path"].startswith("<blob>catalog-v1:")
+        assert metadata["load_path"] == hits[0]["load_path"]
+        cached = await alice.data_manager.get_cache_path(hits[0]["load_path"])
         assert cached.read_text() == "alice-source-payload"
+        assert await alice.data_manager.get_cache_path(metadata["load_path"]) == cached
         bob_reference = ArtifactReference("bob-artifact", "bob-source", bob_page.items[0].revision)
         with pytest.raises(ArtifactNotFoundError):
             await alice.data_manager.get_cache_path(f"<blob>{_encode_reference(bob_reference)}</blob>")
@@ -1494,7 +1499,7 @@ async def test_two_sessions_isolate_policy_and_resolve_catalog_references(tmp_pa
         await integration.shutdown()
 
 
-async def test_blob_reference_resolves_and_streams_through_session_manager(tmp_path):
+async def test_blob_reference_resolves_and_streams_through_session_manager(tmp_path, monkeypatch):
     artifact = CatalogArtifact(
         ArtifactReference("blob-artifact", "blob-source"),
         ArtifactPresentation("blob.csv", media_type="text/csv"),
@@ -1571,11 +1576,15 @@ async def test_blob_reference_resolves_and_streams_through_session_manager(tmp_p
         session_id = server.session_manager.create_session({}, "user", "token", {})
         session = server.session_manager.get_session(session_id)
         session.data_manager._fetchers.insert(0, cast(AssetFetcher, BlobFetcher()))
-        binding = session.extensions["catalog"]
-        page = await binding.catalog.search(SearchRequest("blob"), binding.context)
-        reference = ArtifactReference("blob-artifact", "blob-source", page.items[0].revision)
-        encoded_reference = _encode_reference(reference)
-        initial_path = await session.data_manager.get_cache_path(f"<blob>{encoded_reference}</blob>")
+        monkeypatch.setattr(server, "_get_or_create_session", AsyncMock(return_value=session))
+        hits = await (await server.mcp.get_tool("search_data")).fn("blob")
+        metadata = await (await server.mcp.get_tool("get_artifact")).fn("blob-artifact", source_id="blob-source")
+        load_path = hits[0]["load_path"]
+        assert load_path.startswith("<blob>catalog-v1:")
+        assert metadata["load_path"] == load_path
+        initial_path = await session.data_manager.get_cache_path(load_path)
+        assert await session.data_manager.get_cache_path(metadata["load_path"]) == initial_path
+        encoded_reference = load_path.removeprefix("<blob>").removesuffix("</blob>")
         assert initial_path.read_text() == "blob-payload"
         assert encoded_reference in session.data_manager._cache_index
         set_current_request_token("refreshed-token")
@@ -1586,7 +1595,7 @@ async def test_blob_reference_resolves_and_streams_through_session_manager(tmp_p
         assert encoded_reference not in session.data_manager._cache_index
         refreshed_access_token = await session.data_manager._credential.get_token("scope")
         assert refreshed_access_token.token == "refreshed-token"
-        path = await session.data_manager.get_cache_path(f"<blob>{encoded_reference}</blob>")
+        path = await session.data_manager.get_cache_path(load_path)
         assert path.read_text() == "blob-payload"
         legacy_fetcher = session.data_manager._fetchers[0]
         assert legacy_fetcher.destination != path
@@ -4196,17 +4205,6 @@ async def test_catalog_tool_registration_modes_cannot_be_combined():
     db = CatalogDB(":memory:")
     db.open()
     try:
-        legacy_mcp = SimpleNamespace(tool=lambda name, description: lambda function: function)
-        register_catalog_tools(
-            cast(Any, legacy_mcp),
-            CatalogToolsContext(db, None, CatalogConfig()),
-        )
-        with pytest.raises(RuntimeError, match="legacy-unscoped.*query_catalog"):
-            register_catalog_discovery_tools(
-                SimpleNamespace(mcp=legacy_mcp),
-                cast(CatalogIntegration, SimpleNamespace()),
-            )
-
         admin_mcp = SimpleNamespace(tool=lambda name, description: lambda function: function)
         register_catalog_admin_tools(cast(Any, admin_mcp), CatalogToolsContext(db, None, CatalogConfig()))
         with pytest.raises(RuntimeError, match="admin"):

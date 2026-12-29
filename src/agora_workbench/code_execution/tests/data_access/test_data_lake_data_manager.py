@@ -389,6 +389,29 @@ class TestGetCachePath:
 
 @pytest.mark.asyncio
 class TestLocalAssetPolicy:
+    @pytest.mark.parametrize("path_kind", ["absolute", "uri"])
+    @pytest.mark.parametrize("source_change", ["deleted", "moved"])
+    async def test_authorized_cache_hit_survives_missing_source(self, tmp_path, path_kind, source_change):
+        source = tmp_path / "source.txt"
+        source.write_text("cached data")
+        reference = str(source) if path_kind == "absolute" else source.as_uri()
+        manager = DataLakeDataManager(allowed_local_roots=[str(tmp_path)])
+        try:
+            cached = await manager.get_cache_path(f"<local>{reference}</local>")
+            if source_change == "deleted":
+                source.unlink()
+            else:
+                source.rename(tmp_path / "moved.txt")
+
+            assert await manager.get_cache_path(f"<local>{reference}</local>") == cached
+            assert cached.read_text() == "cached data"
+
+            cached.unlink()
+            with pytest.raises(FileNotFoundError):
+                await manager.get_cache_path(f"<local>{reference}</local>")
+        finally:
+            await manager.aclose()
+
     @pytest.mark.parametrize("roots", [None, []], ids=["default", "empty"])
     @pytest.mark.parametrize("cached", [False, True], ids=["uncached", "cached"])
     async def test_unconfigured_local_access_denied_before_io_or_dispatch(self, tmp_path, roots, cached):
@@ -403,7 +426,7 @@ class TestLocalAssetPolicy:
         try:
             with (
                 patch.object(extra_fetcher, "can_handle", return_value=True) as can_handle,
-                patch.object(LocalFileFetcher, "_resolve_and_check") as resolve_local,
+                patch.object(LocalFileFetcher, "_resolve_and_authorize") as resolve_local,
                 patch("agora_workbench.code_execution.data_access.manager._open_cached_file_no_follow") as open_cache,
             ):
                 with pytest.raises(PermissionError, match="allowed_local_roots"):

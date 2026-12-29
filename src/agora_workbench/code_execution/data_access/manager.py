@@ -432,7 +432,7 @@ class DataLakeDataManager:
             if not self._local_assets_enabled:
                 raise PermissionError("Local asset references require explicit allowed_local_roots.")
             # Authorize before cache lookup, including IDs shared with blob references.
-            local_path = self._local_fetcher._resolve_and_check(artifact_id)
+            local_path = self._local_fetcher._resolve_and_authorize(artifact_id)
         cache_generation = self._cache_generation
         full_cache_generation = self._full_cache_generation
         generation_scoped = artifact_type == "blob" and artifact_id.startswith("catalog-v1:")
