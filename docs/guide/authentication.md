@@ -26,7 +26,7 @@ class AuthConfig:
 
 ### No-op (local development)
 
-Disables authentication entirely — all requests are accepted with a synthetic identity:
+Disables authentication entirely — requests share a synthetic development identity:
 
 ```python
 from agora_workbench.code_execution.auth import create_noop_auth_config
@@ -36,6 +36,18 @@ server = CodeExecutionServer(
     auth_config=create_noop_auth_config(),
 )
 ```
+
+Every request uses the configured development identity (`dev-user@dev-tenant`
+by default). Bearer tokens and their identity claims are ignored. All callers
+therefore share one identity; no-op mode cannot provide multi-user ownership
+isolation. Use a validating `AuthConfig` when callers must be distinguished,
+including deployments behind an authenticated reverse proxy.
+
+Arbitrary-object receipt at `/object-transfer/receive` is disabled under no-op
+or open authentication unless the operator sets
+`ServerConfig.allow_unauthenticated_object_transfer=True` for trusted,
+single-user development. This separate acknowledgement does not authenticate
+callers and does not replace the remote-bind acknowledgement below.
 
 !!! warning
     Never use no-op auth in production. It accepts any request without validation.

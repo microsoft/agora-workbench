@@ -270,6 +270,7 @@ outputs are kept, but in-memory kernel state is lost.
 | `default_timeout` | Default timeout (default: 300s) |
 | `output_truncation_threshold` | Max chars in stdout/stderr before truncation |
 | `parallel_max_concurrency` | Max parallel executions (0 = unlimited) |
+| `allow_unsafe_batch_exports` | Trusted-code-only operator opt-in for arbitrary-object batch export and collection (default: `False`). Serialization and reconstruction can execute code outside submitted-code validation, including in the parent kernel. |
 | `kernel_network_mode` | `"inherit"` (effective default), `"isolated"` (network namespace), or `"seccomp"` (post-start syscall filter). Restricted kernels cannot open IP network connections. When omitted with a custom `SessionManager`, its `SessionConfig` setting is preserved. |
 
 ### Isolating kernels from IP networks
@@ -410,6 +411,7 @@ materialized before execution remain available to the kernel.
 | Field | Description |
 |-------|-------------|
 | `tool_search_backend` | `"bm25"` (default) or `"azure_ai_search"` |
+| `allow_unauthenticated_object_transfer` | Permit arbitrary-object receipt under no-op/open auth for trusted single-user development only (default: `False`). Authenticated owner-only transfers remain enabled. This does not replace authentication or the remote-bind acknowledgement. |
 
 ## Authentication
 

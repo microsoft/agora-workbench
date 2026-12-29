@@ -98,7 +98,23 @@ described below; it does not automatically copy files referenced by objects.
 
 ### Collecting batch objects
 
-Declare `export_variable` on `{name}_parallel_execute` to keep a serialized
+Arbitrary-object batch export and collection are **disabled by default**.
+Only the server operator can enable them by setting
+`ServerConfig(allow_unsafe_batch_exports=True, ...)` for trusted-code workloads.
+There is no agent-controlled opt-in: setting `export_variable` alone is rejected
+before workers or staging files are created. Collection is also rejected while
+the policy is disabled, including for previously staged snapshots.
+
+`dill` serialization can invoke object hooks in the child, and loading a
+snapshot can execute reconstruction callables in the parent kernel outside
+submitted-code validation. Staging-file identity checks do not make those
+instructions safe. Do not enable this option for restricted or untrusted code.
+Keep using `result_variable` JSON/repr summaries and portable data files in
+durable storage instead; broader data collection requires a non-executable
+format, not a validated loader script.
+
+With the operator opt-in enabled, declare `export_variable` on
+`{name}_parallel_execute` to keep a serialized
 snapshot of one top-level variable from each successful child. Keep
 `result_variable` for small summaries used to choose which objects to collect.
 An optional `execution_session_id` selects an existing owned **parent**
