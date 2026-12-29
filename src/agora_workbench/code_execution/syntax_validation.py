@@ -73,6 +73,7 @@ def _encode_tree(value):
 def _decode_tree(value):
     """Rebuild children before parents without recursive Python calls."""
     decoded = {}
+    legacy_literal_fields = {"Str": "s", "Bytes": "s", "Num": "n", "NameConstant": "value"}
 
     def decode(item):
         if not isinstance(item, dict):
@@ -108,7 +109,15 @@ def _decode_tree(value):
         fields = {name: decode(field) for name, field in record["fields"].items()}
         if record["node"] == "arguments":
             fields.setdefault("posonlyargs", [])
-        node_type = getattr(ast, record["node"], None)
+        node_name = record["node"]
+        legacy_field = legacy_literal_fields.get(node_name)
+        if legacy_field is not None:
+            fields["value"] = fields.pop(legacy_field)
+            node_name = "Constant"
+        elif node_name == "Ellipsis":
+            fields["value"] = Ellipsis
+            node_name = "Constant"
+        node_type = getattr(ast, node_name, None)
         if node_type is None:
             # New grammar nodes still expose all children to the policy walker.
             node_type = type(record["node"], (getattr(ast, record["base"]),), {"_fields": tuple(fields)})

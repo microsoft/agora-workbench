@@ -126,6 +126,8 @@ def parse_molecule(smiles: str) -> dict:
     escapes are not supported. Validation does not execute submitted code.
     Large integer constants are transferred losslessly without relaxing Python's
     decimal-conversion limits.
+    Legacy literal nodes are normalized before policy screening, including on
+    newer hosts that no longer provide their compatibility aliases.
     Async execution runs validation in a worker thread so interpreter checks do
     not block the server's event loop. This is static policy screening, not an
     operating-system sandbox.

@@ -357,6 +357,62 @@ class TestExecutionInterpreterGrammar:
         assert ok is False
         assert "execution interpreter" in msg
 
+    @pytest.mark.parametrize(
+        "node_name,field,value",
+        [
+            ("Str", "s", "λ é 日本語"),
+            ("Bytes", "s", b"\x00\xff"),
+            ("Num", "n", 42),
+            ("Num", "n", 1.25),
+            ("Num", "n", 2j),
+            ("NameConstant", "value", True),
+            ("NameConstant", "value", False),
+            ("NameConstant", "value", None),
+            ("Ellipsis", None, Ellipsis),
+        ],
+    )
+    def test_legacy_literals_normalized_without_aliases(self, monkeypatch, node_name, field, value):
+        fields = {} if field is None else {field: value}
+        legacy_type = type(node_name, (ast.expr,), {"_fields": tuple(fields)})
+        legacy = legacy_type(**fields, lineno=2, col_offset=4)
+        payload = json.loads(json.dumps(syntax_validation._encode_tree(legacy)))
+        monkeypatch.delattr(ast, node_name, raising=False)
+
+        restored = syntax_validation._decode_tree(payload)
+
+        assert isinstance(restored, ast.Constant)
+        assert restored.value == value
+        assert type(restored.value) is type(value)
+        assert restored.lineno == 2
+        assert restored.col_offset == 4
+
+    @pytest.mark.parametrize(
+        "code,expected",
+        [
+            ("open('/etc/data.csv')", "outside the allowed"),
+            ("path = f'/etc/{name}'", "outside the allowed"),
+            ("path = '.' + '.'", "traversal"),
+            ("display = f'{done}/{total}'", None),
+        ],
+    )
+    def test_legacy_strings_preserve_policy_without_aliases(self, server, monkeypatch, code, expected):
+        payload = syntax_validation._encode_tree(ast.parse(code))
+        for record in payload["nodes"]:
+            if record.get("node") == "Constant":
+                record["node"] = "Str"
+                record["fields"] = {"s": record["fields"]["value"]}
+        monkeypatch.delattr(ast, "Str", raising=False)
+        restored = syntax_validation._decode_tree(payload)
+        monkeypatch.setattr(code_execution, "parse_code", lambda *_: restored)
+
+        ok, msg = server.validate_code(code)
+
+        if expected is None:
+            assert (ok, msg) == (True, None)
+        else:
+            assert ok is False
+            assert expected in msg
+
     def test_legacy_argument_nodes_preserve_policy(self, server, monkeypatch):
         code = "def helper(value='/etc/data.csv'):\n    return value"
         tree = ast.parse(code)
