@@ -124,16 +124,54 @@ class TestCompoundCallTargets:
         [
             ("eval", None, None),
             ("compile", None, None),
+            ("popen", None, None),
+            ("walk", None, None),
             ("open", "_BLOCKED_FS_CALLS", "open"),
             ("provider.open", "_BLOCKED_FS_CALLS", "open"),
             ("'abc'.replace", "_BLOCKED_DANGEROUS_CALLS", "replace"),
         ],
     )
-    def test_explicit_prohibitions_match_direct_calls(self, server, selector, target, policy, blocked_name):
+    def test_prohibitions_match_direct_calls(self, server, selector, target, policy, blocked_name):
         if policy:
             setattr(server, policy, getattr(server, policy) | {blocked_name})
         assert server.validate_code(f"{target}('example')")[0] is False
         ok, message = server.validate_code(f"({selector.format(target)})('example')")
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize("selector", ["{} if enabled else print", "{} or print", "chosen := {}"])
+    @pytest.mark.parametrize(
+        "setup, target",
+        [
+            ("from os import *\ndef popen(value):\n    return value", "popen"),
+            (
+                "import os\ndef walk(value):\n    return value\ndef unrelated():\n    walk = os.walk",
+                "walk",
+            ),
+        ],
+    )
+    def test_proven_helpers_match_direct_calls(self, server, selector, setup, target):
+        assert server.validate_code(f"{setup}\n{target}(1)") == (True, None)
+        assert server.validate_code(f"{setup}\n({selector.format(target)})(1)") == (True, None)
+
+    @pytest.mark.parametrize("assigned_lambda", [False, True])
+    def test_recursive_helpers_keep_their_scope_proof(self, server, assigned_lambda):
+        value = "0 if not value else (popen if enabled else print)(value - 1)"
+        definition = f"popen = lambda value: {value}" if assigned_lambda else f"def popen(value):\n    return {value}"
+        assert server.validate_code(f"from os import *\n{definition}\npopen(2)") == (True, None)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "(popen if enabled else print)(1)\ndef popen(value):\n    return value",
+            "def popen(value):\n    return value\ndef run(popen):\n    return (popen if enabled else print)(1)",
+            "def popen(value):\n    return value\n(popen if enabled else walk)(1)",
+            "from os import *\ndef popen(value):\n    return value\n(popen if enabled else os.popen)(1)",
+            "from pathlib import Path\nwalk = Path('tmp').glob\n(walk if enabled else print)('*')",
+        ],
+    )
+    def test_every_callable_requires_its_own_scope_proof(self, server, code):
+        ok, message = server.validate_code(code)
         assert ok is False
         assert "not allowed" in message.lower()
 
@@ -142,6 +180,7 @@ class TestCompoundCallTargets:
         [
             "def walk(value):\n    return value\n(walk if enabled else helper)(1)",
             "('abc'.replace if enabled else helper)('a', 'b')",
+            "(workflow.fork if enabled else helper)()",
             "(helper if eval else other)(1)",
             "((lambda: eval) if enabled else helper)()",
             "(factory(eval) if enabled else helper)()",
@@ -918,12 +957,17 @@ collect({'cost': 1})
 
     @pytest.mark.parametrize("assigned_lambda", [False, True])
     @pytest.mark.parametrize("preceding", [False, True])
-    def test_repeated_helper_definitions_have_bounded_position_checks(self, assigned_lambda, preceding):
+    @pytest.mark.parametrize("compound", [False, True])
+    def test_repeated_helper_definitions_have_bounded_position_checks(self, assigned_lambda, preceding, compound):
         length = 128
         definition = "walk = lambda value: value" if assigned_lambda else "def walk(value):\n    return value"
         call = "def g():\n    walk(1)" if assigned_lambda else "walk(1)"
         definitions = "\n".join(definition for _ in range(length))
-        calls = "\n".join(call for _ in range(length))
+        calls = (
+            "(" + " or ".join("walk" for _ in range(length)) + ")(1)"
+            if compound
+            else "\n".join(call for _ in range(length))
+        )
         tree = ast.parse(f"{definitions}\n{calls}" if preceding else f"{calls}\n{definitions}")
         comparisons = 0
 
@@ -936,7 +980,7 @@ collect({'cost': 1})
         for statement in tree.body:
             if isinstance(statement, (ast.FunctionDef, ast.Assign)):
                 statement.lineno = CountedLine(statement.lineno)
-        allowed = code_execution._local_helper_call_ids(tree)
+        allowed = code_execution._local_helper_target_ids(tree)
         assert len(allowed) == (length if preceding else 0)
         assert comparisons <= 8 * length
 
@@ -964,7 +1008,7 @@ collect({'cost': 1})
         for node in ast.walk(tree):
             if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
                 node.id = CountedName(node.id)
-        assert len(code_execution._local_helper_call_ids(tree)) == length
+        assert len(code_execution._local_helper_target_ids(tree)) == length
         assert comparisons <= 32 * length
 
     @pytest.mark.parametrize("container", ["def run():", "async def run():", "class Helpers:"])
@@ -991,7 +1035,7 @@ collect({'cost': 1})
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 node.body = CountedBody(node.body)
         visits = 0
-        assert len(code_execution._local_helper_call_ids(tree)) == length
+        assert len(code_execution._local_helper_target_ids(tree)) == length
         assert visits <= 16 * (length + 1)
 
     @pytest.mark.parametrize(

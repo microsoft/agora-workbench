@@ -344,7 +344,6 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
     blocked_calls = server._BLOCKED_FS_CALLS
     blocked_dangerous_calls = getattr(server, "_BLOCKED_DANGEROUS_CALLS", set())
     screened_calls = blocked_calls | blocked_dangerous_calls
-    blocked_direct_calls = (blocked_calls - _BLOCKED_FS_CALLS) | blocked_dangerous_calls
     blocked_modules = server._BLOCKED_MODULES
     allowed_prefixes = server._ALLOWED_PATH_PREFIXES
 
@@ -366,7 +365,8 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
 
     # Lightweight taint pass: trace variables back to dangerous sources
     tainted_vars = _build_taint_set(tree, module_aliases)
-    local_helper_calls = _local_helper_call_ids(tree)
+    call_targets = {node: _call_target_leaves(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
+    local_helper_targets = _local_helper_target_ids(tree, call_targets)
     receiver_source_cache: dict[ast.AST, set[str]] = {}
     regex_compile_targets = (
         _stdlib_regex_compile_target_ids(tree, module_aliases)
@@ -448,43 +448,42 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
 
         # --- 2. Blocked function calls ---
         elif isinstance(node, ast.Call):
-            local_helper = id(node) in local_helper_calls
-            func_names = (
-                {node.func.id}
-                if local_helper and isinstance(node.func, ast.Name)
-                else _resolve_call_names(
-                    node, tainted_vars, blocked_direct_calls, receiver_source_cache, regex_compile_targets
+            for target in call_targets[node]:
+                local_helper = id(target) in local_helper_targets
+                func_names = (
+                    {target.id}
+                    if local_helper and isinstance(target, ast.Name)
+                    else _resolve_call_names(target, tainted_vars, blocked_dangerous_calls, receiver_source_cache)
                 )
-            )
-            if isinstance(node.func, ast.Name):
-                bare_name = node.func.id
-                # Alias information cannot erase the original bare-name restriction.
-                if bare_name in blocked_dangerous_calls or bare_name in blocked_calls:
-                    func_names.add(bare_name)
-                if local_helper:
-                    func_names -= _BLOCKED_FS_CALLS - blocked_dangerous_calls
-            for func_name in sorted(func_names & screened_calls):
-                if func_name == "compile" and id(node.func) in regex_compile_targets:
-                    continue
-                # Receiver exemptions never override custom or explicitly dangerous rules.
-                if (
-                    func_name in _BLOCKED_FS_CALLS
-                    and func_name not in blocked_dangerous_calls
-                    and _is_safe_imported_module_call(
-                        node, func_name, module_aliases, tainted_vars, receiver_source_cache
+                if isinstance(target, ast.Name):
+                    bare_name = target.id
+                    # Alias information cannot erase the original bare-name restriction.
+                    if bare_name in blocked_dangerous_calls or bare_name in blocked_calls:
+                        func_names.add(bare_name)
+                    if local_helper:
+                        func_names -= _BLOCKED_FS_CALLS - blocked_dangerous_calls
+                for func_name in sorted(func_names & screened_calls):
+                    if func_name == "compile" and id(target) in regex_compile_targets:
+                        continue
+                    # Receiver exemptions never override custom or explicitly dangerous rules.
+                    if (
+                        func_name in _BLOCKED_FS_CALLS
+                        and func_name not in blocked_dangerous_calls
+                        and _is_safe_imported_module_call(
+                            target, func_name, module_aliases, tainted_vars, receiver_source_cache
+                        )
+                    ):
+                        continue
+                    return False, agent_guidance.redirect(
+                        f"Call to '{func_name}' is not allowed — filesystem exploration/manipulation, "
+                        "process creation/execution, and dangerous metaprogramming functions are blocked "
+                        "in the code execution environment.",
+                        intents=[
+                            agent_guidance.DISCOVER_DATA,
+                            agent_guidance.LOAD_ASSET,
+                            agent_guidance.SAVE_OUTPUT,
+                        ],
                     )
-                ):
-                    continue
-                return False, agent_guidance.redirect(
-                    f"Call to '{func_name}' is not allowed — filesystem exploration/manipulation, "
-                    "process creation/execution, and dangerous metaprogramming functions are blocked "
-                    "in the code execution environment.",
-                    intents=[
-                        agent_guidance.DISCOVER_DATA,
-                        agent_guidance.LOAD_ASSET,
-                        agent_guidance.SAVE_OUTPUT,
-                    ],
-                )
 
         # --- 3. Absolute-path restriction ---
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -532,14 +531,12 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
 
 
 def _resolve_call_names(
-    node: ast.Call,
+    func: ast.expr,
     tainted_vars: dict[str, set[str]],
-    blocked_direct_calls: set[str],
+    blocked_dangerous_calls: set[str],
     receiver_source_cache: dict[ast.AST, set[str]],
-    regex_compile_targets: set[int],
 ) -> set[str]:
     """Resolve callable names without applying another family's filesystem blocks."""
-    func = node.func
     if isinstance(func, ast.Attribute):
         return {func.attr}
     sources = (
@@ -547,46 +544,36 @@ def _resolve_call_names(
         if isinstance(func, ast.Name)
         else _resolve_receiver_sources(func, tainted_vars, receiver_source_cache)
     )
-    names = (
-        set()
-        if isinstance(func, ast.Name)
-        else _compound_explicit_call_names(func, blocked_direct_calls, regex_compile_targets)
-    )
     if sources:
+        names = set()
         for source in sources:
             family = source.split(".")[0]
             name = source.rsplit(".", 1)[-1]
             if (
                 name not in _BLOCKED_FS_CALLS
-                or name in blocked_direct_calls
+                or name in blocked_dangerous_calls
                 or name in _BLOCKED_FS_CALLS_BY_FAMILY.get(family, set())
             ):
                 names.add(name)
         return names
-    return {func.id} if isinstance(func, ast.Name) else names
+    return {func.id} if isinstance(func, ast.Name) else set()
 
 
-def _compound_explicit_call_names(
-    func: ast.expr, blocked_direct_calls: set[str], regex_compile_targets: set[int]
-) -> set[str]:
-    """Apply explicit direct-call rules to selector operands, not conditions or evaluated code."""
+def _call_target_leaves(func: ast.expr) -> list[ast.expr]:
+    """List possible direct targets without following conditions or evaluated code."""
     pending = [func]
-    names = set()
+    targets = []
     while pending:
         target = pending.pop()
-        if isinstance(target, ast.Name):
-            if target.id in blocked_direct_calls:
-                names.add(target.id)
-        elif isinstance(target, ast.Attribute):
-            if target.attr in blocked_direct_calls and id(target) not in regex_compile_targets:
-                names.add(target.attr)
-        elif isinstance(target, ast.IfExp):
-            pending.extend((target.body, target.orelse))
+        if isinstance(target, ast.IfExp):
+            pending.extend((target.orelse, target.body))
         elif isinstance(target, ast.BoolOp):
-            pending.extend(target.values)
+            pending.extend(reversed(target.values))
         elif isinstance(target, ast.NamedExpr):
             pending.append(target.value)
-    return names
+        else:
+            targets.append(target)
+    return targets
 
 
 def _stdlib_regex_compile_target_ids(tree: ast.Module, module_aliases: dict[str, set[str]]) -> set[int]:
@@ -641,9 +628,14 @@ def _stdlib_regex_compile_target_ids(tree: ast.Module, module_aliases: dict[str,
     }
 
 
-def _local_helper_call_ids(tree: ast.Module) -> set[int]:
+def _local_helper_target_ids(tree: ast.Module, call_targets: dict[ast.Call, list[ast.expr]] | None = None) -> set[int]:
     """Prove stable, preceding helpers; wildcard overrides require module-body definitions."""
     nodes = list(ast.walk(tree))
+    if call_targets is None:
+        call_targets = {node: _call_target_leaves(node.func) for node in nodes if isinstance(node, ast.Call)}
+    named_targets = [
+        (node, target) for node, targets in call_targets.items() for target in targets if isinstance(target, ast.Name)
+    ]
     parents = {child: node for node in nodes for child in ast.iter_child_nodes(node)}
     suites: dict[ast.AST, tuple[ast.AST, str]] = {
         statement: (node, field)
@@ -656,7 +648,7 @@ def _local_helper_call_ids(tree: ast.Module) -> set[int]:
     functions = (ast.FunctionDef, ast.AsyncFunctionDef)
     comprehensions = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
     scopes = (ast.Module, *functions, ast.Lambda, ast.ClassDef, *comprehensions)
-    call_names = {node.func.id for node in nodes if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
+    call_names = {target.id for _, target in named_targets}
 
     def enclosing_scope(node: ast.AST) -> ast.AST:
         child = node
@@ -785,10 +777,8 @@ def _local_helper_call_ids(tree: ast.Module) -> set[int]:
                 positions[suite] = min(positions.get(suite, position), position)
 
     allowed: set[int] = set()
-    for node in nodes:
-        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
-            continue
-        name = node.func.id
+    for node, target in named_targets:
+        name = target.id
         if name in forbidden:
             continue
         scope = enclosing_scope(node)
@@ -808,7 +798,7 @@ def _local_helper_call_ids(tree: ast.Module) -> set[int]:
                                 anchor in seen or bool(recursive_lambdas.get((anchor, name), set()) & seen)
                             )
                             if preceding or recursive:
-                                allowed.add(id(node))
+                                allowed.add(id(target))
                                 break
                         anchor = parents[anchor]
                 break
@@ -833,7 +823,7 @@ def _contains_parent_traversal(path_literal: str) -> bool:
 
 
 def _is_safe_imported_module_call(
-    node: ast.Call,
+    target: ast.expr,
     func_name: Optional[str],
     module_aliases: dict[str, set[str]],
     tainted_vars: dict[str, set[str]],
@@ -846,10 +836,10 @@ def _is_safe_imported_module_call(
     (e.g. ``Path(...).iterdir()``).  Calls on unknown variables (e.g.
     ``df.rename()``, ``network.remove()``) are assumed safe.
     """
-    if not func_name or not isinstance(node.func, ast.Attribute):
+    if not func_name or not isinstance(target, ast.Attribute):
         return False
     # Check taint: does this receiver trace back to a dangerous library?
-    receiver = node.func.value
+    receiver = target.value
     taint_sources = _resolve_receiver_sources(receiver, tainted_vars, receiver_source_cache)
     if (
         isinstance(receiver, ast.Attribute)
@@ -868,9 +858,9 @@ def _is_safe_imported_module_call(
             return False
         return True
 
-    if not isinstance(node.func.value, ast.Name):
+    if not isinstance(receiver, ast.Name):
         return True
-    base_name = node.func.value.id
+    base_name = receiver.id
 
     # Check import aliases
     canonical_modules = module_aliases.get(base_name)
