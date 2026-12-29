@@ -12,6 +12,10 @@ changes that require action from existing users. Each entry there states who is 
 
 ### Fixed
 
+- Submitted Python is validated against the target interpreter before execution,
+  with consistent syntax diagnostics across foreground, background, and parallel
+  execution modes
+  ([#441](https://github.com/microsoft/agora-workbench/pull/441)).
 - Code validation now handles supported Python workflows more consistently,
   with bounded provenance tracking and clearer execution trust documentation
   ([#440](https://github.com/microsoft/agora-workbench/pull/440)).
