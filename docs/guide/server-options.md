@@ -217,6 +217,19 @@ crash or an out-of-memory kill), the call fails promptly with the exit code or
 signal, and the next call in the same session starts a fresh kernel. Session
 outputs are kept, but in-memory kernel state is lost.
 
+#### Kernel execution history
+
+Workbench starts kernels with the IPython history database disabled and sends
+foreground, background, and automatically promoted executions with history
+recording disabled. Code and results are not automatically written to IPython's
+shared on-disk history. Kernel variables still persist between executions; use
+explicit variables rather than IPython's `In`/`Out` history caches.
+
+User bearer tokens are not injected into kernel code or environment variables.
+Existing history files from earlier deployments are left untouched; review any
+retained sensitive history under your deployment's credential and data-retention
+policies. These history settings do not provide filesystem or OS-user isolation.
+
 ### Assets
 
 | Field | Description |
