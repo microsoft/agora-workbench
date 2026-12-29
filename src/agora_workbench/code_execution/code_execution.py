@@ -437,7 +437,14 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
                 if local_helper:
                     func_names -= _BLOCKED_FS_CALLS - blocked_dangerous_calls
             for func_name in sorted(func_names & screened_calls):
-                if _is_safe_imported_module_call(node, func_name, module_aliases, tainted_vars, receiver_source_cache):
+                # Receiver exemptions never override custom or explicitly dangerous rules.
+                if (
+                    func_name in _BLOCKED_FS_CALLS
+                    and func_name not in blocked_dangerous_calls
+                    and _is_safe_imported_module_call(
+                        node, func_name, module_aliases, tainted_vars, receiver_source_cache
+                    )
+                ):
                     continue
                 return False, agent_guidance.redirect(
                     f"Call to '{func_name}' is not allowed — filesystem exploration/manipulation, "
@@ -521,7 +528,7 @@ def _resolve_call_names(
 
 
 def _local_helper_call_ids(tree: ast.Module) -> set[int]:
-    """Prove only stable, preceding local definitions; unresolved bindings stay blocked."""
+    """Prove stable, preceding helpers; wildcard overrides require module-body definitions."""
     nodes = list(ast.walk(tree))
     parents = {child: node for node in nodes for child in ast.iter_child_nodes(node)}
     suites: dict[ast.AST, tuple[ast.AST, str]] = {
@@ -644,14 +651,16 @@ def _local_helper_call_ids(tree: ast.Module) -> set[int]:
             imports = statements & wildcard_imports
             statements -= wildcard_imports
             if imports:
-                # Only straight-line helpers can supersede an earlier wildcard binding.
-                suite = suites[next(iter(imports))]
-                if any(suites[statement] != suite for statement in imports | statements):
+                # A repeating suite cannot establish a stable wildcard override.
+                module_suite = (tree, "body")
+                if any(suites[statement] != module_suite for statement in imports):
                     continue
                 latest_import = max((statement.lineno, statement.col_offset) for statement in imports)
                 statements = {
                     statement for statement in statements if latest_import < (statement.lineno, statement.col_offset)
                 }
+                if not any(suites[statement] == module_suite for statement in statements):
+                    continue
             if not statements:
                 continue
             helper_definitions[key] = statements

@@ -218,6 +218,35 @@ class TestBlockedOSProcessCalls:
         assert ok is False
         assert "not allowed" in message.lower()
 
+    @pytest.mark.parametrize("loop", ["for iteration in range(2):", "while ready:"])
+    def test_loop_wildcard_cannot_establish_deferred_helper_binding(self, server, loop):
+        code = (
+            "callbacks = []\n"
+            f"{loop}\n"
+            "    from os import *\n"
+            "    if callbacks:\n"
+            "        callbacks[0]()\n"
+            "    def popen(value):\n"
+            "        return value\n"
+            "    callbacks.append(lambda: popen('example'))"
+        )
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize("suite", ["if enabled:", "for item in values:"])
+    def test_module_wildcard_override_can_coexist_with_nested_helpers(self, server, suite):
+        code = (
+            "from os import *\n"
+            "def popen(value):\n"
+            "    return value\n"
+            f"{suite}\n"
+            "    def popen(value):\n"
+            "        return value\n"
+            "popen(1)"
+        )
+        assert server.validate_code(code) == (True, None)
+
     @pytest.mark.parametrize(
         "code",
         [
@@ -310,6 +339,8 @@ class TestBlockedFilesystemCalls:
             "compile('print(1)', '<x>', 'exec')",
             "getattr(os, 'system')('ls')",
             "from os import path as eval\neval('value')",
+            "factory().getattr('name')",
+            "helpers.eval('value')",
         ],
     )
     def test_dangerous_metaprogramming_calls_rejected(self, server, code):
@@ -1107,6 +1138,22 @@ print(secret)
 
 
 class TestSubclassCustomisation:
+    @pytest.mark.parametrize(
+        "policy, name, code",
+        [
+            ("_BLOCKED_FS_CALLS", "open", "from pathlib import Path\nPath('file.txt').open()"),
+            ("_BLOCKED_FS_CALLS", "open", "files.open('file.txt')"),
+            ("_BLOCKED_DANGEROUS_CALLS", "glob", "from pathlib import Path\nPath('tmp').glob('*')"),
+            ("_BLOCKED_DANGEROUS_CALLS", "replace", "import os\nos.linesep.replace('a', 'b')"),
+        ],
+    )
+    def test_receiver_exemptions_do_not_override_configured_prohibitions(self, server, policy, name, code):
+        assert server.validate_code(code) == (True, None)
+        setattr(server, policy, getattr(server, policy) | {name})
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
     def test_custom_dangerous_call_not_exempted_by_alias_family(self, server):
         server._BLOCKED_DANGEROUS_CALLS = server._BLOCKED_DANGEROUS_CALLS | {"glob"}
         ok, msg = server.validate_code("from pathlib import Path\np = Path('/tmp')\nfind = p.glob\nfind('*.csv')")
