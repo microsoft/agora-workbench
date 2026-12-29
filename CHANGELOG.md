@@ -29,6 +29,12 @@ changes that require action from existing users. Each entry there states who is 
   authenticated, owner-only object transfers remain supported
   ([#439](https://github.com/microsoft/agora-workbench/pull/439)).
 
+### Fixed
+
+- Object-transfer request handling consistently enforces server-to-server use
+  while preserving supported transfer clients
+  ([#445](https://github.com/microsoft/agora-workbench/pull/445)).
+
 ## [0.4.5] - 2026-11-10
 
 ### Added
