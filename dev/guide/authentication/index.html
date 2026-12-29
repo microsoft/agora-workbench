@@ -1719,7 +1719,7 @@
 </table>
 <h2 id="built-in-configurations">Built-in configurations<a class="headerlink" href="#built-in-configurations" title="Permanent link">&para;</a></h2>
 <h3 id="no-op-local-development">No-op (local development)<a class="headerlink" href="#no-op-local-development" title="Permanent link">&para;</a></h3>
-<p>Disables authentication entirely — all requests are accepted with a synthetic identity:</p>
+<p>Disables authentication entirely — requests share a synthetic development identity:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agora_workbench.code_execution.auth</span><span class="w"> </span><span class="kn">import</span> <span class="n">create_noop_auth_config</span>
 <a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>
 <a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="n">server</span> <span class="o">=</span> <span class="n">CodeExecutionServer</span><span class="p">(</span>
@@ -1727,6 +1727,16 @@
 <a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>    <span class="n">auth_config</span><span class="o">=</span><span class="n">create_noop_auth_config</span><span class="p">(),</span>
 <a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a><span class="p">)</span>
 </code></pre></div>
+<p>Every request uses the configured development identity (<code>dev-user@dev-tenant</code>
+by default). Bearer tokens and their identity claims are ignored. All callers
+therefore share one identity; no-op mode cannot provide multi-user ownership
+isolation. Use a validating <code>AuthConfig</code> when callers must be distinguished,
+including deployments behind an authenticated reverse proxy.</p>
+<p>Arbitrary-object receipt at <code>/object-transfer/receive</code> is disabled under no-op
+or open authentication unless the operator sets
+<code>ServerConfig.allow_unauthenticated_object_transfer=True</code> for trusted,
+single-user development. This separate acknowledgement does not authenticate
+callers and does not replace the remote-bind acknowledgement below.</p>
 <div class="admonition warning">
 <p class="admonition-title">Warning</p>
 <p>Never use no-op auth in production. It accepts any request without validation.

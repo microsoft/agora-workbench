@@ -2379,6 +2379,10 @@ require per-kernel OS identities or separate worker isolation.</p>
 <td><code>tool_search_backend</code></td>
 <td><code>"bm25"</code> (default) or <code>"azure_ai_search"</code></td>
 </tr>
+<tr>
+<td><code>allow_unauthenticated_object_transfer</code></td>
+<td>Permit arbitrary-object receipt under no-op/open auth for trusted single-user development only (default: <code>False</code>). Authenticated owner-only transfers remain enabled. This does not replace authentication or the remote-bind acknowledgement.</td>
+</tr>
 </tbody>
 </table>
 <h2 id="authentication">Authentication<a class="headerlink" href="#authentication" title="Permanent link">&para;</a></h2>

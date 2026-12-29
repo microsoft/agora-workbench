@@ -2347,6 +2347,23 @@ Registered peers appear in the send tool's own description; an unregistered <cod
 returns <code>Unknown destination '&lt;name&gt;'</code>.</p>
 <h3 id="security-and-transport">Security and transport<a class="headerlink" href="#security-and-transport" title="Permanent link">&para;</a></h3>
 <ul>
+<li>Arbitrary-object transfers remain enabled with validating authentication and
+  matching session ownership. The receiving endpoint uses the same authentication
+  middleware as <code>/mcp</code>; a bearer string without token validation is not authentication.</li>
+<li>Serialization can run object hooks in the sender, and deserialization can run
+  reconstruction callables in the receiver's kernel. Receipt is therefore a
+  <strong>trusted-code execution capability</strong>, not a data-only import governed by
+  <code>validate_code</code>. Neither ownership checks, file identity checks, nor validating
+  the generated loader constrain instructions inside a serialized object.
+  Do not receive objects from untrusted producers. Use portable data files and
+  non-executable formats instead, or external process isolation for hostile code.</li>
+<li>No-op/open-auth receivers reject transfers by default, even on loopback or
+  with <code>AGORA_ALLOW_UNAUTHENTICATED_REMOTE=1</code>. For trusted single-user development
+  only, the operator can set
+  <code>ServerConfig.allow_unauthenticated_object_transfer=True</code>. Agents cannot enable
+  this through transfer metadata. No-op auth ignores token-supplied identity
+  claims, and all requests share the configured development identity; the
+  acknowledgement does not provide multi-user isolation.</li>
 <li>Only operator-registered names are reachable (an allow-list — the agent cannot
   push to arbitrary hosts).</li>
 <li>HTTPS is required for non-loopback hosts in general. <strong>Registry peers are
