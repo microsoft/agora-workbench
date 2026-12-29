@@ -5,6 +5,7 @@ import asyncio
 import shutil
 import sys
 import threading
+import tracemalloc
 from contextvars import ContextVar
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -62,6 +63,26 @@ class TestBasicValidation:
         ok, msg = server.validate_code(code)
         assert ok is False
         assert "outside the allowed" in msg
+
+    def test_static_string_cache_retains_shared_fragments(self):
+        parts = [f"{index:04d}" + "x" * 4092 for index in range(128)]
+        code = "value = " + " + ".join(repr(part) for part in parts)
+        expected = "".join(parts)
+        expression = ast.parse(code).body[0].value
+        cache = {}
+        was_tracing = tracemalloc.is_tracing()
+        if not was_tracing:
+            tracemalloc.start()
+        try:
+            before = tracemalloc.get_traced_memory()[0]
+            resolved = code_execution._resolve_static_string(expression, cache)
+            retained_bytes = tracemalloc.get_traced_memory()[0] - before
+        finally:
+            if not was_tracing:
+                tracemalloc.stop()
+
+        assert resolved == expected
+        assert retained_bytes < 8 * len(code)
 
     @pytest.mark.parametrize("operands", [1200, 3000])
     def test_interpreter_depth_limit_reported_as_input_error(self, server, operands):

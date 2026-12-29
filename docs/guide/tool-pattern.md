@@ -130,6 +130,8 @@ def parse_molecule(smiles: str) -> dict:
     Inputs that exceed interpreter or screening recursion limits are rejected
     with a request to simplify the code, rather than treated as interpreter
     infrastructure failures.
+    String-construction screening shares concatenation fragments instead of
+    retaining a complete string for every cached prefix.
 
 ### Reaching a sidecar from a tool
 

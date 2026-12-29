@@ -8,7 +8,7 @@ import os
 import subprocess
 import sys
 from collections import deque
-from typing import Any, Awaitable, Callable, Optional, TYPE_CHECKING
+from typing import Any, Awaitable, Callable, Iterable, Optional, TYPE_CHECKING
 
 from fastapi import HTTPException
 from fastmcp import Context
@@ -426,7 +426,7 @@ def _validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Opti
                 if isinstance(n.func.value, ast.Constant) and n.func.value.value == "/":
                     safe_slash_ids.add(id(n.func.value))
 
-    static_strings: dict[ast.AST, Optional[str]] = {}
+    static_strings: _StaticStringCache = {}
     for node in ast.walk(tree):
         if blocked_kernel_accessors and _references_kernel_control(node, tainted_vars, blocked_kernel_accessors):
             return False, agent_guidance.redirect(
@@ -1236,7 +1236,19 @@ def _resolve_rhs_sources(node: ast.AST, tainted: dict[str, set[str]]) -> set[str
     return set()
 
 
-def _resolve_static_string(node: ast.AST, cache: Optional[dict[ast.AST, Optional[str]]] = None) -> Optional[str]:
+class _StringFragments:
+    """Share cached concatenation prefixes without copying their contents."""
+
+    __slots__ = ("parts",)
+
+    def __init__(self, parts: "Iterable[str | _StringFragments]") -> None:
+        self.parts = tuple(parts)
+
+
+_StaticStringCache = dict[ast.AST, str | _StringFragments | None]
+
+
+def _resolve_static_string(node: ast.AST, cache: Optional[_StaticStringCache] = None) -> Optional[str]:
     """Best-effort static resolution for common string-construction patterns."""
     cache = {} if cache is None else cache
     pending = [(node, False)]
@@ -1244,7 +1256,7 @@ def _resolve_static_string(node: ast.AST, cache: Optional[dict[ast.AST, Optional
         current, ready = pending.pop()
         if current in cache:
             continue
-        resolved: Optional[str] = None
+        resolved: str | _StringFragments | None = None
         children: list[ast.AST] = []
         if isinstance(current, ast.Constant) and isinstance(current.value, str):
             resolved = current.value
@@ -1259,7 +1271,7 @@ def _resolve_static_string(node: ast.AST, cache: Optional[dict[ast.AST, Optional
                 else:
                     break
             else:
-                resolved = "".join(parts)
+                resolved = _StringFragments(parts)
         elif isinstance(current, ast.BinOp):
             if isinstance(current.op, ast.Add):
                 children = [current.left, current.right]
@@ -1277,15 +1289,29 @@ def _resolve_static_string(node: ast.AST, cache: Optional[dict[ast.AST, Optional
                 continue
             values = [cache[child] for child in children]
             if all(value is not None for value in values):
-                resolved = "".join(value for value in values if value is not None)
+                resolved = (
+                    values[0] if len(values) == 1 else _StringFragments(value for value in values if value is not None)
+                )
         cache[current] = resolved
-    return cache[node]
+
+    resolved = cache[node]
+    if not isinstance(resolved, _StringFragments):
+        return resolved
+    chunks: list[str] = []
+    fragments: list[str | _StringFragments] = [resolved]
+    while fragments:
+        fragment = fragments.pop()
+        if isinstance(fragment, str):
+            chunks.append(fragment)
+        else:
+            fragments.extend(reversed(fragment.parts))
+    return "".join(chunks)
 
 
 def _extract_dynamic_path_candidates(
     node: ast.AST,
     module_aliases: dict[str, set[str]],
-    cache: Optional[dict[ast.AST, Optional[str]]] = None,
+    cache: Optional[_StaticStringCache] = None,
 ) -> list[str]:
     """Extract path-like string candidates from dynamic expressions."""
     candidates: list[str] = []
