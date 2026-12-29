@@ -1833,7 +1833,21 @@ batch code and return their references. Object collection is opt-in, as
 described below; it does not automatically copy files referenced by objects.</p>
 <p>→ See the <a href="../../api/sessions/">Sessions API</a>.</p>
 <h3 id="collecting-batch-objects">Collecting batch objects<a class="headerlink" href="#collecting-batch-objects" title="Permanent link">&para;</a></h3>
-<p>Declare <code>export_variable</code> on <code>{name}_parallel_execute</code> to keep a serialized
+<p>Arbitrary-object batch export and collection are <strong>disabled by default</strong>.
+Only the server operator can enable them by setting
+<code>ServerConfig(allow_unsafe_batch_exports=True, ...)</code> for trusted-code workloads.
+There is no agent-controlled opt-in: setting <code>export_variable</code> alone is rejected
+before workers or staging files are created. Collection is also rejected while
+the policy is disabled, including for previously staged snapshots.</p>
+<p><code>dill</code> serialization can invoke object hooks in the child, and loading a
+snapshot can execute reconstruction callables in the parent kernel outside
+submitted-code validation. Staging-file identity checks do not make those
+instructions safe. Do not enable this option for restricted or untrusted code.
+Keep using <code>result_variable</code> JSON/repr summaries and portable data files in
+durable storage instead; broader data collection requires a non-executable
+format, not a validated loader script.</p>
+<p>With the operator opt-in enabled, declare <code>export_variable</code> on
+<code>{name}_parallel_execute</code> to keep a serialized
 snapshot of one top-level variable from each successful child. Keep
 <code>result_variable</code> for small summaries used to choose which objects to collect.
 An optional <code>execution_session_id</code> selects an existing owned <strong>parent</strong>
