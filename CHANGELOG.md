@@ -18,6 +18,9 @@ changes that require action from existing users. Each entry there states who is 
 - Object-transfer request handling consistently enforces server-to-server use
   while preserving supported transfer clients
   ([#445](https://github.com/microsoft/agora-workbench/pull/445)).
+- Development-mode HTTP validation checks browser origins and hosts while
+  preserving native-client workflows and configured trusted-host behavior
+  ([#447](https://github.com/microsoft/agora-workbench/pull/447)).
 
 ### Changed
 
