@@ -132,6 +132,13 @@ def parse_molecule(smiles: str) -> dict:
     infrastructure failures.
     String-construction screening shares concatenation fragments instead of
     retaining a complete string for every cached prefix.
+    Syntax checking always runs in a separate helper process, including when
+    the server and kernel use the same interpreter. Each helper has a 128 MiB
+    virtual-memory limit and a 10-second deadline. Exceeding the memory budget
+    rejects the input with a request to simplify it; compilation and policy
+    screening are never skipped. The helper requires POSIX `resource.RLIMIT_AS`
+    support and fails closed if the limit cannot be applied. These limits apply
+    to validation, not to the execution kernel.
 
 ### Reaching a sidecar from a tool
 

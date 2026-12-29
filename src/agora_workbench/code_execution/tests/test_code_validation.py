@@ -84,6 +84,26 @@ class TestBasicValidation:
         assert resolved == expected
         assert retained_bytes < 8 * len(code)
 
+    def test_host_compilation_is_isolated(self, monkeypatch):
+        def unexpected_compile(*args):
+            pytest.fail("Submitted code must not be compiled in the server process")
+
+        monkeypatch.setattr(syntax_validation, "_parse_and_compile", unexpected_compile)
+        monkeypatch.setattr(syntax_validation, "_limit_validation_memory", unexpected_compile)
+        assert isinstance(syntax_validation.parse_code("value = 1"), ast.Module)
+
+    def test_compilation_memory_budget_rejects_input(self, server, monkeypatch):
+        monkeypatch.setattr(syntax_validation, "_VALIDATION_MEMORY_LIMIT_BYTES", 32 * 1024 * 1024)
+        assert server.validate_code("value = 1") == (True, None)
+
+        code = "value = " + repr("x" * (8 * 1024 * 1024))
+        ok, msg = server.validate_code(code)
+        assert ok is False
+        assert "memory budget" in msg
+        assert "Simplify" in msg
+        assert "operator" not in msg
+        assert server.validate_code("value = 2") == (True, None)
+
     @pytest.mark.parametrize("operands", [1200, 3000])
     def test_interpreter_depth_limit_reported_as_input_error(self, server, operands):
         code = "value = " + " - ".join(["1"] * operands)

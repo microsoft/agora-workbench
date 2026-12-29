@@ -342,6 +342,8 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
         return _validate_code(server, code)
     except RecursionError:
         return False, "Code is too deeply nested to validate. Simplify the expression and try again."
+    except MemoryError:
+        return False, "Code exceeds the validation memory budget. Simplify the code and try again."
 
 
 def _validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optional[str]]:

@@ -11,6 +11,19 @@ import sys
 from pathlib import Path
 
 
+_VALIDATION_MEMORY_LIMIT_BYTES = 128 * 1024 * 1024
+
+
+def _limit_validation_memory(budget):
+    import resource
+
+    if budget <= 0:
+        raise ValueError("Validation memory budget must be positive")
+    inherited = resource.getrlimit(resource.RLIMIT_AS)
+    limit = min([budget] + [value for value in inherited if value != resource.RLIM_INFINITY])
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+
+
 def _parse_and_compile(code):
     tree = ast.parse(code)
     compile(tree, "<unknown>", "exec", flags=getattr(ast, "PyCF_ALLOW_TOP_LEVEL_AWAIT", 0), dont_inherit=True)
@@ -107,11 +120,9 @@ def _decode_tree(value):
 
 def parse_code(code: str, python_executable=None) -> ast.Module:
     """Return a policy-walkable AST compiled by the configured interpreter."""
-    if python_executable is None or str(python_executable) == sys.executable:
-        return _parse_and_compile(code)
-
+    python_executable = sys.executable if python_executable is None else str(python_executable)
     result = subprocess.run(
-        [str(python_executable), "-I", "-S", str(Path(__file__).resolve())],
+        [python_executable, "-I", "-S", str(Path(__file__).resolve()), str(_VALIDATION_MEMORY_LIMIT_BYTES)],
         input=code,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -123,6 +134,8 @@ def parse_code(code: str, python_executable=None) -> ast.Module:
     if "error" in response:
         if response.get("error_type") == "RecursionError":
             raise RecursionError(response["error"])
+        if response.get("error_type") == "MemoryError":
+            raise MemoryError(response["error"])
         raise SyntaxError(response["error"])
     tree = _decode_tree(response["tree"])
     if not isinstance(tree, ast.Module):
@@ -130,10 +143,15 @@ def parse_code(code: str, python_executable=None) -> ast.Module:
     return tree
 
 
+def _write_validation_response():
+    tree = _parse_and_compile(sys.stdin.buffer.read().decode("utf-8"))
+    sys.stdout.write(json.dumps({"tree": _encode_tree(tree)}))
+
+
 if __name__ == "__main__":
+    _limit_validation_memory(int(sys.argv[1]) if len(sys.argv) > 1 else _VALIDATION_MEMORY_LIMIT_BYTES)
     try:
-        tree = _parse_and_compile(sys.stdin.buffer.read().decode("utf-8"))
-        response = {"tree": _encode_tree(tree)}
-    except (SyntaxError, ValueError, RecursionError) as exc:
+        _write_validation_response()
+    except (SyntaxError, ValueError, RecursionError, MemoryError) as exc:
         response = {"error": str(exc), "error_type": type(exc).__name__}
-    print(json.dumps(response))
+        print(json.dumps(response))
