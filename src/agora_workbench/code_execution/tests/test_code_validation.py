@@ -1,17 +1,20 @@
 """Tests for code validation / filesystem screening in CodeExecutionServer."""
 
 import ast
+import shutil
+import sys
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
 
-from .. import CodeExecutionServer, code_execution
+from .. import CodeExecutionServer, code_execution, syntax_validation
 from ..auth import create_noop_auth_config
 from ..code_execution_models import ServerConfig
 
 
-@pytest.fixture
-def server():
+@pytest.fixture(params=["host", "configured"])
+def server(request, tmp_path):
     """Create a minimal CodeExecutionServer for validation tests (no env build)."""
     config = ServerConfig(
         name="test",
@@ -19,7 +22,12 @@ def server():
         description="Test environment",
         dependency_file="# empty",
     )
-    return CodeExecutionServer(server_config=config, auth_config=create_noop_auth_config())
+    server = CodeExecutionServer(server_config=config, auth_config=create_noop_auth_config())
+    if request.param == "configured":
+        python = tmp_path / "python"
+        python.symlink_to(sys.executable)
+        server._python_executable = python
+    return server
 
 
 # =====================================================================
@@ -51,9 +59,31 @@ class TestBasicValidation:
     @pytest.mark.parametrize(
         "code",
         [
+            "return 1",
+            "break",
+            "continue",
+            "nonlocal missing",
+            "def duplicate(value, value):\n    pass",
+            "value = 1\nfrom __future__ import annotations",
+        ],
+    )
+    def test_compilation_errors_rejected(self, server, code):
+        ok, msg = server.validate_code(code)
+        assert ok is False
+        assert "SyntaxError" in msg
+        assert "line " in msg
+
+    @pytest.mark.parametrize(
+        "code",
+        [
             "snippet = '''!echo example\n%%bash\n%system echo example'''\nprint(snippet)",
             "value = 5 % 2  # !echo example; %%bash; %system\nprint(value)",
             "import asyncio\nawait asyncio.sleep(0)",
+            "assert False, 'validation must not execute submitted code'",
+            "async for value in stream:\n    pass",
+            "async with manager:\n    pass",
+            "values = [b'\\xff', 2j, ..., 1e309]",
+            "label = 'λ é 日本語'",
         ],
     )
     def test_valid_python_remains_allowed(self, server, code):
@@ -67,6 +97,8 @@ class TestBasicValidation:
             pytest.param("%system echo example", id="line-magic"),
             pytest.param("output = !echo example", id="shell-capture"),
             pytest.param("value = 1\n!echo example", id="mixed-python"),
+            pytest.param("return 1", id="return-outside-function"),
+            pytest.param("break", id="break-outside-loop"),
         ],
     )
     @pytest.mark.parametrize(
@@ -97,6 +129,93 @@ class TestBasicValidation:
             assert "valid Python" in result.error
 
         execute.assert_not_awaited()
+
+
+class TestExecutionInterpreterGrammar:
+    @pytest.fixture
+    def python312(self):
+        python = shutil.which("python3.12")
+        if python is None:
+            pytest.skip("Python 3.12 is not installed")
+        return Path(python)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "type Alias = int",
+            "def identity[T](value: T) -> T:\n    return value",
+            'value = f"{dict(key="value")}"',
+        ],
+    )
+    def test_python312_syntax_accepted(self, server, python312, code):
+        server._python_executable = python312
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize(
+        "code,expected",
+        [
+            ("import subprocess", "not allowed"),
+            ("import os as operating\nlisting = operating.listdir\nlisting('.')", "not allowed"),
+            ("path = '/etc/data.csv'", "outside the allowed"),
+            ("type Restricted = '/etc/data.csv'", "outside the allowed"),
+            ("def annotated[T: '/etc/data.csv']():\n    pass", "outside the allowed"),
+            ("!echo example", "SyntaxError"),
+            ("return 1", "SyntaxError"),
+        ],
+    )
+    def test_policy_applied_to_python312_syntax(self, server, python312, code, expected):
+        server._python_executable = python312
+        ok, msg = server.validate_code(f"type Alias = int\n{code}")
+        assert ok is False
+        assert expected in msg
+
+    def test_configured_policy_preserved(self, server, python312):
+        server._python_executable = python312
+        server._BLOCKED_MODULES = {"math"}
+        ok, msg = server.validate_code("type Alias = int\nimport math")
+        assert ok is False
+        assert "not allowed" in msg
+        server._ALLOWED_PATH_PREFIXES = ("/custom",)
+        assert server.validate_code("type Alias = int\npath = '/custom/data.csv'") == (True, None)
+
+    def test_older_interpreter_rejects_new_syntax(self, server):
+        python = shutil.which("python3.11")
+        if python is None:
+            pytest.skip("Python 3.11 is not installed")
+        server._python_executable = Path(python)
+        ok, msg = server.validate_code("type Alias = int")
+        assert ok is False
+        assert "SyntaxError" in msg
+
+    def test_unavailable_interpreter_does_not_fall_back(self, server, tmp_path):
+        server._python_executable = tmp_path / "missing-python"
+        ok, msg = server.validate_code("print('hello')")
+        assert ok is False
+        assert "execution interpreter" in msg
+
+    def test_interpreter_timeout_rejected(self, server, monkeypatch, tmp_path):
+        server._python_executable = tmp_path / "python"
+
+        def timed_out(*args, **kwargs):
+            raise syntax_validation.subprocess.TimeoutExpired(cmd="python", timeout=10)
+
+        monkeypatch.setattr(syntax_validation.subprocess, "run", timed_out)
+        ok, msg = server.validate_code("print('hello')")
+        assert ok is False
+        assert "execution interpreter" in msg
+
+    def test_legacy_argument_nodes_preserve_policy(self, server, monkeypatch):
+        code = "def helper(value='/etc/data.csv'):\n    return value"
+        tree = ast.parse(code)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.arguments):
+                del node.posonlyargs
+        restored = syntax_validation._decode_tree(syntax_validation._encode_tree(tree))
+        monkeypatch.setattr(code_execution, "parse_code", lambda *_: restored)
+
+        ok, msg = server.validate_code(code)
+        assert ok is False
+        assert "outside the allowed" in msg
 
 
 # =====================================================================

@@ -120,6 +120,11 @@ def parse_molecule(smiles: str) -> dict:
 !!! info "Kernel Python version"
     The execution kernel can run any Python ≥ 3.6. The server's injected infrastructure is compatible with Python 3.6+, so tool packages may target older runtimes (e.g., legacy ML stacks with Python 3.6–3.9). The server process itself requires Python ≥ 3.11.
 
+    Code validation uses the configured kernel interpreter's grammar, including a
+    compile-only check, before applying the server's policy screening. Top-level
+    `await` is accepted when the interpreter supports it; IPython magics and shell
+    escapes are not supported. Validation does not execute submitted code.
+
 ### Reaching a sidecar from a tool
 
 Tool code runs in a **fresh kernel process per session**, so loading an

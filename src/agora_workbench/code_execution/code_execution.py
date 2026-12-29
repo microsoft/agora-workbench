@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import os
+import subprocess
 import sys
 from collections import deque
 from typing import Any, Awaitable, Callable, Optional, TYPE_CHECKING
@@ -23,6 +24,7 @@ from .code_extraction import (
     replace_literals_in_source,
 )
 from .sessions import get_current_user_identity, set_current_session
+from .syntax_validation import parse_code
 
 if TYPE_CHECKING:
     from . import CodeExecutionServer
@@ -308,8 +310,8 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
         not a security sandbox for hostile code. Runtime filesystem access
         is governed by the kernel's OS permissions, not these source checks.
 
-        Only syntactically valid Python is accepted. IPython magics and
-        shell escapes are not supported.
+        Only Python that compiles with the configured execution interpreter
+        is accepted. IPython magics and shell escapes are not supported.
 
         This implementation performs three layers of screening:
 
@@ -341,11 +343,14 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
 
     # --- AST-based analysis ---
     try:
-        tree = ast.parse(code)
+        tree = parse_code(code, server._python_executable)
     except SyntaxError as exc:
         return False, (
             f"Code must be valid Python. SyntaxError: {exc}. IPython magics and shell escapes are not supported."
         )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        LOGGER.warning("Code validation failed with the execution interpreter", exc_info=True)
+        return False, "Unable to validate code with the execution interpreter. Contact the server operator."
 
     blocked_calls = server._BLOCKED_FS_CALLS
     blocked_dangerous_calls = getattr(server, "_BLOCKED_DANGEROUS_CALLS", set())
