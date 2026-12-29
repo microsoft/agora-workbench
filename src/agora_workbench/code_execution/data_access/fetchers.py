@@ -20,6 +20,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 from urllib.parse import unquote, urlsplit
@@ -60,6 +61,18 @@ _LOCAL_READ_POLICIES: ContextVar[tuple[tuple["LocalFileFetcher", bool], ...]] = 
     "agora_local_read_policies", default=()
 )
 
+
+@dataclass
+class _CatalogRead:
+    """Revocable access to one fetcher's resolved locator for one operation."""
+
+    fetcher: object
+    locator: str
+    active: bool = True
+
+
+_CATALOG_READ: ContextVar[_CatalogRead | None] = ContextVar("agora_catalog_read", default=None)
+
 # Tunable via environment variables for deployment-specific optimization.
 # Parallel streams for large blob downloads (default: 4).
 _BLOB_MAX_CONCURRENCY = int(os.getenv("MCP_BLOB_MAX_CONCURRENCY", "4"))
@@ -90,6 +103,26 @@ class AssetFetcher(ABC):
                        (e.g. local filesystem).
         """
         self.credential = credential
+
+    @contextmanager
+    def _catalog_read(self, qualified_name: str) -> Iterator[None]:
+        authorization = _CatalogRead(self, qualified_name)
+        token = _CATALOG_READ.set(authorization)
+        try:
+            yield
+        finally:
+            # Child tasks may retain a copied context after this operation returns.
+            authorization.active = False
+            _CATALOG_READ.reset(token)
+
+    def _is_catalog_read(self, qualified_name: str) -> bool:
+        authorization = _CATALOG_READ.get()
+        return (
+            authorization is not None
+            and authorization.active
+            and authorization.fetcher is self
+            and authorization.locator == qualified_name
+        )
 
     @abstractmethod
     async def fetch(self, qualified_name: str) -> Any:
@@ -287,7 +320,9 @@ class BlobFetcher(AssetFetcher):
         """
         # Parse the URL first to sanitize for logging (removes query params like SAS tokens)
         storage_account, container, blob_path = self._parse_blob_url(qualified_name)
-        self._require_allowed(storage_account, container, blob_path)
+        self._require_allowed(
+            storage_account, container, blob_path, allow_reserved=self._is_catalog_read(qualified_name)
+        )
         sanitized_url = f"{storage_account}/{container}/{blob_path}"
         LOGGER.info(f"Fetching blob asset: {sanitized_url}")
 
@@ -349,7 +384,7 @@ class BlobFetcher(AssetFetcher):
             dest_path,
             options=options,
             context=context,
-            allow_reserved=False,
+            allow_reserved=self._is_catalog_read(qualified_name),
         )
 
     async def _fetch_catalog_to_file_result(
@@ -361,13 +396,8 @@ class BlobFetcher(AssetFetcher):
         context: RequestContext | None = None,
     ) -> TransferResult:
         """Download a locator returned by an authorized catalog resolver."""
-        return await self._fetch_to_file_result(
-            qualified_name,
-            dest_path,
-            options=options,
-            context=context,
-            allow_reserved=True,
-        )
+        with self._catalog_read(qualified_name):
+            return await self.fetch_to_file_result(qualified_name, dest_path, options=options, context=context)
 
     async def _fetch_to_file_result(
         self,
@@ -594,7 +624,11 @@ class LocalFileFetcher(AssetFetcher):
             FileNotFoundError: If the file does not exist.
             PermissionError: If the resolved path is outside *allowed_roots*.
         """
-        path, descriptor = self._open_checked(qualified_name)
+        path, descriptor = (
+            self._open_checked(qualified_name, allow_reserved=True)
+            if self._is_catalog_read(qualified_name)
+            else self._open_checked(qualified_name)
+        )
         LOGGER.info(f"Reading local file: {path}")
         with os.fdopen(descriptor, "rb", closefd=True) as input_file:
             data = input_file.read()
@@ -645,7 +679,7 @@ class LocalFileFetcher(AssetFetcher):
             dest_path,
             options=options,
             context=context,
-            allow_reserved=False,
+            allow_reserved=self._is_catalog_read(qualified_name),
         )
 
     async def _fetch_catalog_to_file_result(
@@ -657,13 +691,8 @@ class LocalFileFetcher(AssetFetcher):
         context: RequestContext | None = None,
     ) -> TransferResult:
         """Copy a provider-owned locator returned by an authorized catalog."""
-        return await self._fetch_to_file_result(
-            qualified_name,
-            dest_path,
-            options=options,
-            context=context,
-            allow_reserved=True,
-        )
+        with self._catalog_read(qualified_name):
+            return await self.fetch_to_file_result(qualified_name, dest_path, options=options, context=context)
 
     async def _fetch_to_file_result(
         self,

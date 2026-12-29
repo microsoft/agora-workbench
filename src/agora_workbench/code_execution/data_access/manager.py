@@ -622,6 +622,7 @@ class DataLakeDataManager:
                 context=context,
                 transfer_options=transfer_options,
                 trusted_catalog_reference=trusted_catalog_reference,
+                read_policies=read_policies,
             )
 
     async def _dispatch_asset_to_file(
@@ -632,6 +633,7 @@ class DataLakeDataManager:
         context: RequestContext | None,
         transfer_options: TransferOptions | None,
         trusted_catalog_reference: bool,
+        read_policies: ExitStack,
     ) -> int:
         # Find appropriate fetcher
         for fetcher in self._fetchers:
@@ -656,8 +658,10 @@ class DataLakeDataManager:
                         await catalog_fetcher.close()
                     return result.bytes_transferred
                 if trusted_catalog_reference:
+                    if isinstance(fetcher, AssetFetcher):
+                        read_policies.enter_context(fetcher._catalog_read(qualified_name))
                     catalog_fetch = getattr(fetcher, "_fetch_catalog_to_file_result", None)
-                    if callable(catalog_fetch):
+                    if callable(catalog_fetch) and "fetch_to_file" not in getattr(fetcher, "__dict__", {}):
                         result = await catalog_fetch(
                             qualified_name,
                             dest_path,

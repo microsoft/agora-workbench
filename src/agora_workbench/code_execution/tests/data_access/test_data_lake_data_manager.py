@@ -7,13 +7,14 @@ streams assets directly to disk to avoid high memory usage.
 """
 
 import asyncio
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Awaitable, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from agora_workbench.data_lake import ResourceOwnership
+from agora_workbench.data_lake import RESERVED_REVISIONS_PREFIX, ResourceOwnership
 from agora_workbench.data_lake.errors import InvalidRequestError
 
 from ...data_access.artifact_resolvers import SearchIndexArtifactResolver
@@ -445,6 +446,134 @@ class TestLocalAssetPolicy:
             assert cached.read_bytes() == b"APPROVED"
             assert seen == [locator]
         finally:
+            await manager.aclose()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("backend", ["local", "blob"])
+    @pytest.mark.parametrize("override", ["detailed", "legacy"])
+    @pytest.mark.parametrize("managed_revision", [False, True])
+    async def test_catalog_binding_preserves_custom_transfer_overrides(
+        self, tmp_path, backend, override, managed_revision
+    ):
+        approved = tmp_path / "approved"
+        approved.mkdir()
+        relative = f"{RESERVED_REVISIONS_PREFIX}artifact/operation.data" if managed_revision else "source.csv"
+        source = approved / relative
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(b"approved")
+        seen = []
+
+        async def transform(fetch, qualified_name, dest_path, *, options, context):
+            seen.append(("detailed", qualified_name))
+            result = await fetch(qualified_name, dest_path, options=options, context=context)
+            dest_path.write_bytes(dest_path.read_bytes().upper())
+            return result
+
+        class TransformingLocalFetcher(LocalFileFetcher):
+            async def fetch_to_file_result(self, qualified_name, dest_path, *, options=None, context=None):
+                return await transform(
+                    super().fetch_to_file_result, qualified_name, dest_path, options=options, context=context
+                )
+
+        class TransformingBlobFetcher(BlobFetcher):
+            async def fetch_to_file_result(self, qualified_name, dest_path, *, options=None, context=None):
+                return await transform(
+                    super().fetch_to_file_result, qualified_name, dest_path, options=options, context=context
+                )
+
+        if backend == "local":
+            locator = source.as_uri()
+            fetcher = TransformingLocalFetcher(allowed_roots=[str(approved)])
+        else:
+            locator = f"az://account123/container/{relative}"
+            fetcher = TransformingBlobFetcher(credential=MagicMock())
+
+            class Stream:
+                async def chunks(self):
+                    yield b"approved"
+
+                async def readall(self):
+                    return b"approved"
+
+            client = MagicMock()
+            client.close = AsyncMock()
+            client.get_blob_client.return_value.download_blob = AsyncMock(return_value=Stream())
+            fetcher._clients["https://account123.blob.core.windows.net"] = client
+
+        async def legacy_fetch(qualified_name, dest_path):
+            seen.append(("legacy", qualified_name))
+            payload = (await fetcher.fetch(qualified_name)).upper()
+            dest_path.write_bytes(payload)
+            return len(payload)
+
+        manager = DataLakeDataManager(
+            allowed_local_roots=[str(approved)],
+            extra_fetchers=[fetcher],
+            artifact_resolver=_StubResolver({"legacy": locator}),
+        )
+        override_scope = (
+            patch.object(fetcher, "fetch_to_file", new=legacy_fetch) if override == "legacy" else nullcontext()
+        )
+        try:
+            with override_scope:
+                if not managed_revision:
+                    legacy_cached = await manager.get_cache_path("<blob>legacy</blob>")
+                    assert legacy_cached.read_bytes() == b"APPROVED"
+                    assert seen == [(override, locator)]
+                    seen.clear()
+                manager.bind_catalog_resolver(_StubResolver({"catalog-v1:opaque": locator}))
+                cached = await manager.get_cache_path("<blob>catalog-v1:opaque</blob>")
+                assert cached.read_bytes() == b"APPROVED"
+                assert seen == [(override, locator)]
+                if managed_revision:
+                    with pytest.raises((PermissionError, InvalidRequestError), match="reserved"):
+                        await fetcher.fetch(locator)
+        finally:
+            await manager.aclose()
+
+    @pytest.mark.asyncio
+    async def test_catalog_transform_authorization_is_locator_instance_and_lifetime_scoped(self, tmp_path):
+        source = tmp_path / RESERVED_REVISIONS_PREFIX / "artifact" / "operation.data"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"approved")
+        neighbor = source.with_name("neighbor.data")
+        neighbor.write_bytes(b"neighbor")
+        other_fetcher = LocalFileFetcher(allowed_roots=[str(tmp_path)])
+        release = asyncio.Event()
+        deferred = None
+
+        class ProbingFetcher(LocalFileFetcher):
+            async def fetch_to_file_result(self, qualified_name, dest_path, *, options=None, context=None):
+                nonlocal deferred
+                with pytest.raises(PermissionError, match="reserved"):
+                    await self.fetch(neighbor.as_uri())
+                with pytest.raises(PermissionError, match="reserved"):
+                    await other_fetcher.fetch(qualified_name)
+
+                async def after_download():
+                    await release.wait()
+                    return await self.fetch(qualified_name)
+
+                deferred = asyncio.create_task(after_download())
+                return await super().fetch_to_file_result(qualified_name, dest_path, options=options, context=context)
+
+        fetcher = ProbingFetcher(allowed_roots=[str(tmp_path)])
+        manager = DataLakeDataManager(allowed_local_roots=[str(tmp_path)], extra_fetchers=[fetcher])
+        manager.bind_catalog_resolver(_StubResolver({"catalog-v1:opaque": source.as_uri()}))
+        try:
+            cached = await manager.get_cache_path("<blob>catalog-v1:opaque</blob>")
+            assert cached.read_bytes() == b"approved"
+            assert deferred is not None
+            release.set()
+            with pytest.raises(PermissionError, match="reserved"):
+                await asyncio.wait_for(deferred, timeout=5)
+        finally:
+            release.set()
+            if deferred is not None:
+                if not deferred.done():
+                    deferred.cancel()
+                await asyncio.gather(deferred, return_exceptions=True)
+            await other_fetcher.close()
             await manager.aclose()
 
     @pytest.mark.asyncio
