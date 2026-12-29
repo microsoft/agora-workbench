@@ -828,6 +828,35 @@ development data. Production mixed-trust deployments must use a caller-aware
 provider adapter and policy composition rather than treating tool access or
 SQLite read-only access as authorization.
 
+Legacy discovery preserves `<local>` load paths for local artifacts and returns
+opaque `<blob>id</blob>` load paths for blob-backed artifacts. Configure the
+execution sessions to resolve these IDs against the same `CatalogToolsContext`,
+rather than the default Azure Search resolver:
+
+```python
+from agora_workbench.code_execution import CodeExecutionServer
+from agora_workbench.code_execution.catalog_tools import register_catalog_tools
+from agora_workbench.code_execution.sessions import SessionConfig, SessionManager
+from agora_workbench.data_lake.execution import DataLakeDataManager
+
+# context and server_config are initialized by the application.
+session_manager = SessionManager(
+    SessionConfig(
+        data_manager_factory=lambda session_context: DataLakeDataManager(
+            artifact_resolver=context.artifact_resolver,
+            allowed_local_roots=["/srv/public-data"],
+        ),
+    ),
+)
+server = CodeExecutionServer(server_config, session_manager=session_manager)
+register_catalog_tools(server.mcp, context)
+```
+
+The resolver borrows the shared database; session cleanup does not close it.
+Local artifacts still require approved local roots. Blob storage URLs must not
+be wrapped in `<local>` tags. These are asset-resolution checks, not an OS
+sandbox for executed Python.
+
 `ResourceLease` records whether a supplied resource is `OWNED` or `BORROWED`.
 Close only owned resources. A resolver or manager may close a client it creates,
 but must not close a credential or other resource borrowed from its caller.

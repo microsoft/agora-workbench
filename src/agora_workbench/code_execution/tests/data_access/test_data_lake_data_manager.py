@@ -17,7 +17,7 @@ from agora_workbench.data_lake import ResourceOwnership
 from agora_workbench.data_lake.errors import InvalidRequestError
 
 from ...data_access.artifact_resolvers import SearchIndexArtifactResolver
-from ...data_access.fetchers import AssetFetcher, BlobFetcher
+from ...data_access.fetchers import AssetFetcher, BlobFetcher, LocalFileFetcher
 from ...data_access.manager import DataLakeDataManager, _catalog_integration_data_manager
 from ...sessions import Session
 
@@ -312,6 +312,36 @@ class TestLocalAssetPolicy:
         try:
             with pytest.raises(PermissionError, match="outside allowed roots"):
                 await manager.get_cache_path(f"<blob>{artifact_id}</blob>")
+        finally:
+            await manager.aclose()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("root_policy", ["omitted", "empty", "allowed"])
+    @pytest.mark.parametrize("fetcher_kind", ["local", "custom"])
+    @pytest.mark.parametrize("locator_kind", ["absolute", "file-uri", "relative"])
+    async def test_catalog_local_policy_precedes_extra_fetchers(
+        self, tmp_path, monkeypatch, root_policy, fetcher_kind, locator_kind
+    ):
+        source = tmp_path / "catalog.csv"
+        source.write_bytes(b"catalog")
+        locator = {"absolute": str(source), "file-uri": source.as_uri(), "relative": "catalog.csv"}[locator_kind]
+        monkeypatch.chdir(tmp_path)
+        fetcher = (
+            LocalFileFetcher(allowed_roots=[str(tmp_path)]) if fetcher_kind == "local" else RecordingFetcher(b"custom")
+        )
+        roots = {"omitted": None, "empty": [], "allowed": [str(tmp_path)]}
+        manager = DataLakeDataManager(allowed_local_roots=roots[root_policy], extra_fetchers=[fetcher])
+        manager.bind_catalog_resolver(_StubResolver({"catalog-v1:opaque": locator}))
+        try:
+            with patch.object(fetcher, "can_handle", return_value=True) as can_handle:
+                if root_policy == "empty":
+                    with pytest.raises(PermissionError, match="outside allowed roots"):
+                        await manager.get_cache_path("<blob>catalog-v1:opaque</blob>")
+                    can_handle.assert_not_called()
+                else:
+                    cached = await manager.get_cache_path("<blob>catalog-v1:opaque</blob>")
+                    assert cached.read_bytes() == (b"catalog" if fetcher_kind == "local" else b"custom")
+                    can_handle.assert_called_once_with(locator)
         finally:
             await manager.aclose()
 

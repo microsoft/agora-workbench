@@ -3,6 +3,9 @@
 import pytest
 from unittest.mock import AsyncMock, MagicMock
 
+from agora_workbench.data_lake.errors import InvalidRequestError
+from agora_workbench.data_lake.execution import AssetFetcher, DataLakeDataManager
+
 from ....data_access.catalog.config import CatalogConfig, SearchConfig
 from ....data_access.catalog.db import CatalogDB
 from ....catalog_tools import CatalogToolsContext, register_catalog_admin_tools, register_catalog_tools
@@ -102,6 +105,70 @@ class TestGetArtifact:
     async def test_nonexistent_artifact(self, tools):
         result = await tools["get_artifact"]("nonexistent")
         assert "error" in result
+
+
+@pytest.mark.parametrize("tool_name", ["search_data", "get_artifact"])
+@pytest.mark.parametrize("scheme", ["local", "file", "az", "abfss", "https"])
+async def test_legacy_discovery_load_path_resolves_through_catalog(tools, ctx, tmp_path, tool_name, scheme):
+    source = tmp_path / "roundtrip.csv"
+    source.write_bytes(b"payload")
+    storage_uri = {
+        "local": str(source),
+        "file": source.as_uri(),
+        "az": "az://account/container/roundtrip.csv",
+        "abfss": "abfss://container@account.dfs.core.windows.net/roundtrip.csv",
+        "https": "https://account.blob.core.windows.net/container/roundtrip.csv",
+    }[scheme]
+    ctx.db.upsert_artifact(
+        artifact_id="roundtrip",
+        source_id="roundtrip-source",
+        name="roundtrip.csv",
+        storage_uri=storage_uri,
+        source_type="local" if scheme in {"local", "file"} else "blob",
+        indexed_at="2026-01-01T00:00:00Z",
+        embedding=[1.0, 0.0, 0.0, 0.0],
+    )
+    if tool_name == "search_data":
+        hits = await tools[tool_name]("")
+        hit = next(hit for hit in hits if hit["id"] == "roundtrip")
+    else:
+        hit = await tools[tool_name]("roundtrip")
+    local = scheme in {"local", "file"}
+    assert hit["load_path"] == (f"<local>{storage_uri}</local>" if local else "<blob>roundtrip</blob>")
+
+    fetched = []
+
+    class CatalogFetcher(AssetFetcher):
+        def can_handle(self, qualified_name):
+            return qualified_name == storage_uri
+
+        async def fetch(self, qualified_name):
+            raise AssertionError("Expected streaming fetch")
+
+        async def fetch_to_file(self, qualified_name, dest_path):
+            fetched.append(qualified_name)
+            dest_path.write_bytes(b"payload")
+            return len(b"payload")
+
+    manager = DataLakeDataManager(
+        artifact_resolver=None if local else ctx.artifact_resolver,
+        allowed_local_roots=[str(tmp_path)] if local else [],
+        extra_fetchers=[CatalogFetcher()],
+        credential=MagicMock(),
+    )
+    try:
+        cached = await manager.get_cache_path(hit["load_path"])
+        assert cached.read_bytes() == b"payload"
+        assert fetched == [storage_uri]
+        if not local:
+            with pytest.raises(InvalidRequestError, match="filesystem paths or file://"):
+                await manager.get_cache_path(f"<local>{storage_uri}</local>")
+            with pytest.raises(ValueError, match="Artifact not found"):
+                await manager.get_cache_path("<blob>not-in-catalog</blob>")
+        assert fetched == [storage_uri]
+    finally:
+        await manager.aclose()
+    assert ctx.db.get_artifact("roundtrip") is not None
 
 
 class TestListDomains:

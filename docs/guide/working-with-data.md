@@ -128,7 +128,9 @@ Pass this `session_manager` to `CodeExecutionServer`. Use trusted server
 configuration to choose any caller-specific roots. `None` and an empty list
 add no directories beyond the manager's private cache. Custom fetchers retain
 priority, but local references must pass the same path and root checks before
-cache reuse or fetcher dispatch.
+cache reuse or fetcher dispatch. Resolved local catalog paths also pass the
+manager's root checks before any custom fetcher is dispatched, unless catalog
+access uses the omitted-roots exemption described below.
 
 Authorized catalog resolution and server-configured startup assets retain
 their separate access paths; they do not widen caller-supplied local references.

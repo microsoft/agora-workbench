@@ -5,17 +5,41 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from typing import Any, Optional, TYPE_CHECKING
+from urllib.parse import urlsplit
 
 from fastmcp import Context
 
 if TYPE_CHECKING:
     from fastmcp import FastMCP
 
+    from agora_workbench.data_lake.protocols import ArtifactResolver
+
 from . import agent_guidance
 from .data_access.catalog import CatalogConfig, CatalogDB
 from .data_access.catalog.embeddings import EmbeddingProvider
 
 LOGGER = logging.getLogger(__name__)
+
+
+def _legacy_load_path(artifact_id: str, storage_uri: str) -> str:
+    if urlsplit(storage_uri).scheme in {"", "file"}:
+        return f"<local>{storage_uri}</local>"
+    return f"<blob>{artifact_id}</blob>"
+
+
+class _LegacyCatalogArtifactResolver:
+    """Resolve legacy catalog IDs without taking ownership of the shared DB."""
+
+    unavailable_reason = None
+
+    def __init__(self, db: CatalogDB):
+        self._db = db
+
+    async def resolve(self, artifact_id: str) -> str:
+        record = self._db.get_artifact(artifact_id)
+        if record is None or not record.storage_uri:
+            raise ValueError("Artifact not found in the legacy catalog.")
+        return record.storage_uri
 
 
 @dataclass
@@ -25,6 +49,11 @@ class CatalogToolsContext:
     db: CatalogDB
     embedding_provider: Optional[EmbeddingProvider]
     config: CatalogConfig
+
+    @property
+    def artifact_resolver(self) -> ArtifactResolver:
+        """Create a session resolver for this unscoped catalog's load paths."""
+        return _LegacyCatalogArtifactResolver(self.db)
 
 
 def register_catalog_tools(
@@ -40,6 +69,8 @@ def register_catalog_tools(
     The synchronous ``CatalogDB`` is not yet a caller-aware ``CatalogProvider``
     adapter. This compatibility surface is unscoped and is appropriate only
     where every registered artifact is already authorized to every caller.
+    Configure session data managers with ``artifact_resolver=ctx.artifact_resolver``
+    to resolve the returned ``load_path`` references against this same catalog.
     """
     registration_state = getattr(mcp, "__dict__", {}).get("_agora_catalog_tool_mode")
     if registration_state is not None:
@@ -66,7 +97,8 @@ def register_catalog_tools(
         """Search the data catalog for artifacts matching a query.
 
         Uses hybrid keyword + vector search to find relevant data files. To load
-        a hit, paste its ``load_path`` (``<local>...</local>``) into
+        a hit, paste its ``load_path`` (``<local>...</local>`` for local files or
+        ``<blob>...</blob>`` for remote catalog artifacts) into
         ``execute_*_code``; the platform fetches it and substitutes a local path.
 
         If the result list is empty, no data matched — broaden or rephrase the
@@ -100,13 +132,8 @@ def register_catalog_tools(
         )
         hits = [r.to_dict() for r in results]
         for hit in hits:
-            uri = hit.get("storage_uri")
-            if uri:
-                # Ready-to-use reference: paste this into execute_*_code to load the
-                # file. The platform fetches it into the sandbox and substitutes a
-                # local Path. The raw storage_uri is server-side and not readable
-                # from the sandbox (only /tmp is).
-                hit["load_path"] = f"<local>{uri}</local>"
+            if hit.get("storage_uri"):
+                hit["load_path"] = _legacy_load_path(hit["id"], hit["storage_uri"])
         if activity_publisher is not None:
             # Tag the event with the calling MCP session so the UI groups the
             # search under the same lane as that conversation's other events.
@@ -147,9 +174,8 @@ def register_catalog_tools(
                 "and use the 'id' from a search_data hit."
             }
         data = record.to_dict()
-        uri = data.get("storage_uri")
-        if uri:
-            data["load_path"] = f"<local>{uri}</local>"
+        if data.get("storage_uri"):
+            data["load_path"] = _legacy_load_path(data["id"], data["storage_uri"])
         return data
 
     async def list_domains() -> list[str]:
@@ -198,9 +224,9 @@ def register_catalog_tools(
             "Search the data catalog for files and datasets matching a natural-language query. "
             "Each result includes a `load_path` — paste that exact string into your "
             "execute_*_code (e.g. `pypsa.Network(load_path)` or `pd.read_csv(load_path)`) to load "
-            "the file: the platform fetches it into the sandbox and substitutes a local Path. "
-            "Do NOT pass the raw `storage_uri` or the artifact `id` to open the file — they are "
-            "server-side and not readable from the sandbox. Supports filtering by domain and storage type."
+            "the file: the platform fetches it into the session cache and substitutes a local Path. "
+            "Use the `load_path`, not a raw `storage_uri` or artifact `id`, so the platform can "
+            "resolve and fetch the asset. Supports filtering by domain and storage type."
         ),
     )(search_data)
 
