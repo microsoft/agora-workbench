@@ -538,6 +538,7 @@ def _references_kernel_control(node: ast.AST, tainted_vars: dict[str, set[str]],
             sources = _resolve_rhs_sources(node, tainted_vars)
     elif isinstance(node, ast.alias):
         names.add(node.name.rsplit(".", 1)[-1])
+        sources = tainted_vars.get(node.asname or node.name.split(".")[0], set())
     elif isinstance(node, (ast.Call, ast.Subscript)):
         sources = _resolve_rhs_sources(node, tainted_vars)
     return bool(names & accessors) or any(
@@ -822,7 +823,6 @@ def _build_taint_set(
     bindings: list[tuple[str, ast.expr]] = []
     # Loop elements and parameter defaults may be string data rather than modules.
     value_bindings: list[tuple[str, ast.expr]] = []
-    iterable_bindings: list[tuple[str, ast.expr]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign):
             for target in node.targets:
@@ -830,11 +830,14 @@ def _build_taint_set(
         elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
             bindings.extend(_assignment_bindings(node.target, node.value))
         elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
-            if isinstance(node.iter, (ast.Tuple, ast.List, ast.Set)):
+            if isinstance(node.iter, (ast.Tuple, ast.List, ast.Set)) and not any(
+                isinstance(item, ast.Starred) for item in node.iter.elts
+            ):
                 for value in node.iter.elts:
                     value_bindings.extend(_assignment_bindings(node.target, value))
             else:
-                iterable_bindings.extend(_assignment_bindings(node.target, node.iter))
+                value = ast.Subscript(value=node.iter, slice=ast.Constant(value=0), ctx=ast.Load())
+                value_bindings.extend(_assignment_bindings(node.target, value))
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             args = node.args
             positional = args.posonlyargs + args.args
@@ -847,8 +850,8 @@ def _build_taint_set(
             )
 
     work_bindings = [
-        (name, part, kind)
-        for group, kind in ((bindings, "binding"), (value_bindings, "value"), (iterable_bindings, "iterable"))
+        (name, part, data_value)
+        for group, data_value in ((bindings, False), (value_bindings, True))
         for name, value in group
         for part in _rhs_source_parts(value)
     ]
@@ -864,11 +867,9 @@ def _build_taint_set(
     while pending:
         index = pending.popleft()
         queued.remove(index)
-        name, value, kind = work_bindings[index]
+        name, value, data_value = work_bindings[index]
         sources = _resolve_rhs_sources(value, tainted)
-        if kind == "iterable":
-            sources = {source[:-2] if source.endswith("[]") else source for source in sources}
-        if kind != "binding":
+        if data_value:
             sources = sources - _FS_DATA_SOURCES
         previous = tainted.setdefault(name, set())
         if not sources - previous:
@@ -884,9 +885,19 @@ def _build_taint_set(
 def _rhs_source_parts(node: ast.expr) -> list[ast.expr]:
     """Distribute source unions while retaining lookup and container boundaries."""
     if isinstance(node, (ast.Tuple, ast.List)):
-        return [type(node)(elts=[part], ctx=node.ctx) for item in node.elts for part in _rhs_source_parts(item)]
+        return [
+            type(node)(
+                elts=[ast.Starred(value=part, ctx=item.ctx) if isinstance(item, ast.Starred) else part], ctx=node.ctx
+            )
+            for item in node.elts
+            for part in _rhs_source_parts(item)
+        ]
     if isinstance(node, ast.Dict):
-        return [ast.Dict(keys=[None], values=[part]) for value in node.values for part in _rhs_source_parts(value)]
+        return [
+            ast.Dict(keys=[key], values=[part])
+            for key, value in zip(node.keys, node.values)
+            for part in _rhs_source_parts(value)
+        ]
     if isinstance(node, ast.BoolOp):
         return [part for value in node.values for part in _rhs_source_parts(value)]
     if isinstance(node, ast.IfExp):
@@ -922,7 +933,17 @@ def _assignment_bindings(target: ast.expr, value: ast.expr) -> list[tuple[str, a
                     for item, source in zip(target.elts, values)
                     for binding in _assignment_bindings(item, source)
                 ]
-    return [(name.id, value) for name in _assignment_target_names(target)]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        bindings = []
+        for index, item in enumerate(target.elts):
+            item_value = (
+                value
+                if isinstance(item, ast.Starred)
+                else ast.Subscript(value=value, slice=ast.Constant(value=index), ctx=ast.Load())
+            )
+            bindings.extend(_assignment_bindings(item, item_value))
+        return bindings
+    return []
 
 
 def _assignment_target_names(target: ast.expr) -> list[ast.Name]:
@@ -1030,9 +1051,17 @@ def _resolve_rhs_sources(node: ast.AST, tainted: dict[str, set[str]]) -> set[str
     if isinstance(node, ast.BoolOp):
         return {source for value in node.values for source in _resolve_rhs_sources(value, tainted)}
     if isinstance(node, (ast.Tuple, ast.List)):
-        return _container_sources({source for item in node.elts for source in _resolve_rhs_sources(item, tainted)})
+        sources = set()
+        for item in node.elts:
+            item_sources = _resolve_rhs_sources(item, tainted)
+            sources.update(item_sources if isinstance(item, ast.Starred) else _container_sources(item_sources))
+        return sources
     if isinstance(node, ast.Dict):
-        return _container_sources({source for value in node.values for source in _resolve_rhs_sources(value, tainted)})
+        sources = set()
+        for key, value in zip(node.keys, node.values):
+            value_sources = _resolve_rhs_sources(value, tainted)
+            sources.update(value_sources if key is None else _container_sources(value_sources))
+        return sources
     return set()
 
 

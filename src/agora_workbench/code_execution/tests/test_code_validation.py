@@ -224,6 +224,54 @@ class TestDynamicCallableValidation:
     @pytest.mark.parametrize(
         "code",
         [
+            "import os\nwrappers = [vars(os)]\nnamespace, = wrappers\nnamespace['system']('example')",
+            "import os\nwrappers = [[vars(os)]]\n(namespace,), = wrappers\nnamespace['system']('example')",
+            "import os\nwrappers = [[vars(os)]]\nfor namespace, in wrappers:\n    namespace['system']('example')",
+            "import os\nwrappers = [vars(os)]\nfor namespace, in [wrappers]:\n    namespace['system']('example')",
+            "import os\nwrappers = [[vars(os)]]\n[namespace['system']('example') for namespace, in wrappers]",
+            "import os\nwrappers = [[vars(os)]]\n(*namespaces,), = wrappers\nnamespaces[0]['system']('example')",
+            "import os\nwrappers = [vars(os)]\nnamespace, = [*wrappers]\nnamespace['system']('example')",
+            "import os\nwrappers = [[vars(os)]]\nfor namespace, in [*wrappers]:\n    namespace['system']('example')",
+        ],
+    )
+    def test_stored_container_unpacking_retains_namespace_policy(self, server, code):
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import os\nnamespace = {**vars(os)}\nnamespace['system']('example')",
+            "import os\nnamespace = {'label': 'value', **os.__dict__}\nnamespace['system']('example')",
+            "import os\noriginal = vars(os)\nnamespace = {**original}\nnamespace.get('system')('example')",
+            "import os\nwrapper = {**{'module': vars(os)}}\nwrapper['module']['system']('example')",
+            "import os\n{**vars(os)}['system']('example')",
+        ],
+    )
+    def test_mapping_unpacking_retains_namespace_policy(self, server, code):
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import os\nwrappers = [[vars(os)]]\n(namespace,), = wrappers\nnamespace['getenv']('HOME')",
+            "import os\nwrappers = [[vars(os)]]\nfor namespace, in wrappers:\n    namespace['getenv']('HOME')",
+            "import os\nwrappers = [[vars(os)]]\n(*namespaces,), = wrappers\nnamespaces[0]['getenv']('HOME')",
+            "import os\nnamespace = {**vars(os)}\nprint(namespace['name'].replace('posix', 'unix'))",
+            "import os\nnamespace = {'label': 'value', **vars(os)}\nnamespace['getenv']('HOME')",
+            "import os\nwrapper = {**{'module': vars(os)}}\nwrapper['module']['getenv']('HOME')",
+            "import os\nwrappers = [vars(os)]\nnamespace, = [*wrappers]\nnamespace['getenv']('HOME')",
+        ],
+    )
+    def test_unpacking_preserves_allowed_namespace_operations(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
             "import builtins\nbuiltins.str.replace('a_b', '_', '-')",
             "import builtins\nbuiltins.set.remove({1, 2}, 1)",
             "from builtins import str as text\ntext.replace('a_b', '_', '-')",
@@ -282,6 +330,23 @@ class TestDynamicCallableValidation:
 
 
 class TestKernelControlValidation:
+    @pytest.mark.parametrize("module", ["builtins", "IPython"])
+    @pytest.mark.parametrize("alias", ["", " as namespace"])
+    async def test_control_namespace_imports_rejected_before_execution(self, server, monkeypatch, module, alias):
+        execute = AsyncMock()
+        monkeypatch.setattr(server.session_manager, "execute_code_for_session", execute)
+
+        code = f"from {module} import __dict__{alias}"
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+        result = await server._execute_code(code, timeout=10)
+
+        assert result.success is False
+        assert "not allowed" in result.error.lower()
+        execute.assert_not_awaited()
+
     @pytest.mark.parametrize(
         "code",
         [
@@ -324,6 +389,9 @@ class TestKernelControlValidation:
             "import builtins\nbuiltins.len([1, 2])",
             "attributes = vars(record)\nprint(attributes['name'])",
             "make_frame().rename(columns={'old': 'new'})",
+            "from my_module import __dict__ as namespace",
+            "from builtins import dict as namespace",
+            "from IPython.display import display as namespace",
         ],
     )
     def test_public_display_and_domain_operations_remain_allowed(self, server, code):
