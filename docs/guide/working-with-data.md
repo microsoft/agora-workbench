@@ -137,6 +137,14 @@ cache reuse or fetcher dispatch. Resolved local catalog paths also pass the
 manager's root checks before any custom fetcher is dispatched, unless catalog
 access uses the omitted-roots exemption described below.
 
+Custom fetchers keep their priority and receive the original locator unchanged.
+When they use `LocalFileFetcher`'s inherited file-opening path, the manager's
+retained-root policy also checks the opened source descriptor, in addition to
+the fetcher's own roots. This policy is task-scoped and does not change public
+fetcher method signatures. Custom implementations that perform their own I/O
+remain trusted server code responsible for their own confinement; these checks
+are not an arbitrary-Python sandbox.
+
 Authorized catalog resolution and server-configured startup assets retain
 their separate access paths; they do not widen caller-supplied local references.
 This also applies to custom `DataLakeDataManager` factories when the server

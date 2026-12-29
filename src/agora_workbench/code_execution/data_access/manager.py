@@ -17,6 +17,7 @@ import stat
 import tempfile
 import time
 from collections.abc import Callable, Coroutine, Sequence
+from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, BinaryIO, TYPE_CHECKING
@@ -609,11 +610,29 @@ class DataLakeDataManager:
         Returns:
             Number of bytes written
         """
-        if LocalFileFetcher.is_local_reference(qualified_name) and not (
-            trusted_catalog_reference and self._catalog_resolved_local_paths
-        ):
-            self._local_fetcher._validate_reference(qualified_name, allow_reserved=trusted_catalog_reference)
+        with ExitStack() as read_policies:
+            if LocalFileFetcher.is_local_reference(qualified_name) and not (
+                trusted_catalog_reference and self._catalog_resolved_local_paths
+            ):
+                self._local_fetcher._validate_reference(qualified_name, allow_reserved=trusted_catalog_reference)
+                read_policies.enter_context(self._local_fetcher._read_policy(allow_reserved=trusted_catalog_reference))
+            return await self._dispatch_asset_to_file(
+                qualified_name,
+                dest_path,
+                context=context,
+                transfer_options=transfer_options,
+                trusted_catalog_reference=trusted_catalog_reference,
+            )
 
+    async def _dispatch_asset_to_file(
+        self,
+        qualified_name: str,
+        dest_path: Path,
+        *,
+        context: RequestContext | None,
+        transfer_options: TransferOptions | None,
+        trusted_catalog_reference: bool,
+    ) -> int:
         # Find appropriate fetcher
         for fetcher in self._fetchers:
             if fetcher.can_handle(qualified_name):

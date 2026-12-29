@@ -383,6 +383,125 @@ class TestLocalAssetPolicy:
             await manager.aclose()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("replacement", ["symlink", "root-directory"])
+    @pytest.mark.parametrize("file_uri", [False, True])
+    @pytest.mark.parametrize("reference_kind", ["local", "catalog"])
+    async def test_custom_local_open_retains_manager_authorization(
+        self, tmp_path, replacement, file_uri, reference_kind
+    ):
+        approved = tmp_path / "approved"
+        approved.mkdir()
+        source = approved / "source.csv"
+        source.write_bytes(b"approved")
+        outside = tmp_path / "outside.csv"
+        outside.write_bytes(b"outside")
+        locator = source.as_uri() if file_uri else str(source)
+        fetcher = LocalFileFetcher(allowed_roots=[str(tmp_path)])
+        manager = DataLakeDataManager(allowed_local_roots=[str(approved)], extra_fetchers=[fetcher])
+        manager.bind_catalog_resolver(_StubResolver({"catalog-v1:opaque": locator}))
+        reference = f"<local>{locator}</local>" if reference_kind == "local" else "<blob>catalog-v1:opaque</blob>"
+        can_handle = fetcher.can_handle
+
+        def replace_before_open(qualified_name):
+            if replacement == "symlink":
+                source.unlink()
+                source.symlink_to(outside)
+            else:
+                approved.rename(tmp_path / "original")
+                approved.mkdir()
+                outside.rename(source)
+            return can_handle(qualified_name)
+
+        try:
+            with patch.object(fetcher, "can_handle", side_effect=replace_before_open):
+                with pytest.raises(PermissionError):
+                    await manager.get_cache_path(reference)
+            assert manager._cache_index == {}
+            assert not any(manager._cache_dir.iterdir())
+            assert await fetcher.fetch(locator) == b"outside"
+        finally:
+            await manager.aclose()
+
+    @pytest.mark.asyncio
+    async def test_custom_local_fetcher_preserves_overrides_and_original_locator(self, tmp_path):
+        approved = tmp_path / "approved"
+        approved.mkdir()
+        source = approved / "source.csv"
+        source.write_bytes(b"approved")
+        locator = source.as_uri()
+        seen = []
+
+        class TransformingFetcher(LocalFileFetcher):
+            async def fetch_to_file_result(self, qualified_name, dest_path, *, options=None, context=None):
+                seen.append(qualified_name)
+                result = await super().fetch_to_file_result(qualified_name, dest_path, options=options, context=context)
+                dest_path.write_bytes(dest_path.read_bytes().upper())
+                return result
+
+        fetcher = TransformingFetcher(allowed_roots=[str(tmp_path)])
+        manager = DataLakeDataManager(allowed_local_roots=[str(approved)], extra_fetchers=[fetcher])
+        try:
+            cached = await manager.get_cache_path(f"<local>{locator}</local>")
+            assert cached.read_bytes() == b"APPROVED"
+            assert seen == [locator]
+        finally:
+            await manager.aclose()
+
+    @pytest.mark.asyncio
+    async def test_custom_local_fetcher_keeps_its_narrower_roots(self, tmp_path):
+        approved = tmp_path / "approved"
+        approved.mkdir()
+        source = tmp_path / "outside.csv"
+        source.write_bytes(b"outside")
+        fetcher = LocalFileFetcher(allowed_roots=[str(approved)])
+        manager = DataLakeDataManager(allowed_local_roots=[str(tmp_path)], extra_fetchers=[fetcher])
+        try:
+            with pytest.raises(PermissionError, match="outside allowed roots"):
+                await manager.get_cache_path(f"<local>{source}</local>")
+        finally:
+            await manager.aclose()
+
+    @pytest.mark.asyncio
+    async def test_custom_local_read_policies_are_task_scoped(self, tmp_path):
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        class PausingFetcher(LocalFileFetcher):
+            async def fetch_to_file_result(self, qualified_name, dest_path, *, options=None, context=None):
+                entered.set()
+                await release.wait()
+                return await super().fetch_to_file_result(qualified_name, dest_path, options=options, context=context)
+
+        managers = []
+        references = []
+        for name, fetcher_type in (("first", PausingFetcher), ("second", LocalFileFetcher)):
+            root = tmp_path / name
+            root.mkdir()
+            source = root / "source.csv"
+            source.write_text(name)
+            managers.append(
+                DataLakeDataManager(
+                    allowed_local_roots=[str(root)],
+                    extra_fetchers=[fetcher_type(allowed_roots=[str(tmp_path)])],
+                )
+            )
+            references.append(f"<local>{source}</local>")
+        first = asyncio.create_task(managers[0].get_cache_path(references[0]))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            second = await asyncio.wait_for(managers[1].get_cache_path(references[1]), timeout=2)
+            assert second.read_text() == "second"
+            release.set()
+            assert (await asyncio.wait_for(first, timeout=2)).read_text() == "first"
+        finally:
+            release.set()
+            if not first.done():
+                first.cancel()
+            await asyncio.gather(first, return_exceptions=True)
+            for manager in managers:
+                await manager.aclose()
+
+    @pytest.mark.asyncio
     async def test_custom_uri_locator_retains_fetcher_dispatch_with_empty_roots(self):
         locator = "custom://catalog.csv"
         fetcher = RecordingFetcher(b"custom")

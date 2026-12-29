@@ -17,8 +17,9 @@ import stat
 import asyncio
 import ipaddress
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
-from contextlib import suppress
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 from urllib.parse import unquote, urlsplit
@@ -55,6 +56,9 @@ if TYPE_CHECKING:
 BlobServiceClient: Any = None
 
 LOGGER = logging.getLogger(__name__)
+_LOCAL_READ_POLICIES: ContextVar[tuple[tuple["LocalFileFetcher", bool], ...]] = ContextVar(
+    "agora_local_read_policies", default=()
+)
 
 # Tunable via environment variables for deployment-specific optimization.
 # Parallel streams for large blob downloads (default: 4).
@@ -567,6 +571,15 @@ class LocalFileFetcher(AssetFetcher):
         """Treat filenames as local unless they carry an explicit scheme:// prefix."""
         return qualified_name.startswith("file://") or re.match(r"[A-Za-z][A-Za-z0-9+.-]*://", qualified_name) is None
 
+    @contextmanager
+    def _read_policy(self, *, allow_reserved: bool) -> Iterator[None]:
+        """Apply these retained roots to nested local opens in the current task."""
+        token = _LOCAL_READ_POLICIES.set((*_LOCAL_READ_POLICIES.get(), (self, allow_reserved)))
+        try:
+            yield
+        finally:
+            _LOCAL_READ_POLICIES.reset(token)
+
     async def fetch(self, qualified_name: str) -> bytes:
         """
         Read a local file into memory.
@@ -806,10 +819,35 @@ class LocalFileFetcher(AssetFetcher):
                     raise
             finally:
                 os.close(current)
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise PermissionError("Local asset must be a regular file.")
+            self._check_read_policies(path, descriptor)
+        except BaseException:
             os.close(descriptor)
-            raise PermissionError("Local asset must be a regular file.")
+            raise
         return path, descriptor
+
+    def _check_read_policies(self, path: Path, descriptor: int) -> None:
+        policies = _LOCAL_READ_POLICIES.get()
+        if not policies:
+            return
+        # Each retained-root check opens independently; don't recursively apply the stack.
+        token = _LOCAL_READ_POLICIES.set(())
+        try:
+            source_stat = os.fstat(descriptor)
+            for fetcher, allow_reserved in policies:
+                if fetcher is self:
+                    continue
+                _, authorized_descriptor = fetcher._open_checked(str(path), allow_reserved=allow_reserved)
+                try:
+                    authorized_stat = os.fstat(authorized_descriptor)
+                finally:
+                    os.close(authorized_descriptor)
+                if (source_stat.st_dev, source_stat.st_ino) != (authorized_stat.st_dev, authorized_stat.st_ino):
+                    raise PermissionError("Local asset source does not match the authorized root descriptor.")
+        finally:
+            _LOCAL_READ_POLICIES.reset(token)
 
     @staticmethod
     def _parse_local_path(qualified_name: str) -> Path:
