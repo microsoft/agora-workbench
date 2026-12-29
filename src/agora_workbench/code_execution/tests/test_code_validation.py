@@ -1,6 +1,7 @@
 """Tests for code validation / filesystem screening in CodeExecutionServer."""
 
 import ast
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -62,6 +63,17 @@ class TestBlockedModules:
             "from shutil import copytree",
             "from http.server import SimpleHTTPRequestHandler",
             "import subprocess as sp",
+            "import importlib",
+            "import importlib.util as loader",
+            "from importlib import import_module as load",
+            "from importlib.machinery import SourceFileLoader",
+            "import ctypes as native",
+            "from ctypes import CDLL as loader",
+            "import ctypes.util",
+            "import _ctypes",
+            "import _imp",
+            "import _frozen_importlib",
+            "from _frozen_importlib_external import SourceFileLoader",
         ],
     )
     def test_blocked_module_rejected(self, server, code):
@@ -82,6 +94,607 @@ class TestBlockedModules:
     def test_allowed_module_accepted(self, server, code):
         ok, msg = server.validate_code(code)
         assert ok is True
+
+
+# =====================================================================
+# Dynamic imports, native loaders, and indirect callable lookup
+# =====================================================================
+
+
+class TestDynamicCallableValidation:
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import importlib\nsp = importlib.import_module('sub' + 'process')\nsp.run(['echo', 'example'])",
+            "import ctypes\nctypes.CDLL(None).system(b'echo example')",
+            "import os\nvars(os)['system']('echo example')",
+            "import glob\nkey = 'os'\nvars(glob)[key].system('example')",
+            "import os\nlookup = vars(os).get\nlookup('system')('example')",
+            "import os\nwrapper = {'module': vars(os)}\nwrapper['module']['system']('example')",
+            "get_ipython().system('echo example')",
+            "from IPython import get_ipython as shell\nshell().system('echo example')",
+            "__builtins__['exec']('print(1)')",
+        ],
+    )
+    async def test_rejected_before_kernel_execution(self, server, monkeypatch, code):
+        execute = AsyncMock()
+        monkeypatch.setattr(server.session_manager, "execute_code_for_session", execute)
+
+        result = await server._execute_code(code, timeout=10)
+
+        assert result.success is False
+        assert "not allowed" in result.error.lower()
+        execute.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import importlib\nsp = importlib.import_module('sub' + 'process')\nsp.run(['echo', 'example'])",
+            "import ctypes\nctypes.CDLL(None).system(b'echo example')",
+            "importlib.import_module('sub' + 'process')",
+            "loader = importlib.import_module\nloader('subprocess')",
+            "ctypes.CDLL(None).system(b'echo example')",
+            "loader = ctypes.CDLL\nloader(None).system(b'echo example')",
+            "_ctypes.dlopen(None)",
+            "import os\nvars(os)['system']('echo example')",
+            "import os as operations\nnamespace = vars(operations)\nrun = namespace['sys' + 'tem']\nrun('echo example')",
+            "import os\nnamespace = os.__dict__\nrun = namespace[name]\nrun('echo example')",
+            "import os\nvars(os).get('system')('echo example')",
+            "import os\nvars(os)['system'].__call__('echo example')",
+            "import os\nrun = vars(os)['system'].__call__\nrun('echo example')",
+            "import os\nnamespace = vars(os)\nrun = namespace.get(name)\nrun('echo example')",
+            "import os\nos.__dict__.__getitem__('system')('echo example')",
+            "import os\nnamespace = vars\nnamespace(os)['system']('echo example')",
+            "from builtins import vars as namespace\nnamespace(os)['system']('echo example')",
+            "import builtins\nbuiltins.__dict__['eval']('1 + 1')",
+            "import builtins\nbuiltins.eval('1 + 1')",
+            "import builtins\nbuiltins.eval.__call__('1 + 1')",
+            "from builtins import eval as run\nrun('1 + 1')",
+            "run = eval\nrun('1 + 1')",
+            "import os\n{'run': os.system}['run']('echo example')",
+            "import os\n{'run': os.system}.get('run')('echo example')",
+            "import os\nfunctions = [os.system]\nrun = functions[0]\nrun('echo example')",
+            "import os\n(os if enabled else other).system('echo example')",
+            "from pathlib import Path\nPath('tmp').iterdir()",
+        ],
+    )
+    def test_restricted_callable_provenance_is_not_lost(self, server, code):
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "attributes = vars(record)\nprint(attributes['name'])",
+            "{'run': lambda value: value + 1}['run'](2)",
+            "{'run': lambda value: value + 1}.get('run')(2)",
+            "handlers[name](value)",
+            "import os\nvars(os)['getenv']('HOME')",
+            "import os\nnamespace = vars(os)\nnamespace.get('getenv')('HOME')",
+            "import os\nprint(vars(os)['name'])",
+            "import os\nname = os.environ['HOME']\nprint(name.replace('_', '-'))",
+            "import os\nname = os.environ.get('HOME')\nprint(name.replace('_', '-'))",
+            "import os\nname = vars(os)['environ']['HOME']\nprint(name.replace('_', '-'))",
+            "df.rename(columns={'old': 'new'})",
+            "from pathlib import Path\nPath('tmp').glob('*.csv')",
+            "import my_module as ctypes\nctypes.CDLL(None).system(b'example')",
+            "from my_module import import_module\nimport_module('resource')",
+            "import builtins\nbuiltins.len([1, 2])",
+            "def ctypes(value):\n    return value\nctypes(1)",
+        ],
+    )
+    def test_ordinary_introspection_and_dispatch_remain_allowed(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize("module", ["glob", "pathlib"])
+    @pytest.mark.parametrize("namespace", ["vars({module})", "{module}.__dict__"])
+    def test_dynamic_namespace_keys_retain_reexport_policy(self, server, module, namespace):
+        code = f"import {module}\nkey = 'os'\n{namespace.format(module=module)}[key].system('example')"
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize("accessor", ["get", "__getitem__"])
+    @pytest.mark.parametrize("invocation", ["lookup('system')", "lookup.__call__('system')"])
+    def test_bound_namespace_accessors_retain_callable_policy(self, server, accessor, invocation):
+        code = f"import os\nlookup = vars(os).{accessor}\n{invocation}('example')"
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import os\nlookup = {'lookup': vars(os).get}.get('lookup')\nlookup('system')('example')",
+            "import os\nhandlers = {'lookup': vars(os).get}\nfetch = handlers.get\nlookup = fetch('lookup')\nlookup('system')('example')",
+            "import os\nlookup = {'lookup': vars(os).__getitem__}.__getitem__('lookup')\nlookup('system')('example')",
+            "import os\nlookup = [vars(os).get].__getitem__(0)\nlookup('system')('example')",
+            "import os\nwrapper = {'level': {'lookup': vars(os).get}}\nlookup = wrapper.get('level').get('lookup')\nlookup('system')('example')",
+            "import os\nlookup = {'lookup': vars(os).get}.get('lookup')\nlookup('__missing__', os.system)('example')",
+        ],
+    )
+    def test_stored_namespace_accessors_retain_lookup_boundaries(self, server, code):
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import os\nlookup = {'lookup': vars(os).get}.get('lookup')\nlookup('getenv')('HOME')",
+            "import os\nlookup = {'lookup': vars(os).get}.get('lookup')\nlookup('__name__').replace('_', '-')",
+        ],
+    )
+    def test_stored_namespace_accessors_preserve_allowed_operations(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize("name", ["system", "walk", "remove"])
+    @pytest.mark.parametrize("wrapper", ["__call__", "__call__.__call__"])
+    def test_wrapped_bare_calls_preserve_cross_cell_restrictions(self, server, name, wrapper):
+        assert server.validate_code(f"from os import {name}") == (True, None)
+
+        ok, message = server.validate_code(f"{name}.{wrapper}('example')")
+
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import os\nvars(os).get('__missing__', os.system)('example')",
+            "import os\nlookup = vars(os).get\nlookup('__missing__', os.system)('example')",
+            "import os\nvars(os).get.__call__('__missing__', os.system)('example')",
+            "import os\nvars(os).get('__missing__', vars(os))['system']('example')",
+        ],
+    )
+    def test_namespace_lookup_defaults_retain_callable_policy(self, server, code):
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "def walk(value):\n    return value\nwalk.__call__(1)",
+            "remove = lambda value: value\nremove.__call__.__call__(1)",
+            "frame.rename.__call__(columns={'old': 'new'})",
+            "from pathlib import Path\nPath('data').glob.__call__('*.csv')",
+            "import os\nvars(os).get('name', 'unknown').replace('_', '-')",
+            "import os\nlookup = vars(os).get\nlookup('getenv', lambda name: None)('HOME')",
+        ],
+    )
+    def test_callable_wrappers_and_safe_lookup_defaults_remain_allowed(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import os\nfor key in vars(os):\n    print(key.replace('_', '-'))",
+            "import os\nnamespace = os.__dict__\nfor key in namespace:\n    print(key.replace('_', '-'))",
+            "import os\n[key.replace('_', '-') for key in vars(os)]",
+            "import os\nnamespace = {**vars(os)}\n[key.replace('_', '-') for key in namespace]",
+            "import os\nwrappers = [vars(os)]\nfor namespace in wrappers:\n    for key in namespace:\n        print(key.replace('_', '-'))",
+            "import os\nkey, *others = vars(os)\nprint(key.replace('_', '-'), others[0].replace('_', '-'))",
+        ],
+    )
+    def test_namespace_key_iteration_remains_allowed(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import os\nhandlers = {'namespace': vars(os)}\nfor key in handlers:\n    print(key.replace('_', '-'))",
+            "import os\nhandlers = {'module': os}\n[key.replace('_', '-') for key in handlers]",
+            "import os\nhandlers = {'namespace': vars(os)}\ncopy = {**handlers}\nfor key in copy:\n    print(key.replace('_', '-'))",
+            "import os\nkeys = [*vars(os)]\nkeys[0].replace('_', '-')",
+            "import os\nkeys = (*vars(os),)\nkeys[0].replace('_', '-')",
+            "import os\nhandlers = {'namespace': vars(os)}\nkeys = [*handlers]\nkeys[0].replace('_', '-')",
+            "import IPython.display\nattributes = vars(IPython.display)\nprint(attributes['__name__'])",
+            "import IPython.display\nattributes = IPython.display.__dict__\nprint(attributes['__name__'])",
+            "import IPython.display as rich\nattributes = vars(rich)\nprint(attributes['__name__'])",
+            "import IPython.display\nfor key in vars(IPython.display):\n    print(key.replace('_', '-'))",
+        ],
+    )
+    def test_mapping_keys_expansion_and_submodule_inspection_remain_allowed(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import os\nhandlers = {'run': os.system}\ncopy = {**handlers}\ncopy['run']('example')",
+            "import os\nhandlers = {os.system: 'value'}\nfor handler in handlers:\n    handler('example')",
+            "import os\nhandlers = [vars(os).get]\ncopy = [*handlers]\ncopy[0]('system')('example')",
+            "import IPython.core.getipython as api\nnamespace = vars(api)\nnamespace['get_ipython']()",
+            "import IPython.core.getipython as api\nnamespace = vars(api)\nnamespace[name]()",
+            "import IPython.display\nnamespace = vars(IPython.display)\nnamespace['__builtins__']['eval']('1 + 1')",
+        ],
+    )
+    def test_container_roles_and_submodule_inspection_retain_restrictions(self, server, code):
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "traversal",
+        [
+            "for handler in handlers.values():\n    handler('example')",
+            "for key, handler in handlers.items():\n    handler('example')",
+            "handler, = handlers.values()\nhandler('example')",
+            "(key, handler), = handlers.items()\nhandler('example')",
+            "for pair in handlers.items():\n    pair[-1]('example')",
+            "fetch = handlers.items\nfor key, handler in fetch():\n    handler('example')",
+            "fetch = {'fetch': handlers.values}.get('fetch')\nfor handler in fetch():\n    handler('example')",
+            "for *keys, handler in handlers.items():\n    handler('example')",
+            "for key, *callbacks in handlers.items():\n    callbacks[0]('example')",
+        ],
+    )
+    def test_mapping_views_retain_callable_restrictions(self, server, traversal):
+        code = "import os\nhandlers = {'run': os.system}\n" + traversal
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import os\nhandlers = {'run': os.system}\nfor key, handler in handlers.items():\n    print(key.replace('_', '-'), handler.__name__)",
+            "import os\nhandlers = {'read': os.getenv}\nfor key, handler in handlers.items():\n    print(key.replace('_', '-'), handler('HOME'))",
+            "import os\nhandlers = {'run': os.system}\nfor key in handlers.keys():\n    print(key.replace('_', '-'))",
+            "import os\nhandlers = {'run': os.system}\nfor *keys, handler in handlers.items():\n    print(keys[0].replace('_', '-'))",
+            "import os\nhandlers = {'read': os.getenv}\nfor key, *callbacks in handlers.items():\n    print(key.replace('_', '-'), callbacks[0]('HOME'))",
+            "import os\nhandlers = {'namespace': vars(os)}\nfor key, namespace in handlers.items():\n    namespace['getenv']('HOME')",
+            "import pandas as pd\nimport numpy as np\nframe = pd.DataFrame({'x': np.arange(3)})\nfor name, column in frame.items():\n    print(name.replace('_', '-'), column.mean())",
+        ],
+    )
+    def test_mapping_views_preserve_data_and_scientific_operations(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize(
+        "reference",
+        [
+            "invoke(vars(api)[key])",
+            "invoke(api.__dict__.get(key))",
+            "candidate = vars(api)[key]\ninvoke(candidate)",
+            "invoke(vars(api).items())",
+        ],
+    )
+    def test_dynamic_control_module_references_remain_restricted(self, server, reference):
+        code = "import IPython.core.getipython as api\nkey = 'get_ipython'\n" + reference
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import IPython.display as rich\nkey = 'display'\ninspect(vars(rich)[key])",
+            "import IPython.core.display as rich\nkey = 'HTML'\ninspect(vars(rich)[key])",
+            "import IPython.core.getipython as api\nnamespace = vars(api)\nprint(namespace['__name__'])",
+            "import IPython.display as rich\ninspect(vars(rich).items())",
+        ],
+    )
+    def test_dynamic_public_module_inspection_remains_allowed(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize(
+        ("setup", "module"),
+        [
+            ("import IPython.core.getipython", "IPython.core.getipython"),
+            ("import IPython as ip", "ip.core.getipython"),
+            ("from IPython import core", "core.getipython"),
+            ("import IPython.core as core\napi = vars(core)['getipython']", "api"),
+            ("import IPython.core as core\napi = vars(core).get('getipython')", "api"),
+        ],
+    )
+    def test_qualified_control_module_identity_is_preserved(self, server, setup, module):
+        code = setup + f"\nkey = 'get_ipython'\ninvoke(vars({module})[key])"
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "setup",
+        [
+            "import IPython.core.display\napi = IPython.core.display",
+            "import IPython.core as core\napi = vars(core)['display']",
+        ],
+    )
+    def test_qualified_public_module_inspection_remains_allowed(self, server, setup):
+        code = setup + "\nkey = 'HTML'\ninspect(vars(api)[key])\nprint(api.__name__.replace('_', '-'))"
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import os\nvars(os).get.__call__('system')('example')",
+            "import os\nlookup = vars(os).get\nother = lookup\nother('system')('example')",
+            "import os\nwrapper = {'module': vars(os)}\nwrapper['module']['system']('example')",
+            "import os\nwrapper = [os.__dict__]\nwrapper[0].get('system')('example')",
+            "import os\nwrapper = ({'module': vars(os)},)\nwrapper[0]['module']['system']('example')",
+            "import os\n{'module': vars(os)}['module']['system']('example')",
+            "import os\nwrappers = [vars(os)]\nfor namespace in wrappers:\n    namespace['system']('example')",
+            "import os\nwrappers = [vars(os)]\n[namespace['system']('example') for namespace in wrappers]",
+        ],
+    )
+    def test_stored_namespace_and_accessor_provenance(self, server, code):
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import os\nwrappers = [vars(os)]\nnamespace, = wrappers\nnamespace['system']('example')",
+            "import os\nwrappers = [[vars(os)]]\n(namespace,), = wrappers\nnamespace['system']('example')",
+            "import os\nwrappers = [[vars(os)]]\nfor namespace, in wrappers:\n    namespace['system']('example')",
+            "import os\nwrappers = [vars(os)]\nfor namespace, in [wrappers]:\n    namespace['system']('example')",
+            "import os\nwrappers = [[vars(os)]]\n[namespace['system']('example') for namespace, in wrappers]",
+            "import os\nwrappers = [[vars(os)]]\n(*namespaces,), = wrappers\nnamespaces[0]['system']('example')",
+            "import os\nwrappers = [vars(os)]\nnamespace, = [*wrappers]\nnamespace['system']('example')",
+            "import os\nwrappers = [[vars(os)]]\nfor namespace, in [*wrappers]:\n    namespace['system']('example')",
+        ],
+    )
+    def test_stored_container_unpacking_retains_namespace_policy(self, server, code):
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import os\nnamespace = {**vars(os)}\nnamespace['system']('example')",
+            "import os\nnamespace = {'label': 'value', **os.__dict__}\nnamespace['system']('example')",
+            "import os\noriginal = vars(os)\nnamespace = {**original}\nnamespace.get('system')('example')",
+            "import os\nwrapper = {**{'module': vars(os)}}\nwrapper['module']['system']('example')",
+            "import os\n{**vars(os)}['system']('example')",
+        ],
+    )
+    def test_mapping_unpacking_retains_namespace_policy(self, server, code):
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import os\nwrappers = [[vars(os)]]\n(namespace,), = wrappers\nnamespace['getenv']('HOME')",
+            "import os\nwrappers = [[vars(os)]]\nfor namespace, in wrappers:\n    namespace['getenv']('HOME')",
+            "import os\nwrappers = [[vars(os)]]\n(*namespaces,), = wrappers\nnamespaces[0]['getenv']('HOME')",
+            "import os\nnamespace = {**vars(os)}\nprint(namespace['name'].replace('posix', 'unix'))",
+            "import os\nnamespace = {'label': 'value', **vars(os)}\nnamespace['getenv']('HOME')",
+            "import os\nwrapper = {**{'module': vars(os)}}\nwrapper['module']['getenv']('HOME')",
+            "import os\nwrappers = [vars(os)]\nnamespace, = [*wrappers]\nnamespace['getenv']('HOME')",
+        ],
+    )
+    def test_unpacking_preserves_allowed_namespace_operations(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import builtins\nbuiltins.str.replace('a_b', '_', '-')",
+            "import builtins\nbuiltins.set.remove({1, 2}, 1)",
+            "from builtins import str as text\ntext.replace('a_b', '_', '-')",
+            "from builtins import set as values\nvalues.remove({1, 2}, 1)",
+            "import os\nname = vars(os)['name']\nprint(name.replace('posix', 'unix'))",
+            "import os\nname = os.__dict__.get('name')\nprint(name.replace('posix', 'unix'))",
+            "import os\nlookup = vars(os).get.__call__\nlookup('getenv')('HOME')",
+            "import os\nwrapper = {'module': vars(os)}\nwrapper['module']['getenv']('HOME')",
+            "import os\nwrapper = [vars(os)]\nprint(wrapper[0]['name'].replace('posix', 'unix'))",
+        ],
+    )
+    def test_namespace_and_builtin_data_operations_remain_allowed(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import os\nos.__name__.replace('os', 'system')",
+            "import builtins\nbuiltins.__name__.replace('builtins', 'core')",
+            "import os\nlabel = os.__name__\nlabel.replace('_', '-')",
+            "from os import __name__ as label\nlabel.replace('_', '-')",
+            "import os\nvars(os)['__name__'].replace('_', '-')",
+            "import os\nos.__dict__.get('__name__').replace('_', '-')",
+            "import glob\nglob.__doc__.replace('Filename', 'Path')",
+            "import pathlib\npathlib.__package__.replace('_', '-')",
+            "import os\nos.__file__.replace('_', '-')",
+        ],
+    )
+    def test_module_metadata_string_operations_remain_allowed(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import os\nvalue = os.__name__ if enabled else os.system\nvalue('example')",
+            "from os import __name__ as value\nimport os\nvalue = os.system\nvalue('example')",
+            "import builtins\nvalue = builtins.__name__ if enabled else builtins.eval\nvalue('1 + 1')",
+        ],
+    )
+    def test_module_metadata_does_not_clear_restricted_callable_provenance(self, server, code):
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import glob\nwrapper = vars(glob)\nwrapper = [wrapper]\nwrapper[0]['os'].system('example')",
+            "import os\nwrapper = vars(os)\nwrapper = [wrapper.get]\nwrapper[0]('system')('example')",
+            "import IPython.core.getipython as api\nwrapper = api\nwrapper = vars(wrapper)\nwrapper['get_ipython']()",
+            "import os\nwrapper = os.system\nwrapper = {wrapper: 1}\nfor handler in wrapper:\n    handler('example')",
+            "import os\nwrapper = vars(os)\nwrapper = {'namespace': wrapper}.values()\nfor namespace in wrapper:\n    namespace['system']('example')",
+            "import os\nwrapper = {'run': os.system}\nwrapper = {'run': wrapper['run']}.items()\nfor key, handler in wrapper:\n    handler('example')",
+            "import IPython.core.getipython as api\nkey = 'get_ipython'\nwrapper = api\nwrapper = vars(wrapper)[key]\ninvoke(wrapper)",
+            "import IPython.core as core\nwrapper = core\nwrapper = wrapper.getipython\nwrapper = vars(wrapper)['getipython']\nkey = 'get_ipython'\ninvoke(vars(wrapper)[key])",
+        ],
+    )
+    def test_self_referential_namespace_container_propagation_is_bounded(self, server, monkeypatch, code):
+        resolve = code_execution._resolve_rhs_sources
+        resolutions = 0
+
+        def bounded_resolve(node, tainted):
+            nonlocal resolutions
+            resolutions += 1
+            assert resolutions < 256
+            return resolve(node, tainted)
+
+        monkeypatch.setattr(code_execution, "_resolve_rhs_sources", bounded_resolve)
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        ("module", "use"),
+        [
+            ("os", "for handler in wrapper:\n    handler('example')"),
+            ("builtins", "for handler in wrapper:\n    handler('example')"),
+            ("IPython.core.getipython", "for handler in wrapper:\n    handler('example')"),
+            ("os", "import builtins\nwrapper = builtins\nwrapper.eval('1 + 1')"),
+        ],
+    )
+    def test_mixed_role_namespace_propagation_has_bounded_work(self, server, monkeypatch, module, use):
+        container_sources = code_execution._container_sources
+        visits = 0
+
+        def bounded_sources(sources, *args, **kwargs):
+            nonlocal visits
+            visits += len(sources)
+            assert visits < 4096
+            return container_sources(sources, *args, **kwargs)
+
+        monkeypatch.setattr(code_execution, "_container_sources", bounded_sources)
+        code = (
+            f"import {module} as api\nwrapper = vars(api)\nwrapper = [wrapper]\n"
+            "wrapper = {'value': wrapper}\nwrapper = {wrapper: 1}\nwrapper = wrapper.items()\n" + use
+        )
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    def test_public_namespace_lookup_propagation_is_bounded(self, server, monkeypatch):
+        resolve = code_execution._resolve_rhs_sources
+        resolutions = 0
+
+        def bounded_resolve(node, tainted):
+            nonlocal resolutions
+            resolutions += 1
+            assert resolutions < 256
+            return resolve(node, tainted)
+
+        monkeypatch.setattr(code_execution, "_resolve_rhs_sources", bounded_resolve)
+        code = "import IPython.display as api\nkey = 'HTML'\nwrapper = api\nwrapper = vars(wrapper)[key]\nprint(wrapper.__name__)"
+
+        assert server.validate_code(code) == (True, None)
+
+    def test_reverse_namespace_alias_propagation_is_bounded(self, server, monkeypatch):
+        length = 128
+        code = (
+            "namespace = vars(os)\n"
+            + "\n".join(f"alias{i} = alias{i + 1}" for i in range(length))
+            + f"\nalias{length} = namespace['system']\nalias0('echo example')"
+        )
+        resolve = code_execution._resolve_rhs_sources
+        resolutions = 0
+
+        def counted_resolve(node, tainted):
+            nonlocal resolutions
+            resolutions += 1
+            return resolve(node, tainted)
+
+        monkeypatch.setattr(code_execution, "_resolve_rhs_sources", counted_resolve)
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+        assert resolutions <= 16 * (length + 1)
+
+
+# =====================================================================
+# Kernel control access
+# =====================================================================
+
+
+class TestKernelControlValidation:
+    @pytest.mark.parametrize("module", ["builtins", "IPython"])
+    @pytest.mark.parametrize("alias", ["", " as namespace"])
+    async def test_control_namespace_imports_rejected_before_execution(self, server, monkeypatch, module, alias):
+        execute = AsyncMock()
+        monkeypatch.setattr(server.session_manager, "execute_code_for_session", execute)
+
+        code = f"from {module} import __dict__{alias}"
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+        result = await server._execute_code(code, timeout=10)
+
+        assert result.success is False
+        assert "not allowed" in result.error.lower()
+        execute.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "get_ipython().system('echo example')",
+            "get_ipython().getoutput('echo example')",
+            "get_ipython().run_line_magic('system', 'echo example')",
+            "get_ipython().run_cell('print(1)')",
+            "accessor = get_ipython\naccessor().system('echo example')",
+            "invoke(get_ipython)",
+            "from IPython import get_ipython as accessor\naccessor().system('echo example')",
+            "from IPython.core.getipython import get_ipython as accessor\naccessor()",
+            "import IPython as ip\nip.get_ipython().system('echo example')",
+            "import IPython\naccessor = IPython.get_ipython\ninvoke(accessor)",
+            "from builtins import get_ipython as accessor\naccessor()",
+            "import builtins\nvars(builtins)['get_ipython']().system('echo example')",
+            "import IPython\nvars(IPython)['get_ipython']().system('echo example')",
+            "import IPython\nnamespace = vars(IPython)\nnamespace.get('get_' + 'ipython')()",
+            "import IPython\nIPython.__dict__[name]().system('echo example')",
+            "import IPython\ninvoke(IPython.__dict__['get_ipython'])",
+            "import IPython\ninvoke(vars(IPython).get('get_ipython'))",
+            "import builtins\nnamespace = builtins.__dict__",
+            "import IPython\nnamespace = vars(IPython)",
+            "__builtins__['exec']('print(1)')",
+            "__builtins__.eval('1 + 1')",
+            "namespace = __builtins__\ninvoke(namespace['exec'])",
+            "namespace = __builtins__\nnamespace.get('compile')('1 + 1', '<input>', 'eval')",
+        ],
+    )
+    def test_control_access_and_references_rejected(self, server, code):
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "from IPython.display import display, HTML\ndisplay(HTML('<b>ready</b>'))",
+            "import IPython.display as rich\nrich.display(rich.HTML('ready'))",
+            "import IPython\nprint(IPython.__version__)",
+            "import builtins\nbuiltins.len([1, 2])",
+            "attributes = vars(record)\nprint(attributes['name'])",
+            "make_frame().rename(columns={'old': 'new'})",
+            "from my_module import __dict__ as namespace",
+            "from builtins import dict as namespace",
+            "from IPython.display import display as namespace",
+        ],
+    )
+    def test_public_display_and_domain_operations_remain_allowed(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    def test_operator_can_override_accessor_policy(self, server, monkeypatch):
+        monkeypatch.setattr(server, "_BLOCKED_DANGEROUS_CALLS", server._BLOCKED_DANGEROUS_CALLS - {"get_ipython"})
+        assert server.validate_code("get_ipython().system('echo example')") == (True, None)
+
+    @pytest.mark.parametrize(
+        "code", ["__builtins__['exec']('print(1)')", "alias = __builtins__\nalias['eval']('1 + 1')"]
+    )
+    def test_interpreter_builtins_restricted_without_accessor_policy(self, server, monkeypatch, code):
+        monkeypatch.setattr(server, "_BLOCKED_DANGEROUS_CALLS", server._BLOCKED_DANGEROUS_CALLS - {"get_ipython"})
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
 
 
 # =====================================================================

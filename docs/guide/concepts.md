@@ -11,7 +11,7 @@ JSON schema, and the agent invokes them one structured call at a time. Agora
 Workbench takes a different stance for the domain logic itself:
 
 - A server exposes **one primary MCP tool**, `execute_{name}_code`, that runs
-  Python in a sandboxed, session-backed kernel.
+  Python in a session-backed kernel.
 - **Domain tools are ordinary Python functions injected into that kernel's
   namespace** — they are *not* individual MCP tools. The agent calls them by
   writing code.
@@ -28,8 +28,11 @@ coding agents well and has concrete advantages:
 - **Full expressiveness.** The agent has all of Python plus your domain
   packages — not just the parameters a wrapper chose to expose.
 
-The trade-off is that running code requires a sandbox — which is exactly what
-the per-server kernel environment provides.
+The kernel environment manages dependencies and execution state; it is not by
+itself an operating-system security sandbox. Workbench is intended to execute
+authorized agent code, with source checks as guardrails. See the
+[execution trust boundary](server-options.md#submitted-code-screening-and-trust)
+before deploying for untrusted workloads.
 
 → See [Tool pattern](tool-pattern.md) and [Writing effective tools and skills](writing-effective-tools.md).
 

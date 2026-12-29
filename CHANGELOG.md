@@ -10,6 +10,15 @@ changes that require action from existing users. Each entry there states who is 
 
 ## [Unreleased]
 
+### Fixed
+
+- Code validation now handles supported Python workflows more consistently,
+  with bounded provenance tracking and clearer execution trust documentation
+  ([#440](https://github.com/microsoft/agora-workbench/pull/440)).
+- Object-transfer request handling consistently enforces server-to-server use
+  while preserving supported transfer clients
+  ([#445](https://github.com/microsoft/agora-workbench/pull/445)).
+
 ### Changed
 
 - Documentation deployment separates preparation from publication, including
@@ -36,11 +45,6 @@ changes that require action from existing users. Each entry there states who is 
   release, not a backward-compatible patch release
   ([#450](https://github.com/microsoft/agora-workbench/pull/450)).
 
-### Fixed
-
-- Object-transfer request handling consistently enforces server-to-server use
-  while preserving supported transfer clients
-  ([#445](https://github.com/microsoft/agora-workbench/pull/445)).
 
 ## [0.4.5] - 2026-11-10
 

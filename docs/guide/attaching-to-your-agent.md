@@ -18,7 +18,7 @@ From the agent's perspective, connecting to an Agora Workbench server means:
 
 1. **Point your MCP client at the server's `/mcp` endpoint** (e.g., `http://localhost:8000/mcp`)
 2. **The agent discovers tools automatically** — `execute_{name}_code`, `search_{name}_tools`, session management, etc.
-3. **Call tools through code execution** — the agent writes Python that invokes domain tools inside the server's sandboxed environment
+3. **Call tools through code execution** — the agent writes Python that invokes domain tools inside the server's session kernel
 
 No Agora-specific client library is needed. Any MCP-compatible client works.
 

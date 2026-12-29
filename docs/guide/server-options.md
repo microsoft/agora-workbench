@@ -27,13 +27,43 @@ if __name__ == "__main__":
     asyncio.run(server.run_http(host="127.0.0.1", port=8000))
 ```
 
-This gives you an MCP server with an `execute_myserver_code` tool that runs Python in an isolated environment with numpy and pandas available.
+This gives you an MCP server with an `execute_myserver_code` tool that runs Python in a separate kernel with numpy and pandas available.
 
 !!! warning "No-op authentication is local-only"
     `create_noop_auth_config()` accepts requests without validating the caller.
     Keep code-execution servers on loopback. Use production authentication for
     remote access; a non-loopback bind in no-op mode is rejected unless an
     explicit external-network-boundary acknowledgement is provided.
+
+## Submitted-code screening and trust
+
+Workbench is intended to execute authorized, agent-written Python. That code
+runs with the permissions of the kernel's operating-system account, just like
+an interactive Python process.
+
+The default `validate_code()` applies best-effort AST guardrails for common
+policy violations. Its import/call deny lists and recognized path checks are
+not a security sandbox and do not enforce permissions on runtime filesystem
+access. Normal `open()` calls and file I/O through installed libraries remain
+supported.
+
+Screening tracks supported callable aliases and namespace lookups, including
+fallback values and namespaces or their accessors stored in or unpacked from
+containers. Mapping-key, value, and item iteration, starred expansion, and supported
+submodule inspection remain available for ordinary data processing. Unknown namespace
+members are treated conservatively, while known data values, string-valued module
+metadata, and ordinary built-in data types remain available for string and
+collection operations.
+
+Detailed source unions are conservatively summarized by module family once
+their per-binding limit is reached, constraining growth from mixed container
+roles rather than discarding their restrictions.
+
+If a deployment must resist intentionally hostile code, provide an external
+OS-enforced boundary, such as per-kernel containers with restricted mounts or
+distinct OS identities with restrictive filesystem permissions. Authentication,
+session ownership, separate Python environments, and optional IP network
+isolation do not by themselves provide a filesystem boundary.
 
 ## Environment types
 
@@ -47,7 +77,7 @@ The `type` field on `ServerConfig` controls how the Python environment is manage
 
 ### Environment model
 
-`CodeExecutionServer` always runs code in an isolated kernel environment built from `ServerConfig.dependency_file`, regardless of `type` (`uv`, `conda`, or `pip`).
+`CodeExecutionServer` runs code in a session-backed kernel using an environment built from `ServerConfig.dependency_file`, regardless of `type` (`uv`, `conda`, or `pip`).
 
 - For `type="uv"` and `type="pip"`, `dependency_file` contains `requirements.txt` content
 - For `type="conda"`, `dependency_file` contains `environment.yml` content
