@@ -24,6 +24,9 @@ changes that require action from existing users. Each entry there states who is 
 
 ### Changed
 
+- No-op authentication consistently uses the configured fixed development
+  identity, with single-user semantics for local object transfers
+  ([#449](https://github.com/microsoft/agora-workbench/pull/449)).
 - Documentation deployment separates preparation from publication, including
   reusable-workflow handoffs, while preserving version history, aliases, and
   default-page behavior
