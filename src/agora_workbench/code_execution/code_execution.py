@@ -111,6 +111,24 @@ _DANGEROUS_CONSTRUCTORS: dict[str, str] = {
     "PureWindowsPath": "pathlib",
 }
 
+# Known Path-returning methods, excluding methods that return strings or data.
+_PATHLIB_PATH_RETURNING_CALLS: set[str] = {
+    "absolute",
+    "cwd",
+    "expanduser",
+    "home",
+    "joinpath",
+    "readlink",
+    "relative_to",
+    "rename",
+    "replace",
+    "resolve",
+    "with_name",
+    "with_segments",
+    "with_stem",
+    "with_suffix",
+}
+
 # Native wildcard imports do not expose Python-level os wrappers.
 _NATIVE_BLOCKED_FS_CALLS = (
     _OS_BLOCKED_FS_CALLS - _OS_BLOCKED_PROCESS_CALLS - {"walk", "fwalk", "removedirs", "renames"}
@@ -348,6 +366,11 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
     tainted_vars = _build_taint_set(tree, module_aliases)
     local_helper_calls = _local_helper_call_ids(tree)
     receiver_source_cache: dict[ast.AST, set[str]] = {}
+    regex_compile_calls = (
+        _stdlib_regex_compile_call_ids(tree, module_aliases)
+        if blocked_dangerous_calls is _BLOCKED_DANGEROUS_CALLS and "compile" not in blocked_calls
+        else set()
+    )
 
     # Pre-collect "/" constant node IDs that are safely used as string-method
     # separators (e.g. s.split("/", 1) or "/".join(parts)).  These are not
@@ -427,7 +450,7 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
             func_names = (
                 {node.func.id}
                 if local_helper and isinstance(node.func, ast.Name)
-                else _resolve_call_names(node, tainted_vars, blocked_dangerous_calls)
+                else _resolve_call_names(node, tainted_vars, blocked_dangerous_calls, receiver_source_cache)
             )
             if isinstance(node.func, ast.Name):
                 bare_name = node.func.id
@@ -437,6 +460,8 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
                 if local_helper:
                     func_names -= _BLOCKED_FS_CALLS - blocked_dangerous_calls
             for func_name in sorted(func_names & screened_calls):
+                if func_name == "compile" and id(node) in regex_compile_calls:
+                    continue
                 # Receiver exemptions never override custom or explicitly dangerous rules.
                 if (
                     func_name in _BLOCKED_FS_CALLS
@@ -503,28 +528,76 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
 
 
 def _resolve_call_names(
-    node: ast.Call, tainted_vars: dict[str, set[str]], blocked_dangerous_calls: set[str]
+    node: ast.Call,
+    tainted_vars: dict[str, set[str]],
+    blocked_dangerous_calls: set[str],
+    receiver_source_cache: dict[ast.AST, set[str]],
 ) -> set[str]:
     """Resolve callable names without applying another family's filesystem blocks."""
     func = node.func
-    if isinstance(func, ast.Name):
-        sources = tainted_vars.get(func.id)
-        if sources:
-            names = set()
-            for source in sources:
-                family = source.split(".")[0]
-                name = source.rsplit(".", 1)[-1]
-                if (
-                    name not in _BLOCKED_FS_CALLS
-                    or name in blocked_dangerous_calls
-                    or name in _BLOCKED_FS_CALLS_BY_FAMILY.get(family, set())
-                ):
-                    names.add(name)
-            return names
-        return {func.id}
     if isinstance(func, ast.Attribute):
         return {func.attr}
-    return set()
+    sources = (
+        tainted_vars.get(func.id)
+        if isinstance(func, ast.Name)
+        else _resolve_receiver_sources(func, tainted_vars, receiver_source_cache)
+    )
+    if sources:
+        names = set()
+        for source in sources:
+            family = source.split(".")[0]
+            name = source.rsplit(".", 1)[-1]
+            if (
+                name not in _BLOCKED_FS_CALLS
+                or name in blocked_dangerous_calls
+                or name in _BLOCKED_FS_CALLS_BY_FAMILY.get(family, set())
+            ):
+                names.add(name)
+        return names
+    return {func.id} if isinstance(func, ast.Name) else set()
+
+
+def _stdlib_regex_compile_call_ids(tree: ast.Module, module_aliases: dict[str, set[str]]) -> set[int]:
+    """Recognize conventional re.compile calls without conflicting same-cell bindings.
+
+    Like implicit filesystem module names, ``re`` may have been imported in a prior cell.
+    Only the unchanged default metaprogramming policy uses this narrow exception.
+    """
+    nodes = list(ast.walk(tree))
+    regex_names = {"re"} | {name for name, sources in module_aliases.items() if sources == {"re"}}
+    for node in nodes:
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            regex_names.discard(node.id)
+        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            if isinstance(node.value, ast.Name):
+                regex_names.discard(node.value.id)
+        elif isinstance(node, ast.arg):
+            regex_names.discard(node.arg)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            regex_names.discard(node.name)
+        elif isinstance(node, ast.Import):
+            regex_names.difference_update(
+                alias.asname or alias.name.split(".")[0] for alias in node.names if alias.name != "re"
+            )
+        elif isinstance(node, ast.ImportFrom):
+            if any(alias.name == "*" for alias in node.names):
+                return set()
+            regex_names.difference_update(alias.asname or alias.name for alias in node.names)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            regex_names.difference_update(node.names)
+        elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
+            regex_names.discard(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            regex_names.discard(node.rest)
+    return {
+        id(node)
+        for node in nodes
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "compile"
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id in regex_names
+    }
 
 
 def _local_helper_call_ids(tree: ast.Module) -> set[int]:
@@ -950,7 +1023,14 @@ def _resolve_rhs_sources(
             source
             for source in resolve(node.func)
             if _DANGEROUS_CONSTRUCTORS.get(source.rsplit(".", 1)[-1]) == source.split(".")[0]
+            or (source.startswith("pathlib.") and source.rsplit(".", 1)[-1] in _PATHLIB_PATH_RETURNING_CALLS)
         }
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        return {
+            "pathlib.Path" for source in resolve(node.left) | resolve(node.right) if source.split(".")[0] == "pathlib"
+        }
+    if isinstance(node, ast.Subscript) and "pathlib.parents" in resolve(node.value):
+        return {"pathlib.Path"}
     if isinstance(node, ast.IfExp):
         return resolve(node.body) | resolve(node.orelse)
     if isinstance(node, ast.BoolOp):

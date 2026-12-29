@@ -43,6 +43,16 @@ class TestBasicValidation:
         assert ok is True
         assert msg is None
 
+    def test_prior_cell_regex_compilation_allowed(self, server):
+        assert server.validate_code("import re") == (True, None)
+        assert server.validate_code("re.compile('example')") == (True, None)
+
+    @pytest.mark.parametrize(
+        "code", ["import re\nre.compile('example')", "import re as regex\nregex.compile('example')"]
+    )
+    def test_imported_regex_compilation_allowed(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
     def test_syntax_error_passes_through(self, server):
         """Syntax errors should be left for the kernel to report."""
         ok, msg = server.validate_code("print('unclosed string")
@@ -146,6 +156,16 @@ class TestBlockedOSProcessCalls:
         ok, message = server.validate_code(code)
         assert ok is False
         assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize("target", ["os.popen if enabled else print", "os.popen or print", "launch := os.popen"])
+    def test_expression_resolved_process_targets_rejected(self, server, target):
+        ok, message = server.validate_code(f"import os\n({target})('example')")
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    def test_expression_target_preserves_callable_family(self, server):
+        code = "from pathlib import Path\n(Path('tmp').glob if enabled else print)('*')"
+        assert server.validate_code(code) == (True, None)
 
     @pytest.mark.parametrize(
         "receiver",
@@ -315,6 +335,24 @@ class TestBlockedFilesystemCalls:
         assert "not allowed" in msg.lower()
 
     @pytest.mark.parametrize(
+        "expression",
+        [
+            "Path('tmp') / 'child'",
+            "'child' / Path('tmp')",
+            "Path('tmp').joinpath('child')",
+            "Path('tmp').resolve()",
+            "Path('tmp').with_suffix('.csv')",
+            "Path('tmp').parents[0]",
+        ],
+    )
+    @pytest.mark.parametrize("assigned", [False, True])
+    def test_known_path_operations_preserve_receiver_family(self, server, expression, assigned):
+        call = f"child = {expression}\nchild.iterdir()" if assigned else f"({expression}).iterdir()"
+        ok, message = server.validate_code(f"from pathlib import Path\n{call}")
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
         "code",
         [
             "open('/tmp/data.csv')",
@@ -324,6 +362,8 @@ class TestBlockedFilesystemCalls:
             "result = [x for x in range(10)]",
             "p.iterdir()",
             "p.rglob('*')",
+            "Path('tmp').read_text().replace('a', 'b')",
+            "data.joinpath('child').iterdir()",
         ],
     )
     def test_allowed_call_accepted(self, server, code):
@@ -341,6 +381,10 @@ class TestBlockedFilesystemCalls:
             "from os import path as eval\neval('value')",
             "factory().getattr('name')",
             "helpers.eval('value')",
+            "import other_library as re\nre.compile('example')",
+            "re = provider\nre.compile('example')",
+            "def run(re):\n    return re.compile('example')",
+            "import re\nre.compile = compile\nre.compile('example')",
         ],
     )
     def test_dangerous_metaprogramming_calls_rejected(self, server, code):
@@ -1138,6 +1182,13 @@ print(secret)
 
 
 class TestSubclassCustomisation:
+    @pytest.mark.parametrize("policy", ["_BLOCKED_FS_CALLS", "_BLOCKED_DANGEROUS_CALLS"])
+    def test_regex_exception_does_not_override_explicit_prohibition(self, server, policy):
+        setattr(server, policy, getattr(server, policy) | {"compile"})
+        ok, message = server.validate_code("re.compile('example')")
+        assert ok is False
+        assert "not allowed" in message.lower()
+
     @pytest.mark.parametrize(
         "policy, name, code",
         [
