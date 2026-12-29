@@ -170,7 +170,7 @@ def create_token_validator(*, for_browser: bool = False) -> TokenValidator:
     Returns NoOpTokenValidator when ACTIVITY_UI_AUTH_DISABLED=true.
     Returns EntraTokenValidator when the tenant and either the audience or
     client ID are configured. Browser validation additionally requires the
-    client ID and uses EntraStreamReaderValidator.
+    client ID and uses EntraStreamReaderValidator with only the UI client's audiences.
     Raises RuntimeError if auth is enabled but config is incomplete.
     """
     if os.getenv("ACTIVITY_UI_AUTH_DISABLED", "").lower() == "true":
@@ -190,7 +190,7 @@ def create_token_validator(*, for_browser: bool = False) -> TokenValidator:
         )
 
     validator_type = EntraStreamReaderValidator if for_browser else EntraTokenValidator
-    return validator_type(client_id=client_id, tenant_id=tenant_id, audience=audience)
+    return validator_type(client_id=client_id, tenant_id=tenant_id, audience="" if for_browser else audience)
 
 
 # ── FastAPI dependency ───────────────────────────────────────────────────────

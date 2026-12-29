@@ -160,14 +160,15 @@ class TestStreamToken:
         resp = client.get("/events/recent")
         assert resp.status_code == 401
 
-    def test_stream_token_mint_and_use(self, client, browser_token):
+    @pytest.mark.parametrize("audience", ["test-client-id", "api://test-client-id"])
+    def test_stream_token_mint_and_use(self, client, browser_token, audience):
         """POST /stream-token sets cookie; /events/recent accepts it."""
         from activity_ui.auth import validate_stream_token
 
         mint_resp = client.post(
             "/stream-token",
             headers={
-                "Authorization": f"Bearer {browser_token()}",
+                "Authorization": f"Bearer {browser_token({'aud': audience})}",
                 "X-MS-CLIENT-PRINCIPAL-ID": "forged-user",
             },
         )
@@ -189,8 +190,9 @@ class TestStreamToken:
             client.post("/events", json={}, headers={"Authorization": f"Bearer {browser_token()}"}).status_code == 403
         )
 
-    def test_publisher_authentication_is_preserved(self, client, browser_token):
-        token = browser_token({"roles": ["ActivityEventWriter"]}, omit=("scp",))
+    @pytest.mark.parametrize("audience", ["test-client-id", "api://test-client-id", "api://test-audience"])
+    def test_publisher_authentication_is_preserved(self, client, browser_token, audience):
+        token = browser_token({"aud": audience, "roles": ["ActivityEventWriter"]}, omit=("scp",))
         response = client.post(
             "/events",
             headers={"Authorization": f"Bearer {token}"},
@@ -226,6 +228,7 @@ class TestStreamToken:
             ({"exp": int(time.time()) - 60}, (), 401),
             ({}, ("exp",), 401),
             ({"aud": "another-application"}, (), 401),
+            ({"aud": "api://test-audience"}, (), 401),
             ({"iss": "https://login.microsoftonline.com/another-tenant/v2.0"}, (), 401),
             ({}, ("oid", "sub"), 401),
             ({"scp": "OtherActivity.Read"}, (), 403),

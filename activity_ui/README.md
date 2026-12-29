@@ -150,6 +150,8 @@ The UI groups events by `session_id` in the feed. Events without a
 For remote deployments, leave `ACTIVITY_UI_AUTH_DISABLED` unset and configure
 `ENTRA_TENANT_ID` and `ACTIVITY_UI_CLIENT_ID`. Optionally set
 `ACTIVITY_UI_AUDIENCE` to an additional API audience for event publishers.
+Browser access accepts only the UI client's audiences (`<client-id>` and
+`api://<client-id>`), not this additional publisher audience.
 Serve the UI over HTTPS: its stream cookie is Secure and HttpOnly.
 
 The browser's **sign in** button uses a locally bundled Microsoft Authentication
