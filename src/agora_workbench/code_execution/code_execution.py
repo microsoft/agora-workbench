@@ -169,10 +169,7 @@ print(json.dumps(exports))
 
 def _kernel_wildcard_exports(server: "CodeExecutionServer") -> dict[str, set[str]]:
     configured = getattr(server, "_kernel_wildcard_exports", None)
-    if isinstance(configured, dict):
-        return configured
-    interpreter = getattr(server, "_python_executable", None)
-    return (_read_kernel_wildcard_exports(str(interpreter)) or {}) if interpreter else {}
+    return configured if isinstance(configured, dict) else {}
 
 
 _STDLIB_MODULE_REEXPORTS: dict[str, str] = {
@@ -389,6 +386,7 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
                 module_aliases.setdefault(local_name, set()).add(_canonical_fs_source(canonical))
         elif (
             isinstance(node, ast.ImportFrom)
+            and node.level == 0
             and node.module
             and node.module.split(".")[0] in {*_FS_MODULE_FAMILIES, "re"}
         ):
@@ -401,7 +399,7 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
                     module_aliases.setdefault(alias.asname or alias.name, set()).add(canonical)
 
     # Lightweight taint pass: trace variables back to dangerous sources
-    tainted_vars = _build_taint_set(tree, module_aliases)
+    tainted_vars = _build_taint_set(tree, module_aliases, screened_calls, blocked_dangerous_calls)
     call_targets = {node: _call_target_leaves(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
     regex_helper_targets = {
         id(target)
@@ -514,7 +512,9 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
                 func_names = (
                     {target.id}
                     if local_helper and isinstance(target, ast.Name)
-                    else _resolve_call_names(target, tainted_vars, receiver_source_cache)
+                    else _resolve_call_names(
+                        target, tainted_vars, receiver_source_cache, screened_calls, blocked_dangerous_calls
+                    )
                 )
                 if isinstance(target, ast.Name):
                     bare_name = target.id
@@ -597,6 +597,8 @@ def _resolve_call_names(
     func: ast.expr,
     tainted_vars: dict[str, set[str]],
     receiver_source_cache: dict[ast.AST, set[str]],
+    screened_calls: set[str],
+    dangerous_calls: set[str],
 ) -> set[str]:
     """Collect callable names; apply exemptions separately for each target."""
     if isinstance(func, ast.Attribute):
@@ -604,7 +606,7 @@ def _resolve_call_names(
     sources = (
         tainted_vars.get(func.id)
         if isinstance(func, ast.Name)
-        else _resolve_receiver_sources(func, tainted_vars, receiver_source_cache)
+        else _resolve_receiver_sources(func, tainted_vars, receiver_source_cache, screened_calls, dangerous_calls)
     )
     if sources:
         return {source.rsplit(".", 1)[-1] for source in sources}
@@ -640,38 +642,43 @@ def _scope_resolver(tree: ast.Module, nodes: list[ast.AST]):
     }
     functions = (ast.FunctionDef, ast.AsyncFunctionDef)
     comprehensions = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
-    scopes = (ast.Module, *functions, ast.Lambda, ast.ClassDef, *comprehensions)
+    scopes: dict[ast.AST, ast.AST] = {}
+    loop_ancestors: dict[ast.AST, frozenset[ast.AST]] = {}
+    pending: list[tuple[ast.AST, ast.AST, frozenset[ast.AST]]] = [(tree, tree, frozenset())]
+    while pending:
+        node, scope, active_loops = pending.pop()
+        scopes[node] = scope
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            loop_ancestors[node] = active_loops
+        if isinstance(node, (ast.For, ast.AsyncFor, ast.While, ast.comprehension)):
+            active_loops = active_loops | {node}
+        for child in ast.iter_child_nodes(node):
+            child_scope = scope
+            if isinstance(node, (*functions, ast.ClassDef)) and suites.get(child) == (node, "body"):
+                child_scope = node
+            elif isinstance(node, ast.Lambda) and child is node.body:
+                child_scope = node
+            elif isinstance(node, comprehensions):
+                child_scope = node
+            elif isinstance(node, ast.comprehension):
+                container = parents[node]
+                if child is node.iter and node is container.generators[0]:
+                    child_scope = scopes[container]
+            elif isinstance(node, ast.NamedExpr) and child is node.target:
+                while isinstance(child_scope, comprehensions):
+                    child_scope = scopes[child_scope]
+            pending.append((child, child_scope, active_loops))
 
-    @lru_cache(maxsize=None)
     def enclosing_scope(node: ast.AST) -> ast.AST:
-        child = node
-        parent = parents.get(child)
-        skipped_comprehension = None
-        walrus_target = isinstance(node, ast.Name) and isinstance(parent, ast.NamedExpr)
-        while parent is not None:
-            if isinstance(parent, ast.comprehension) and child is parent.iter:
-                container = parents[parent]
-                if isinstance(container, comprehensions) and parent is container.generators[0]:
-                    skipped_comprehension = container
-            if isinstance(parent, scopes):
-                if isinstance(parent, (*functions, ast.ClassDef)) and suites.get(child) != (parent, "body"):
-                    pass
-                elif isinstance(parent, ast.Lambda) and child is not parent.body:
-                    pass
-                elif isinstance(parent, comprehensions) and (parent is skipped_comprehension or walrus_target):
-                    pass
-                else:
-                    return parent
-            child, parent = parent, parents.get(parent)
-        return tree
+        return scopes.get(node, tree)
 
-    return parents, suites, enclosing_scope
+    return parents, suites, enclosing_scope, loop_ancestors
 
 
 def _safe_receiver_types(tree: ast.Module, wildcard_exports: dict[str, set[str]]) -> dict[ast.AST, frozenset[str]]:
     """Prove lexical, preceding values without collapsing possible receiver families."""
     nodes = list(ast.walk(tree))
-    parents, suites, enclosing_scope = _scope_resolver(tree, nodes)
+    parents, suites, enclosing_scope, loop_ancestors = _scope_resolver(tree, nodes)
     bindings: dict[tuple[ast.AST, str], list[tuple[tuple[int, int], ast.expr | str | None]]] = {}
     wildcards: dict[ast.AST, dict[str | None, list[tuple[int, int]]]] = {}
     declared: dict[tuple[ast.AST, str], bool] = {}
@@ -684,9 +691,18 @@ def _safe_receiver_types(tree: ast.Module, wildcard_exports: dict[str, set[str]]
             scope = enclosing_scope(node)
             if suites.get(node) == (scope, "body"):
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                for target in targets:
+                unpacking = [(target, node.value) for target in targets]
+                while unpacking:
+                    target, value = unpacking.pop()
                     if isinstance(target, ast.Name):
-                        known_targets[target] = (node.value, node)
+                        known_targets[target] = (value, node)
+                    elif (
+                        isinstance(target, (ast.Tuple, ast.List))
+                        and isinstance(value, (ast.Tuple, ast.List))
+                        and len(target.elts) == len(value.elts)
+                        and not any(isinstance(item, ast.Starred) for item in (*target.elts, *value.elts))
+                    ):
+                        unpacking.extend(zip(target.elts, value.elts))
 
     def position(node: ast.AST, end: bool = False) -> tuple[int, int]:
         return (
@@ -719,7 +735,9 @@ def _safe_receiver_types(tree: ast.Module, wildcard_exports: dict[str, set[str]]
             unconditional = suites.get(node) == (scope, "body")
             for alias in node.names:
                 if alias.name == "*":
-                    module = node.module if unconditional and node.module in wildcard_exports else None
+                    module = (
+                        node.module if unconditional and node.level == 0 and node.module in wildcard_exports else None
+                    )
                     anchor = node
                     current = node
                     while current in parents and current is not scope:
@@ -734,7 +752,8 @@ def _safe_receiver_types(tree: ast.Module, wildcard_exports: dict[str, set[str]]
                 else:
                     name = alias.asname or alias.name
                     source = "from:" + _canonical_fs_source(f"{node.module}.{alias.name}")
-                bind(scope, name, node, source if unconditional else None, node)
+                absolute = isinstance(node, ast.Import) or node.level == 0
+                bind(scope, name, node, source if unconditional and absolute else None, node)
         elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
             bind(scope, node.name, node)
         elif isinstance(node, ast.MatchMapping) and node.rest:
@@ -768,11 +787,7 @@ def _safe_receiver_types(tree: ast.Module, wildcard_exports: dict[str, set[str]]
         scope = enclosing_scope(node)
         before = position(node)
         deferred = False
-        ancestors = set()
-        current = node
-        while current in parents:
-            ancestors.add(current)
-            current = parents[current]
+        ancestors = loop_ancestors[node]
         while True:
             key = (scope, node.id)
             if key in declared and scope is not tree:
@@ -959,7 +974,7 @@ def _local_helper_target_ids(
     named_targets = [
         (node, target) for node, targets in call_targets.items() for target in targets if isinstance(target, ast.Name)
     ]
-    parents, suites, enclosing_scope = _scope_resolver(tree, nodes)
+    parents, suites, enclosing_scope, _ = _scope_resolver(tree, nodes)
     functions = (ast.FunctionDef, ast.AsyncFunctionDef)
     call_names = {target.id for _, target in named_targets}
 
@@ -1020,7 +1035,7 @@ def _local_helper_target_ids(
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
             for alias in node.names:
                 if alias.name == "*":
-                    module = node.module if isinstance(node, ast.ImportFrom) else ""
+                    module = node.module if isinstance(node, ast.ImportFrom) and node.level == 0 else ""
                     names = (wildcard_exports or {}).get(module or "", call_names)
                     wildcard_imports.add(node)
                     for name in names:
@@ -1137,7 +1152,9 @@ def _is_safe_imported_module_call(
     )
 
 
-def _build_taint_set(tree: ast.AST, module_aliases: dict[str, set[str]]) -> dict[str, set[str]]:
+def _build_taint_set(
+    tree: ast.AST, module_aliases: dict[str, set[str]], screened_calls: set[str], dangerous_calls: set[str]
+) -> dict[str, set[str]]:
     """Retain all filesystem module/member sources across imports and local bindings."""
     _DANGEROUS_FAMILIES = {"os", "glob", "pathlib", "re"}
     tainted = {
@@ -1191,7 +1208,7 @@ def _build_taint_set(tree: ast.AST, module_aliases: dict[str, set[str]]) -> dict
         index = pending.popleft()
         queued.remove(index)
         name, value, data_value = work_bindings[index]
-        sources = _resolve_rhs_sources(value, tainted)
+        sources = _resolve_rhs_sources(value, tainted, None, screened_calls, dangerous_calls)
         if data_value:
             sources = sources - _FS_DATA_SOURCES
         previous = tainted.setdefault(name, set())
@@ -1279,7 +1296,13 @@ def _canonical_fs_source(source: str) -> str:
     return _FS_MODULE_FAMILIES.get(module, module) + separator + member
 
 
-def _resolve_receiver_sources(node: ast.AST, tainted: dict[str, set[str]], cache: dict[ast.AST, set[str]]) -> set[str]:
+def _resolve_receiver_sources(
+    node: ast.AST,
+    tainted: dict[str, set[str]],
+    cache: dict[ast.AST, set[str]],
+    screened_calls: set[str],
+    dangerous_calls: set[str],
+) -> set[str]:
     """Resolve each receiver node once, from children outward, after taint has stabilized."""
     pending = [(node, False)]
     while pending:
@@ -1287,7 +1310,7 @@ def _resolve_receiver_sources(node: ast.AST, tainted: dict[str, set[str]], cache
         if current in cache:
             continue
         if ready:
-            cache[current] = _resolve_rhs_sources(current, tainted, cache)
+            cache[current] = _resolve_rhs_sources(current, tainted, cache, screened_calls, dangerous_calls)
         else:
             pending.append((current, True))
             pending.extend((child, False) for child in ast.iter_child_nodes(current))
@@ -1298,16 +1321,20 @@ def _resolve_rhs_sources(
     node: ast.AST,
     tainted: dict[str, set[str]],
     resolved_children: dict[ast.AST, set[str]] | None = None,
+    screened_calls: set[str] | None = None,
+    dangerous_calls: set[str] | None = None,
 ) -> set[str]:
     """Resolve filesystem sources as a family and optional member, without growing paths."""
+    screened_calls = screened_calls if screened_calls is not None else _BLOCKED_FS_CALLS | _BLOCKED_DANGEROUS_CALLS
+    dangerous_calls = dangerous_calls if dangerous_calls is not None else _BLOCKED_DANGEROUS_CALLS
 
     def resolve(child: ast.AST) -> set[str]:
         if resolved_children is not None:
             return resolved_children[child]
-        return _resolve_rhs_sources(child, tainted)
+        return _resolve_rhs_sources(child, tainted, None, screened_calls, dangerous_calls)
 
     if isinstance(node, ast.Name):
-        if node.id in _BLOCKED_DANGEROUS_CALLS:
+        if node.id in (screened_calls - _BLOCKED_FS_CALLS) | dangerous_calls:
             return {f"unresolved.{node.id}"}
         if node.id in _DANGEROUS_CONSTRUCTORS:
             # Cell-wide bindings cannot prove that a known constructor was shadowed.
@@ -1318,7 +1345,7 @@ def _resolve_rhs_sources(
             return {_FS_MODULE_FAMILIES[node.id]}
     if isinstance(node, ast.Attribute):
         sources = {f"{source.split('.')[0]}.{node.attr}" for source in resolve(node.value)}
-        if not sources and node.attr in (_BLOCKED_FS_CALLS | _BLOCKED_DANGEROUS_CALLS):
+        if not sources and node.attr in screened_calls:
             sources.add(f"unresolved.{node.attr}")
         return {_canonical_fs_source(source) for source in sources}
     if isinstance(node, (ast.NamedExpr, ast.Starred)):

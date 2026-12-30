@@ -1,6 +1,8 @@
 """Tests for the public ``CodeExecutionServer.warm`` API."""
 
+import asyncio
 import json
+import threading
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -24,6 +26,43 @@ def _make_server(name: str = "test_warm") -> CodeExecutionServer:
 
 
 class TestServerWarm:
+    async def test_export_initialization_does_not_block_validation_or_event_loop(self, monkeypatch):
+        from .. import code_execution
+
+        server = _make_server()
+        server._build_environment = AsyncMock()
+        entered = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def probe(interpreter):
+            assert interpreter == str(server.server_config.get_python_path())
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
+            return {"os": {"popen"}}
+
+        monkeypatch.setattr(code_execution, "_read_kernel_wildcard_exports", probe)
+        initializing = asyncio.create_task(server._ensure_environment())
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            assert not initializing.done()
+            assert server.validate_code("print('ready')") == (True, None)
+            release.set()
+            await initializing
+            assert server._kernel_wildcard_exports == {"os": {"popen"}}
+        finally:
+            release.set()
+            await initializing
+
+    async def test_export_probe_failure_is_conservative(self, monkeypatch):
+        from .. import code_execution
+
+        server = _make_server()
+        server._build_environment = AsyncMock()
+        monkeypatch.setattr(code_execution, "_read_kernel_wildcard_exports", lambda interpreter: None)
+        await server._ensure_environment()
+        assert server._kernel_wildcard_exports == {}
+
     @pytest.mark.unit
     @pytest.mark.asyncio
     async def test_warm_prepares_environment_and_registers_kernel(self):

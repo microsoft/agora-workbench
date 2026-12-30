@@ -23,7 +23,9 @@ changes that require action from existing users. Each entry there states who is 
 
 - Code validation now applies filesystem and process-call policies more consistently
   while preserving supported local helpers, lexical receiver bindings,
-  non-filesystem operations, and legacy kernel startup
+  fixed literal unpacking, non-filesystem operations, and legacy kernel startup.
+  Configured-interpreter metadata is prepared without blocking validation,
+  and startup failures retain their diagnostic details
   ([#442](https://github.com/microsoft/agora-workbench/pull/442)).
 
 ## [0.4.5] - 2026-11-10

@@ -353,6 +353,7 @@ class CodeExecutionServer(BaseMCPServer):
         self.working_dir = working_dir
         self._python_executable: Optional[Path] = None
         self._environment_ready = False
+        self._kernel_wildcard_exports: dict[str, set[str]] = {}
 
         # Best-effort activity publisher (silent no-op when ACTIVITY_UI_URL is unset).
         from .activity_publisher import ActivityPublisher
@@ -506,6 +507,10 @@ class CodeExecutionServer(BaseMCPServer):
                 f"Python environment not found or incomplete at {expected_python} and auto_build is disabled. "
                 f"Either build the environment manually or set auto_build=True in ServerConfig."
             )
+
+        self._kernel_wildcard_exports = (
+            await asyncio.to_thread(execution_defaults._read_kernel_wildcard_exports, str(self._python_executable))
+        ) or {}
 
         # Provision large assets (model weights, data files) after env is ready
         if config.assets and config.auto_provision:

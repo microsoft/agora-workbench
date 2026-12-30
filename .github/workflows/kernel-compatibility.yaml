@@ -1,0 +1,111 @@
+name: Kernel compatibility
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - src/agora_workbench/code_execution/**
+      - pyproject.toml
+      - uv.lock
+      - .github/workflows/kernel-compatibility.yaml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernel-compatibility-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  legacy-kernel:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: '3.7'
+            ipykernel: '6.16.2'
+            ipython: '7.34.0'
+            jupyter-client: '7.4.9'
+          - python: '3.10'
+            ipykernel: '6.29.0'
+            ipython: '8.18.1'
+            jupyter-client: '8.6.3'
+    env:
+      UV_PROJECT_ENVIRONMENT: .venv
+      UV_CACHE_DIR: ${{ github.workspace }}/.compat/uv-cache
+      LEGACY_VERSION: ${{ matrix.python }}
+      AGORA_REQUIRED_LEGACY_KERNEL: ${{ matrix.python }}
+      JUPYTER_DATA_DIR: ${{ github.workspace }}/.compat/jupyter/share/jupyter
+      JUPYTER_RUNTIME_DIR: ${{ github.workspace }}/.compat/runtime
+      IPYTHONDIR: ${{ github.workspace }}/.compat/ipython
+      TMPDIR: ${{ github.workspace }}/.compat/tmp
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          enable-cache: false
+
+      - name: Set up server Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.11'
+
+      - name: Install server dependencies
+        run: |
+          mkdir -p "$TMPDIR" "$JUPYTER_RUNTIME_DIR" "$IPYTHONDIR"
+          chmod 700 "$TMPDIR" "$JUPYTER_RUNTIME_DIR" "$IPYTHONDIR"
+          uv sync --locked --python 3.11
+
+      - name: Set up legacy Python
+        id: legacy
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Provision isolated legacy kernelspec
+        env:
+          LEGACY_PYTHON: ${{ steps.legacy.outputs.python-path }}
+          LEGACY_IPYKERNEL: ${{ matrix.ipykernel }}
+          LEGACY_IPYTHON: ${{ matrix.ipython }}
+          LEGACY_JUPYTER_CLIENT: ${{ matrix.jupyter-client }}
+        run: |
+          uv run --locked --python 3.11 python - <<'PY'
+          import os
+          import subprocess
+          from pathlib import Path
+
+          # Python 3.7 predates uv's supported interpreter range.
+          subprocess.run([os.environ['LEGACY_PYTHON'], '-m', 'venv', '.compat/legacy'], check=True)
+          python = str(Path('.compat/legacy/bin/python').absolute())
+          subprocess.run([
+              python, '-m', 'pip', 'install', '--disable-pip-version-check', '--no-cache-dir',
+              'ipykernel==' + os.environ['LEGACY_IPYKERNEL'],
+              'ipython==' + os.environ['LEGACY_IPYTHON'],
+              'jupyter-client==' + os.environ['LEGACY_JUPYTER_CLIENT'],
+          ], check=True)
+          subprocess.run([
+              python, '-m', 'ipykernel', 'install', '--prefix', str(Path('.compat/jupyter').resolve()),
+              '--name', 'agora-legacy-' + os.environ['LEGACY_VERSION'].replace('.', ''),
+          ], check=True)
+          PY
+
+      - name: Exercise actual legacy kernel and require a non-skipped result
+        run: |
+          uv run --locked --python 3.11 pytest \
+            "src/agora_workbench/code_execution/tests/test_kernel_bootstrap.py::TestTrustedRegex::test_legacy_kernelspec_startup[$LEGACY_VERSION]" \
+            -m 'not live' -v --basetemp=.compat/pytest --junitxml=.compat/result.xml
+          uv run --locked --python 3.11 python - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+
+          cases = ET.parse('.compat/result.xml').findall('.//testcase')
+          expected = 'test_legacy_kernelspec_startup[' + os.environ['LEGACY_VERSION'] + ']'
+          assert len(cases) == 1 and cases[0].get('name') == expected, 'Expected legacy case did not execute'
+          assert not any(cases[0].find(kind) is not None for kind in ('skipped', 'failure', 'error'))
+          print('Verified actual Python ' + os.environ['LEGACY_VERSION'] + ' kernel: one passing case, zero skips')
+          PY

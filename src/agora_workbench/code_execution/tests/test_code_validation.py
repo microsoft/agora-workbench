@@ -138,6 +138,64 @@ class TestBlockedModules:
 
 
 class TestReceiverAndRegexPolicy:
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "from .pathlib import Path\nPath('tmp').glob('*')",
+            "from .os import sep\nsep.replace('a', 'b')",
+            "from .pathlib import *\nPath('tmp').glob('*')",
+            "def walk(value):\n    return value\nfrom .pathlib import *\nwalk(1)",
+        ],
+    )
+    def test_relative_imports_do_not_prove_stdlib_receivers(self, server, code):
+        assert server.validate_code(code)[0] is False
+
+    def test_relative_member_alias_has_unknown_not_stdlib_provenance(self, server):
+        assert server.validate_code("from .os import listdir as custom\ncustom('data')") == (True, None)
+
+    @pytest.mark.parametrize(
+        "assignment",
+        [
+            "left, right = ('abc', 'def')",
+            "[left, right] = ['abc', 'def']",
+            "left, [right, third] = ('abc', ['def', 'ghi'])",
+        ],
+    )
+    def test_fixed_literal_unpacking_proves_each_receiver(self, server, assignment):
+        assert server.validate_code(assignment + "\nleft.replace('a', 'b')\nright.replace('d', 'e')") == (True, None)
+
+    @pytest.mark.parametrize(
+        "assignment",
+        [
+            "left, right = factory()",
+            "left, right = ('abc', unknown)",
+            "left, right = (*items, 'def')",
+        ],
+    )
+    def test_unresolved_unpacking_remains_screened(self, server, assignment):
+        assert server.validate_code(assignment + "\nright.replace('d', 'e')")[0] is False
+
+    def test_loaded_name_context_work_is_linear(self):
+        def work(length):
+            tree = ast.parse(" + ".join("value" + str(index) for index in range(length)))
+            count = 0
+            previous = sys.gettrace()
+
+            def trace(frame, event, arg):
+                nonlocal count
+                if event == "line" and frame.f_code.co_filename == code_execution.__file__:
+                    count += 1
+                return trace
+
+            try:
+                sys.settrace(trace)
+                code_execution._safe_receiver_types(tree, {})
+            finally:
+                sys.settrace(previous)
+            return count
+
+        assert work(160) <= 2.6 * work(80)
+
     @pytest.mark.parametrize("receiver", ["os if enabled else Path('tmp')", "Path('tmp') if enabled else os"])
     @pytest.mark.parametrize("member", ["replace", "remove", "iterdir", "rglob"])
     def test_mixed_family_method_alias_matches_direct_call(self, server, receiver, member):
@@ -204,15 +262,17 @@ class TestReceiverAndRegexPolicy:
         assert set(exports["os"]) == set(os.__all__)
 
     def test_validation_uses_configured_interpreter(self, server, monkeypatch):
-        del server._kernel_wildcard_exports
         server._python_executable = Path("/configured/kernel/python")
-        probe = MagicMock(return_value={"os": {"popen"}})
+        server._kernel_wildcard_exports = {"os": {"popen"}}
+        probe = MagicMock(side_effect=AssertionError("validation must not run a subprocess"))
         monkeypatch.setattr(code_execution, "_read_kernel_wildcard_exports", probe)
         code = "def posix_spawn(value):\n    return value\nfrom os import *\nposix_spawn(1)"
         assert server.validate_code(code) == (True, None)
-        probe.assert_called_once_with("/configured/kernel/python")
-        probe.return_value = None
+        probe.assert_not_called()
+        del server._kernel_wildcard_exports
         assert server.validate_code(code)[0] is False
+        assert server.validate_code("print('ready')") == (True, None)
+        probe.assert_not_called()
 
     @pytest.mark.parametrize("selector", ["{}", "{} if enabled else print", "{} or print", "chosen := {}"])
     @pytest.mark.parametrize(
@@ -1473,6 +1533,10 @@ class TestSubclassCustomisation:
         [
             ("_BLOCKED_FS_CALLS", "open", "from pathlib import Path\nPath('file.txt').open()"),
             ("_BLOCKED_FS_CALLS", "open", "files.open('file.txt')"),
+            ("_BLOCKED_FS_CALLS", "open", "f = files.open\nf('file.txt')"),
+            ("_BLOCKED_FS_CALLS", "launch", "f = launch\nf(1)"),
+            ("_BLOCKED_DANGEROUS_CALLS", "publish", "f = factory().publish\nf(1)"),
+            ("_BLOCKED_DANGEROUS_CALLS", "walk", "f = walk\nf(1)"),
             ("_BLOCKED_DANGEROUS_CALLS", "glob", "from pathlib import Path\nPath('tmp').glob('*')"),
             ("_BLOCKED_DANGEROUS_CALLS", "replace", "import os\nos.linesep.replace('a', 'b')"),
         ],

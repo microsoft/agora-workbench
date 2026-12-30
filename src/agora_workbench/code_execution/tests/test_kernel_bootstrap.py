@@ -12,6 +12,7 @@ correct without the teardown path having to know about the bootstrap state.
 """
 
 import ast
+import os
 import sys
 from unittest.mock import AsyncMock, MagicMock
 
@@ -62,6 +63,8 @@ class TestTrustedRegex:
 
         kernel_name = "agora-legacy-" + version.replace(".", "")
         if kernel_name not in KernelSpecManager().find_kernel_specs():
+            if os.environ.get("AGORA_REQUIRED_LEGACY_KERNEL") == version:
+                pytest.fail(f"Required Python {version} legacy kernelspec is missing: {kernel_name}")
             pytest.skip(f"No Python {version} legacy kernelspec configured")
         manager.kernel_name = kernel_name
         session_id = manager.create_session({}, "legacy-test", "test", {})
@@ -175,9 +178,12 @@ class TestTrustedRegex:
         client = MagicMock()
         client.execute.return_value = "regex-bootstrap"
         client.get_shell_msg = AsyncMock(
-            return_value={"parent_header": {"msg_id": "regex-bootstrap"}, "content": {"status": "error"}}
+            return_value={
+                "parent_header": {"msg_id": "regex-bootstrap"},
+                "content": {"status": "error", "ename": "ImportError", "evalue": "compiler unavailable"},
+            }
         )
-        with pytest.raises(RuntimeError, match="trusted regex"):
+        with pytest.raises(RuntimeError, match="trusted regex helper: ImportError: compiler unavailable"):
             await install_regex_helper(client)
         assert client.execute.call_args.kwargs == {"silent": True, "store_history": False}
 

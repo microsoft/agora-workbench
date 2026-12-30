@@ -225,7 +225,13 @@ async def install_regex_helper(kernel_client) -> None:
             reply = await kernel_client.get_shell_msg(timeout=30)
             if reply.get("parent_header", {}).get("msg_id") == msg_id:
                 if reply.get("content", {}).get("status") != "ok":
-                    raise RuntimeError("Failed to install the trusted regex helper")
+                    error = reply.get("content", {})
+                    raise RuntimeError(
+                        "Failed to install the trusted regex helper: "
+                        + str(error.get("ename", "Error"))
+                        + ": "
+                        + str(error.get("evalue", "unknown error"))
+                    )
                 return
 
     await asyncio.wait_for(wait_for_reply(), timeout=30)
