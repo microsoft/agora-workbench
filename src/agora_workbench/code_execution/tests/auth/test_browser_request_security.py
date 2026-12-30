@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import hashlib
+from dataclasses import replace
 from unittest.mock import AsyncMock, MagicMock
 
 import dill
@@ -38,7 +39,7 @@ def http_server(tmp_path, monkeypatch):
             dependency_file="# Test",
             allow_unauthenticated_object_transfer=True,
         ),
-        auth_config=create_noop_auth_config(),
+        auth_config=replace(create_noop_auth_config(), allowed_origins=("http://localhost", "http://localhost:80")),
         working_dir=tmp_path,
     )
     server.validate_token = AsyncMock(wraps=server.validate_token)
@@ -109,6 +110,7 @@ def test_host_trust_uses_loopback_or_explicit_configuration(
     server._bind_host = bind_host
     monkeypatch.setenv("AGORA_ALLOWED_HOSTS", allowed_hosts)
     origin = f"http://{host}"
+    server.auth_config.allowed_origins = (origin,)
 
     response = TestClient(app, base_url="http://localhost").post(
         "/mcp",
@@ -165,6 +167,7 @@ def test_host_validation_with_real_mcp_transport(http_server, monkeypatch):
     server, _ = http_server
     server._bind_host = "0.0.0.0"
     monkeypatch.setenv("AGORA_ALLOWED_HOSTS", "proxy.example")
+    server.auth_config.allowed_origins = ("http://localhost", "http://proxy.example")
     app = server.mcp.http_app(transport="streamable-http", stateless_http=True)
     for middleware_cls, middleware_kwargs in server._create_middleware():
         app.add_middleware(middleware_cls, **middleware_kwargs)
@@ -197,6 +200,7 @@ async def test_loopback_http_transport_preserves_configured_hosts_and_protection
         pytest.skip("Installed FastMCP does not expose HTTP host/origin protection settings")
     server, _ = http_server
     server._startup = AsyncMock()
+    server.auth_config.allowed_origins = ("http://proxy.example:8000",)
     monkeypatch.setenv("AGORA_ALLOWED_HOSTS", "proxy.example, *, blocked.example:8000")
     monkeypatch.setattr(fastmcp.settings, "http_host_origin_protection", protection)
     monkeypatch.setattr(fastmcp.settings, "http_allowed_hosts", ["operator.example"])
@@ -227,9 +231,9 @@ async def test_loopback_http_transport_preserves_configured_hosts_and_protection
                 ("proxy.example", "untrusted.example", 403),
                 ("operator.example", None, 421),
             ]:
-                headers = {"Host": f"{host}:{port}", "Accept": "application/json, text/event-stream"}
+                headers = {"Host": f"{host}:8000", "Accept": "application/json, text/event-stream"}
                 if origin is not None:
-                    headers["Origin"] = f"http://{origin}:{port}"
+                    headers["Origin"] = f"http://{origin}:8000"
                 response = await client.post(
                     "/mcp",
                     headers=headers,

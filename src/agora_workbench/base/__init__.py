@@ -484,6 +484,15 @@ class BaseMCPServer(ABC):
                     await self.app(scope, receive, send)
                     return
 
+                request = Request(scope)
+                unauthenticated_access = self.server_instance._allows_unauthenticated_access()
+                if unauthenticated_access and not _is_trusted_host(request, self.server_instance._bind_host):
+                    await JSONResponse(
+                        {"error": "Untrusted Host header with unauthenticated access."},
+                        status_code=421,
+                    )(scope, receive, send)
+                    return
+
                 origins = [value for name, value in scope.get("headers", []) if name.lower() == b"origin"]
                 if origins and (len(origins) != 1 or origins[0].decode("latin-1") not in self.allowed_origins):
                     await send(
@@ -494,14 +503,7 @@ class BaseMCPServer(ABC):
 
                 # No-op identities cannot distinguish a trusted client from a
                 # browser submitting a request on behalf of an unrelated site.
-                if self.server_instance._allows_unauthenticated_access():
-                    request = Request(scope)
-                    if not _is_trusted_host(request, self.server_instance._bind_host):
-                        await JSONResponse(
-                            {"error": "Untrusted Host header with unauthenticated access."},
-                            status_code=421,
-                        )(scope, receive, send)
-                        return
+                if unauthenticated_access:
                     browser_headers = request.headers
                     fetch_sites = browser_headers.getlist("sec-fetch-site")
                     if (
