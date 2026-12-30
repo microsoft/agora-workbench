@@ -272,9 +272,9 @@ class TestProtectedResourceMetadataWithAuthConfig:
     def test_noop_auth_does_not_authorize_object_receipt_without_header(self):
         """No-op middleware does not enable unauthenticated object receipt."""
         server = _create_server_with_noop_auth()
-        client = TestClient(_create_test_app_with_auth(server))
+        client = TestClient(_create_test_app_with_auth(server), base_url="http://localhost")
 
-        response = client.post("/object-transfer/receive")
+        response = client.post("/object-transfer/receive", headers={"Content-Type": "application/json"})
         assert response.status_code == 403
         assert response.json()["error"] == "Object transfer requires validating authentication."
         assert "www-authenticate" not in response.headers
@@ -282,9 +282,12 @@ class TestProtectedResourceMetadataWithAuthConfig:
     def test_noop_auth_does_not_authorize_object_receipt_with_opaque_token(self):
         """An opaque bearer string does not satisfy the receive auth policy."""
         server = _create_server_with_noop_auth()
-        client = TestClient(_create_test_app_with_auth(server))
+        client = TestClient(_create_test_app_with_auth(server), base_url="http://localhost")
 
-        response = client.post("/object-transfer/receive", headers={"Authorization": "Bearer " + "opaque-token"})
+        response = client.post(
+            "/object-transfer/receive",
+            headers={"Authorization": "Bearer " + "opaque-token", "Content-Type": "application/json"},
+        )
         assert response.status_code == 403
         assert response.json()["error"] == "Object transfer requires validating authentication."
         assert "www-authenticate" not in response.headers

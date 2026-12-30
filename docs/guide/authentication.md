@@ -26,7 +26,7 @@ class AuthConfig:
 
 ### No-op (local development)
 
-Disables authentication entirely — requests share a synthetic development identity:
+Disables token validation — accepted requests use a synthetic identity:
 
 ```python
 from agora_workbench.code_execution.auth import create_noop_auth_config
@@ -50,11 +50,32 @@ single-user development. This separate acknowledgement does not authenticate
 callers and does not replace the remote-bind acknowledgement below.
 
 !!! warning
-    Never use no-op auth in production. It accepts any request without validation.
+    Never use no-op auth in production. It does not validate client identity.
     Servers using it default to loopback and refuse non-loopback binds. If a
     loopback-only container port mapping or authenticated reverse proxy provides
     the external security boundary, set `AGORA_ALLOW_UNAUTHENTICATED_REMOTE=1`
     (or pass `allow_unauthenticated_remote=True`) to acknowledge that responsibility.
+
+Protected endpoints in no-op/open mode require a trusted `Host` header, even
+when listening on `0.0.0.0` or `::`. Loopback addresses, `localhost`, and the
+explicit non-wildcard bind hostname/address are trusted. For additional proxy
+or internal service names, set `AGORA_ALLOWED_HOSTS` to a comma-separated list
+of exact hostnames or IP addresses without ports (for example,
+`AGORA_ALLOWED_HOSTS=mcp.internal,dev.example.com`). Wildcard hostname patterns
+are not supported. Untrusted or malformed Host headers receive HTTP 421;
+the remote-bind acknowledgement does not disable this check.
+`run_http()` also includes these exact names in FastMCP's HTTP host allowlist
+when that API is available, preserving any existing FastMCP host entries and
+host/origin protection mode. This keeps loopback reverse-proxy access working
+when FastMCP's own request guard is enabled.
+
+These endpoints also reject cross-origin browser requests,
+including opaque (`null`) origins and same-site requests from a different origin.
+POST requests must use `Content-Type: application/json` (optionally with
+a charset). Native MCP and server-to-server JSON clients can still omit the
+Authorization header. These checks also apply when an arbitrary bearer token is
+supplied; such a token does not authenticate a no-op client. Health, catalog, and
+OAuth discovery endpoints remain available without these restrictions.
 
 ### Azure Entra ID
 

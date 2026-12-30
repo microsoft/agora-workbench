@@ -149,7 +149,7 @@ def test_unauthenticated_receipt_requires_separate_operator_acknowledgement(
     stage = Mock(side_effect=AssertionError("Denied transfers must not allocate staging files"))
     monkeypatch.setattr(Request, "stream", stream)
 
-    with TestClient(_app(server)) as client:
+    with TestClient(_app(server), base_url="http://localhost") as client:
         monkeypatch.setattr(tempfile, "mkdtemp", stage)
         response = client.post("/object-transfer/receive", content=body, headers=headers)
 
@@ -177,7 +177,7 @@ def test_invalid_authentication_rejects_receipt_before_body_or_staging(tmp_path,
     stage = Mock(side_effect=AssertionError("Unauthenticated requests must not allocate staging files"))
     monkeypatch.setattr(Request, "stream", stream)
 
-    with TestClient(_app(server)) as client:
+    with TestClient(_app(server), base_url="http://localhost") as client:
         monkeypatch.setattr(tempfile, "mkdtemp", stage)
         response = client.post("/object-transfer/receive", content=body, headers=headers)
 
@@ -193,7 +193,7 @@ def test_authenticated_receipt_rejects_a_different_session_owner(tmp_path):
     headers, body = _request(dill.dumps({"value": 1}))
     headers["Authorization"] = f"Bearer {_token('another-user')}"
 
-    with TestClient(_app(server)) as client:
+    with TestClient(_app(server), base_url="http://localhost") as client:
         response = client.post("/object-transfer/receive", content=body, headers=headers)
 
     assert response.status_code == 403
@@ -208,7 +208,7 @@ def test_development_opt_in_uses_only_the_fixed_shared_identity(tmp_path, owner,
     headers, body = _request(dill.dumps({"value": 1}))
     headers["Authorization"] = "Bearer " + jwt.encode(_claims(), "", algorithm="none")
 
-    with TestClient(_app(server)) as client:
+    with TestClient(_app(server), base_url="http://localhost") as client:
         response = client.post("/object-transfer/receive", content=body, headers=headers)
 
     assert response.status_code == expected_status
@@ -229,7 +229,7 @@ async def test_authenticated_receipt_preserves_arbitrary_objects_in_the_owned_ke
     )
     try:
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=_app(test_server)), base_url="http://testserver"
+            transport=httpx.ASGITransport(app=_app(test_server)), base_url="http://localhost"
         ) as client:
             response = await client.post("/object-transfer/receive", content=body, headers=headers)
 
