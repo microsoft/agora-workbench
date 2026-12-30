@@ -1794,7 +1794,7 @@ def register_catalog_discovery_tools(server: Any, integration: CatalogIntegratio
     if registration_state is not None:
         raise RuntimeError(
             f"Catalog tools are already registered in {registration_state!r} mode. "
-            "Do not combine CatalogIntegration discovery tools with legacy register_catalog_tools(). "
+            "CatalogIntegration discovery tools require their own MCP surface. "
             "The integration intentionally omits query_catalog; mount register_catalog_admin_tools() "
             "on a separately authorized administrative MCP surface when raw SQL compatibility is required."
         )

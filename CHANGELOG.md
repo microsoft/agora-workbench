@@ -41,6 +41,13 @@ changes that require action from existing users. Each entry there states who is 
 - Documentation deployment validates inputs before building and verifies
   versioned build and publication behavior
   ([#457](https://github.com/microsoft/agora-workbench/pull/457)).
+- Release package builds and candidate-installation checks no longer reuse a
+  shared dependency cache; candidate refs, approval gates, and artifact handoffs
+  remain unchanged
+  ([#455](https://github.com/microsoft/agora-workbench/pull/455)).
+- Kernel execution avoids recording cell history across supported execution
+  modes while retaining in-session state and expression results
+  ([#453](https://github.com/microsoft/agora-workbench/pull/453)).
 - No-op authentication consistently uses the configured fixed development
   identity, with single-user semantics for local object transfers
   ([#449](https://github.com/microsoft/agora-workbench/pull/449)).
@@ -58,6 +65,15 @@ changes that require action from existing users. Each entry there states who is 
   tools or explicit server policies; see the
   [migration guide](docs/guide/server-options.md#submitted-code-screening-and-regex-migration)
   ([#442](https://github.com/microsoft/agora-workbench/pull/442)).
+- Raw local asset references require explicit `allowed_local_roots`
+  configuration in the session data-manager factory. Catalog-backed loading and
+  configured startup assets remain available
+  ([#456](https://github.com/microsoft/agora-workbench/pull/456)).
+- Applications using the removed `register_catalog_tools()` helper must migrate
+  discovery to `CatalogIntegration`. Raw SQL requires
+  `register_catalog_admin_tools()` on a separately authenticated and authorized
+  administrative surface
+  ([#456](https://github.com/microsoft/agora-workbench/pull/456)).
 - Authenticated-proxy Activity UI deployments must explicitly set
   `ACTIVITY_UI_TRUST_PROXY_IDENTITY=true` to use proxy-provided identities
   ([#437](https://github.com/microsoft/agora-workbench/pull/437)).

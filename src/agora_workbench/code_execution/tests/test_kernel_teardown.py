@@ -1568,7 +1568,7 @@ class TestKernelRebuildWaits:
             def kernel_spec(self):
                 raise RuntimeError("no kernelspec in tests")
 
-            async def start_kernel(self, env=None, cwd=None):
+            async def start_kernel(self, env=None, cwd=None, **_kwargs):
                 pass
 
             def client(self):
@@ -1618,7 +1618,7 @@ class TestKernelRebuildWaits:
             def kernel_spec(self):
                 raise RuntimeError("no kernelspec in tests")
 
-            async def start_kernel(self, env=None, cwd=None):
+            async def start_kernel(self, env=None, cwd=None, **_kwargs):
                 start_entered.set()
                 await start_gate.wait()
 
@@ -1679,7 +1679,7 @@ class TestKernelRebuildWaits:
             def kernel_spec(self):
                 raise RuntimeError("no kernelspec in tests")
 
-            async def start_kernel(self, env=None, cwd=None):
+            async def start_kernel(self, env=None, cwd=None, **_kwargs):
                 if cancel_phase == "start":
                     phase_entered.set()
                     await never.wait()
@@ -1751,7 +1751,7 @@ class TestKernelRebuildWaits:
             def kernel_spec(self):
                 raise RuntimeError("no kernelspec in tests")
 
-            async def start_kernel(self, env=None, cwd=None):
+            async def start_kernel(self, env=None, cwd=None, **_kwargs):
                 created_while_old_alive.append(old_km.shutdown_finished)
 
             def client(self):
@@ -1955,7 +1955,7 @@ class TestKernelRebuildWaits:
             def kernel_spec(self):
                 raise RuntimeError("no kernelspec in tests")
 
-            async def start_kernel(self, env=None, cwd=None):
+            async def start_kernel(self, env=None, cwd=None, **_kwargs):
                 self.started = True
 
             def client(self):
@@ -2039,7 +2039,7 @@ class TestKernelRebuildWaits:
             def kernel_spec(self):
                 raise RuntimeError("no kernelspec in tests")
 
-            async def start_kernel(self, env=None, cwd=None):
+            async def start_kernel(self, env=None, cwd=None, **_kwargs):
                 pass
 
             def client(self):
@@ -2237,7 +2237,7 @@ class TestNoRunningLoop:
         session_id = manager.create_session(data={}, user_identity="u", user_token="t", token_claims={})
         session = manager.get_session(session_id)
         _, kernel_client = register_kernel(manager, session_id)
-        kernel_client.execute = lambda _code: "message-id"
+        kernel_client.execute = lambda _code, **_kwargs: "message-id"
         collector_started = asyncio.Event()
         collector_cancelled = asyncio.Event()
         manager_closed = asyncio.Event()

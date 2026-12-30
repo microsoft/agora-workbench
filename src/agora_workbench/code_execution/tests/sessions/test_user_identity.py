@@ -152,7 +152,7 @@ class TestUserTokenKernelPropagation:
         kc.wait_for_ready = AsyncMock()
         kc.stop_channels = MagicMock()
         kc.get_iopub_msg = fake_get_iopub_msg
-        kc.execute = MagicMock(side_effect=lambda code: captured_code.append(code) or "msg-1")
+        kc.execute = MagicMock(side_effect=lambda code, **_kwargs: captured_code.append(code) or "msg-1")
 
         return kc, captured_code
 
@@ -182,6 +182,7 @@ class TestUserTokenKernelPropagation:
             await manager._get_or_create_kernel("sess-1", user_identity="user@example.com")
 
         call_kwargs = km.start_kernel.call_args.kwargs
+        assert call_kwargs["extra_arguments"] == ["--HistoryManager.enabled=False"]
         env = call_kwargs.get("env", {})
         assert "IDENTITY_ENDPOINT" not in env
         assert "IDENTITY_HEADER" not in env
