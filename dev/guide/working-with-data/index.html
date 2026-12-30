@@ -2066,6 +2066,17 @@ already selected. It is not the catalog or search index.</p>
 <li>Replaces the tag with a local <code>Path</code> before the tool receives the parameter</li>
 </ol>
 <p>This works transparently — your tool implementation receives a <code>Path</code> object, not a blob reference.</p>
+<p>Raw <code>&lt;local&gt;path&lt;/local&gt;</code> references are disabled by default, including in
+default sessions. To enable them, create a session-owned
+<code>DataLakeDataManager(allowed_local_roots=["/srv/datasets"])</code> through your
+<code>SessionConfig.data_manager_factory</code>. Only files contained in those roots can
+be read; custom fetchers cannot override this policy. An empty root list also
+denies access. Prefer caller-authorized catalog references for shared data:
+catalog roots do not grant raw local-path access. Resolver-authorized local
+loads and operator-configured startup assets remain supported separately.
+Local cache hits recheck path authorization but remain usable if the original
+source was moved or deleted. Fetching an uncached asset still requires an
+existing regular file.</p>
 <h3 id="asset-references-in-code-execution">Asset references in code execution<a class="headerlink" href="#asset-references-in-code-execution" title="Permanent link">&para;</a></h3>
 <p>For <code>execute_{name}_code</code> calls, asset tags embedded as string literals in the code are detected via AST analysis and resolved automatically:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="c1"># The agent writes this code:</span>
@@ -2336,11 +2347,11 @@ below. Paste that opaque, revision-pinned tag into <code>execute_*_code</code>, 
 resolution occurs on demand.
 Per-artifact policy sessions conservatively omit <code>load_path</code> because source
 capabilities alone cannot prove that the caller may resolve a specific result.</p>
-<p>Do not also call the legacy <code>register_catalog_tools()</code> on the same MCP server:
-both surfaces own <code>search_data</code>, <code>get_artifact</code>, and <code>list_domains</code>, so
-registration fails explicitly rather than silently replacing handlers. The
-policy-aware integration deliberately does not expose legacy <code>query_catalog</code>;
-raw SQL remains available only through <code>register_catalog_admin_tools()</code> on a
+<p>The legacy <code>register_catalog_tools()</code> API has been removed. Migrate discovery
+to <code>CatalogIntegration</code>, which supplies resolver-backed <code>&lt;blob&gt;</code> load paths for
+both local and Azure-backed artifacts without enabling raw local references.
+The policy-aware integration deliberately does not expose <code>query_catalog</code>;
+raw SQL is available only through <code>register_catalog_admin_tools()</code> on a
 separately authorized administrative MCP surface.</p>
 <p>For production, provide an application authorizer or <code>authorizer_factory</code>.
 The factory receives a <code>SessionContext</code>; each execution session gets a distinct
@@ -2639,10 +2650,8 @@ reader/pod (or <code>:memory:</code>), rebuilt from the manifest after restart. 
 is the authority; SQLite is disposable. Historical refresh rows for sources no
 longer configured by that reader do not affect readiness or visibility.</p>
 <h3 id="mcp-tools-exposed">MCP tools exposed<a class="headerlink" href="#mcp-tools-exposed" title="Permanent link">&para;</a></h3>
-<p>The synchronous SQLite catalog is not yet caller-aware. Its legacy registration
-surface is unscoped and should be used only when every catalog entry is already
-authorized to every caller with tool access, such as public development data.
-These tool names are <strong>not</strong> prefixed with the server name:</p>
+<p><code>CatalogIntegration</code> exposes caller-authorized discovery tools. These tool names
+are <strong>not</strong> prefixed with the server name:</p>
 <table>
 <thead>
 <tr>
@@ -2657,15 +2666,15 @@ These tool names are <strong>not</strong> prefixed with the server name:</p>
 </tr>
 <tr>
 <td><code>get_artifact</code></td>
-<td>Get full metadata for a specific artifact by ID</td>
+<td>Get authorized metadata and a supported <code>load_path</code> for an artifact by ID</td>
 </tr>
 <tr>
 <td><code>list_domains</code></td>
 <td>List all unique domain labels in the catalog</td>
 </tr>
 <tr>
-<td><code>query_catalog</code></td>
-<td>Legacy unscoped read-only SQL over all catalog metadata</td>
+<td><code>get_catalog_capabilities</code></td>
+<td>Get the current session's authorized catalog capabilities</td>
 </tr>
 </tbody>
 </table>
@@ -2673,19 +2682,15 @@ These tool names are <strong>not</strong> prefixed with the server name:</p>
 <p>The agent calls <code>search_data</code> to find relevant files, then uses the returned metadata to access them:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-14-1" name="__codelineno-14-1" href="#__codelineno-14-1"></a><span class="c1"># Agent finds relevant data</span>
 <a id="__codelineno-14-2" name="__codelineno-14-2" href="#__codelineno-14-2"></a><span class="n">results</span> <span class="o">=</span> <span class="n">search_data</span><span class="p">(</span><span class="n">query</span><span class="o">=</span><span class="s2">&quot;wind speed measurements&quot;</span><span class="p">,</span> <span class="n">domain</span><span class="o">=</span><span class="s2">&quot;earthscience&quot;</span><span class="p">,</span> <span class="n">top</span><span class="o">=</span><span class="mi">5</span><span class="p">)</span>
-<a id="__codelineno-14-3" name="__codelineno-14-3" href="#__codelineno-14-3"></a><span class="c1"># Returns: [{&quot;id&quot;: &quot;abc123&quot;, &quot;name&quot;: &quot;hourly_wind.parquet&quot;, &quot;storage_uri&quot;: &quot;/data/weather/hourly_wind.parquet&quot;, ...}]</span>
+<a id="__codelineno-14-3" name="__codelineno-14-3" href="#__codelineno-14-3"></a><span class="c1"># Returns metadata with an opaque, revision-pinned `load_path` when loading is supported.</span>
 <a id="__codelineno-14-4" name="__codelineno-14-4" href="#__codelineno-14-4"></a>
-<a id="__codelineno-14-5" name="__codelineno-14-5" href="#__codelineno-14-5"></a><span class="c1"># Agent then reads the file in code execution</span>
+<a id="__codelineno-14-5" name="__codelineno-14-5" href="#__codelineno-14-5"></a><span class="c1"># Agent pastes the exact load_path from a hit into code execution</span>
 <a id="__codelineno-14-6" name="__codelineno-14-6" href="#__codelineno-14-6"></a><span class="kn">import</span><span class="w"> </span><span class="nn">pandas</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">pd</span>
-<a id="__codelineno-14-7" name="__codelineno-14-7" href="#__codelineno-14-7"></a><span class="n">df</span> <span class="o">=</span> <span class="n">pd</span><span class="o">.</span><span class="n">read_parquet</span><span class="p">(</span><span class="s2">&quot;/data/weather/hourly_wind.parquet&quot;</span><span class="p">)</span>
+<a id="__codelineno-14-7" name="__codelineno-14-7" href="#__codelineno-14-7"></a><span class="n">df</span> <span class="o">=</span> <span class="n">pd</span><span class="o">.</span><span class="n">read_parquet</span><span class="p">(</span><span class="s2">&quot;&lt;blob&gt;catalog-v1:...&lt;/blob&gt;&quot;</span><span class="p">)</span>
 </code></pre></div>
 <h3 id="privileged-sql-administration">Privileged SQL administration<a class="headerlink" href="#privileged-sql-administration" title="Permanent link">&para;</a></h3>
-<p>For v0.2.x compatibility, <code>query_catalog</code> remains part of
-<code>register_catalog_tools</code>. That does not make it authorized: read-only SQLite
-prevents writes but does not enforce caller, source, row, or artifact policy.
-Use the legacy function only when the entire catalog is already visible to every
-caller.</p>
-<p>New applications may instead register SQL separately with
+<p>Read-only SQLite prevents writes but does not enforce caller, source, row, or
+artifact policy. Register SQL separately with
 <code>register_catalog_admin_tools</code> on a separately authenticated and authorized
 administrative MCP surface:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-15-1" name="__codelineno-15-1" href="#__codelineno-15-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agora_workbench.code_execution.catalog_tools</span><span class="w"> </span><span class="kn">import</span> <span class="n">register_catalog_admin_tools</span>

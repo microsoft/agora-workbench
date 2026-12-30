@@ -2438,11 +2438,9 @@ for the same source and query constraints.</p>
 <h3 id="raw-sql">Raw SQL<a class="headerlink" href="#raw-sql" title="Permanent link">&para;</a></h3>
 <p>Raw catalog SQL is not part of <code>CatalogProvider</code> or <code>PolicyEnforcedCatalog</code>.
 SQLite read-only mode prevents writes; it is not row-, artifact-, source-, or
-caller-level authorization. For v0.2.x compatibility, the legacy
-<code>register_catalog_tools</code> function still includes <code>query_catalog</code>, but that whole
-surface is unscoped and is safe only when every artifact and metadata row is
-already authorized to every caller with tool access. New applications should
-prefer the explicit <code>register_catalog_admin_tools</code> extension on a separately
+caller-level authorization. The legacy <code>register_catalog_tools</code> surface has
+been removed; use <code>CatalogIntegration</code> for discovery. Raw SQL is available only
+through the explicit <code>register_catalog_admin_tools</code> extension on a separately
 authenticated and authorized administrative surface.</p>
 <h2 id="errors">Errors<a class="headerlink" href="#errors" title="Permanent link">&para;</a></h2>
 <p>Provider error categories include <code>InvalidRequestError</code>,
@@ -2571,13 +2569,12 @@ across requests, and close them when the application shuts down.
 execution session and must be closed when that session ends.</p>
 <p>The synchronous <code>CatalogDB</code> compatibility API is not a <code>CatalogProvider</code> adapter
 and cannot correctly apply per-artifact policy after its existing top-k search.
-Its existing <code>register_catalog_tools(mcp, context, activity_publisher=None)</code>
-signature and four tools remain available for v0.2.x compatibility, with a
-security warning at registration. This unscoped surface is appropriate only
-when the entire catalog is already authorized to all callers, such as public
-development data. Production mixed-trust deployments must use a caller-aware
-provider adapter and policy composition rather than treating tool access or
-SQLite read-only access as authorization.</p>
+The legacy <code>register_catalog_tools(mcp, context, activity_publisher=None)</code> API
+has been removed. Use <code>CatalogIntegration</code> for caller-aware discovery and
+resolver-backed <code>&lt;blob&gt;</code> load paths, including for local catalog artifacts.
+Use <code>development_from_config()</code> only for explicit local allow-all demos;
+production deployments require an application authorizer or authorizer factory.
+Raw SQL requires the separately protected <code>register_catalog_admin_tools</code> surface.</p>
 <p><code>ResourceLease</code> records whether a supplied resource is <code>OWNED</code> or <code>BORROWED</code>.
 Close only owned resources. A resolver or manager may close a client it creates,
 but must not close a credential or other resource borrowed from its caller.</p>
