@@ -1008,7 +1008,10 @@ class TestLocalAssetPolicy:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("warm_inner_cache", [False, True])
-    async def test_cached_source_provenance_includes_nested_local_reads(self, tmp_path, warm_inner_cache):
+    @pytest.mark.parametrize("custom_inner_io", [False, True])
+    async def test_cached_source_provenance_includes_nested_local_reads(
+        self, tmp_path, warm_inner_cache, custom_inner_io
+    ):
         approved = tmp_path / "approved"
         approved.mkdir()
         primary = approved / "primary.bin"
@@ -1016,10 +1019,16 @@ class TestLocalAssetPolicy:
         dependency = tmp_path / "dependency.bin"
         dependency.write_bytes(b"dependency")
         dependency_reference = f"<local>{dependency.as_uri()}</local>"
-        inner = DataLakeDataManager(allowed_local_roots=[str(tmp_path)])
+        inner_fetcher = LocalFileFetcher(allowed_roots=[str(tmp_path)])
+        inner = DataLakeDataManager(allowed_local_roots=[str(tmp_path)], extra_fetchers=[inner_fetcher])
         fetcher = LocalFileFetcher(allowed_roots=[str(tmp_path)])
         outer = DataLakeDataManager(allowed_local_roots=[str(tmp_path)], extra_fetchers=[fetcher])
         policy_owner = LocalFileFetcher(allowed_roots=[str(approved)])
+
+        async def custom_local_fetch(qualified_name, dest_path):
+            payload = LocalFileFetcher._parse_local_path(qualified_name).read_bytes()
+            dest_path.write_bytes(payload)
+            return len(payload)
 
         async def nested_fetch(_qualified_name, dest_path):
             path = await inner.get_cache_path(dependency_reference)
@@ -1028,11 +1037,16 @@ class TestLocalAssetPolicy:
             return len(payload)
 
         try:
-            if warm_inner_cache:
-                await inner.get_cache_path(dependency_reference)
-            reference = f"<local>{primary.as_uri()}</local>"
-            with patch.object(fetcher, "fetch_to_file", new=nested_fetch):
-                cached = await outer.get_cache_path(reference)
+            with (
+                patch.object(inner_fetcher, "fetch_to_file", new=custom_local_fetch)
+                if custom_inner_io
+                else nullcontext()
+            ):
+                if warm_inner_cache:
+                    await inner.get_cache_path(dependency_reference)
+                reference = f"<local>{primary.as_uri()}</local>"
+                with patch.object(fetcher, "fetch_to_file", new=nested_fetch):
+                    cached = await outer.get_cache_path(reference)
             assert cached.read_bytes() == b"dependency"
             dependency.unlink()
             with policy_owner._read_policy(allow_reserved=False), pytest.raises(PermissionError, match="outside"):

@@ -157,6 +157,8 @@ These checks do not reopen the source, so an authorized cached copy remains
 usable after its source is removed. Custom fetchers that do not use inherited
 local opens retain the manager's canonical pre-dispatch source snapshot and
 remain responsible for any additional I/O they perform.
+Nested manager downloads propagate their validated source snapshots into
+enclosing downloads on both cache hits and misses.
 Custom implementations that perform their own I/O
 remain trusted server code responsible for their own confinement; these checks
 are not an arbitrary-Python sandbox.

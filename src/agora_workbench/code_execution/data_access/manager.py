@@ -623,6 +623,8 @@ class DataLakeDataManager:
             else:
                 self._local_cache_sources.pop(cache_path, None)
             self._cache_index[cache_key] = cache_path
+            for local_source in local_sources:
+                LocalFileFetcher._record_read_provenance(local_source)
 
             LOGGER.debug(f"Cached asset to disk ({bytes_written} bytes)")
             return cache_path
