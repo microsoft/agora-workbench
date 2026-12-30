@@ -24,6 +24,9 @@ changes that require action from existing users. Each entry there states who is 
 
 ### Changed
 
+- Documentation deployment validates inputs before building and verifies
+  versioned build and publication behavior
+  ([#457](https://github.com/microsoft/agora-workbench/pull/457)).
 - No-op authentication consistently uses the configured fixed development
   identity, with single-user semantics for local object transfers
   ([#449](https://github.com/microsoft/agora-workbench/pull/449)).
