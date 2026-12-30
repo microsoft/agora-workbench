@@ -580,8 +580,8 @@ class DataLakeDataManager:
                 LocalFileFetcher._validate_read_policy_references(str(fallback_path))
                 fallback_source = LocalFileFetcher._snapshot_read_source(fallback_path)
 
-            # Prefer paths captured by inherited opens; custom I/O remains trusted server code.
-            with LocalFileFetcher._capture_read_provenance() as local_sources:
+            # Only a captured primary open supersedes the custom-I/O fallback.
+            with LocalFileFetcher._capture_read_provenance(resource_url) as read_capture:
                 bytes_written = await self._fetch_asset_to_file(
                     resource_url,
                     cache_path,
@@ -589,7 +589,8 @@ class DataLakeDataManager:
                     transfer_options=transfer_options,
                     trusted_catalog_reference=trusted_catalog_reference,
                 )
-            if not local_sources and fallback_source is not None:
+            local_sources = read_capture.sources
+            if not read_capture.primary_opened and fallback_source is not None:
                 local_sources.add(fallback_source)
 
             if cache_was_invalidated():

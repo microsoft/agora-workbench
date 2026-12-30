@@ -903,7 +903,9 @@ class TestLocalAssetPolicy:
         approved.mkdir()
         approved_source = approved / "source.bin"
         approved_source.write_bytes(b"approved")
-        outside_source = tmp_path / "outside.bin"
+        actual_root = tmp_path / "actual"
+        actual_root.mkdir()
+        outside_source = actual_root / "outside.bin"
         outside_source.write_bytes(b"outside")
         alias = tmp_path / "alias.bin"
         alias.symlink_to(approved_source)
@@ -935,6 +937,7 @@ class TestLocalAssetPolicy:
 
         manager = DataLakeDataManager(allowed_local_roots=[str(tmp_path)], extra_fetchers=[fetcher])
         policy_owner = LocalFileFetcher(allowed_roots=[str(approved)])
+        actual_owner = LocalFileFetcher(allowed_roots=[str(actual_root)])
         override_scope = (
             patch.object(fetcher, "fetch_to_file", new=legacy_fetch) if override == "legacy" else nullcontext()
         )
@@ -946,9 +949,12 @@ class TestLocalAssetPolicy:
             outside_source.unlink()
             with policy_owner._read_policy(allow_reserved=False), pytest.raises(PermissionError, match="outside"):
                 await manager.get_cache_path(reference)
+            with actual_owner._read_policy(allow_reserved=False):
+                assert await manager.get_cache_path(reference) == cached
             assert await manager.get_cache_path(reference) == cached
         finally:
             await policy_owner.close()
+            await actual_owner.close()
             await manager.aclose()
 
     @pytest.mark.asyncio
@@ -1126,6 +1132,60 @@ class TestLocalAssetPolicy:
             await policy_owner.close()
             await outer.aclose()
             await inner.aclose()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("artifact_type", ["local", "blob"])
+    @pytest.mark.parametrize("dependency_reader", ["fetcher", "manager-miss", "manager-hit"])
+    async def test_custom_primary_io_preserves_fallback_alongside_dependency_provenance(
+        self, tmp_path, artifact_type, dependency_reader
+    ):
+        primary_root = tmp_path / "primary"
+        dependency_root = tmp_path / "dependency"
+        primary_root.mkdir()
+        dependency_root.mkdir()
+        primary = primary_root / "primary.bin"
+        dependency = dependency_root / "dependency.bin"
+        primary.write_bytes(b"primary")
+        dependency.write_bytes(b"dependency")
+        dependency_reference = f"<local>{dependency.as_uri()}</local>"
+        dependency_fetcher = LocalFileFetcher(allowed_roots=[str(tmp_path)])
+        inner = DataLakeDataManager(allowed_local_roots=[str(tmp_path)])
+        outer = DataLakeDataManager(
+            allowed_local_roots=[str(tmp_path)], artifact_resolver=_StubResolver({"asset": primary.as_uri()})
+        )
+        primary_owner = LocalFileFetcher(allowed_roots=[str(primary_root)])
+        dependency_owner = LocalFileFetcher(allowed_roots=[str(dependency_root)])
+        reference = f"<local>{primary.as_uri()}</local>" if artifact_type == "local" else "<blob>asset</blob>"
+
+        async def custom_fetch(qualified_name, dest_path):
+            payload = LocalFileFetcher._parse_local_path(qualified_name).read_bytes()
+            if dependency_reader == "fetcher":
+                payload += await dependency_fetcher.fetch(dependency.as_uri())
+            else:
+                cached_dependency = await inner.get_cache_path(dependency_reference)
+                payload += cached_dependency.read_bytes()
+            dest_path.write_bytes(payload)
+            return len(payload)
+
+        try:
+            if dependency_reader == "manager-hit":
+                await inner.get_cache_path(dependency_reference)
+            with patch.object(outer._local_fetcher, "fetch_to_file", new=custom_fetch):
+                cached = await outer.get_cache_path(reference)
+            assert cached.read_bytes() == b"primarydependency"
+            primary.unlink()
+            dependency.unlink()
+            for owner in (dependency_owner, primary_owner):
+                with owner._read_policy(allow_reserved=False), pytest.raises(PermissionError, match="outside"):
+                    await outer.get_cache_path(reference)
+            assert await outer.get_cache_path(reference) == cached
+            assert cached.read_bytes() == b"primarydependency"
+        finally:
+            await primary_owner.close()
+            await dependency_owner.close()
+            await dependency_fetcher.close()
+            await inner.aclose()
+            await outer.aclose()
 
     @pytest.mark.asyncio
     async def test_custom_uri_locator_retains_fetcher_dispatch_with_empty_roots(self):

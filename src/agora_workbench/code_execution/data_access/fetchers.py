@@ -70,7 +70,9 @@ class _LocalReadSource:
 
 @dataclass
 class _LocalReadCapture:
+    primary_locator: str
     sources: set[_LocalReadSource]
+    primary_opened: bool = False
     active: bool = True
 
 
@@ -629,20 +631,22 @@ class LocalFileFetcher(AssetFetcher):
 
     @staticmethod
     @contextmanager
-    def _capture_read_provenance() -> Iterator[set[_LocalReadSource]]:
-        capture = _LocalReadCapture(set())
+    def _capture_read_provenance(primary_locator: str) -> Iterator[_LocalReadCapture]:
+        capture = _LocalReadCapture(primary_locator, set())
         token = _LOCAL_READ_CAPTURES.set((*_LOCAL_READ_CAPTURES.get(), capture))
         try:
-            yield capture.sources
+            yield capture
         finally:
             capture.active = False
             _LOCAL_READ_CAPTURES.reset(token)
 
     @staticmethod
-    def _record_read_provenance(source: _LocalReadSource) -> None:
+    def _record_read_provenance(source: _LocalReadSource, *, qualified_name: str | None = None) -> None:
         for capture in _LOCAL_READ_CAPTURES.get():
             if capture.active:
                 capture.sources.add(source)
+                if qualified_name == capture.primary_locator:
+                    capture.primary_opened = True
 
     @staticmethod
     def _snapshot_read_source(path: Path, *, parent_fd: int | None = None) -> _LocalReadSource:
@@ -960,7 +964,7 @@ class LocalFileFetcher(AssetFetcher):
             if not stat.S_ISREG(os.fstat(descriptor).st_mode):
                 raise PermissionError("Local asset must be a regular file.")
             self._check_read_policies(path, descriptor)
-            self._record_read_provenance(source)
+            self._record_read_provenance(source, qualified_name=qualified_name)
         except BaseException:
             os.close(descriptor)
             raise
