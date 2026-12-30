@@ -653,6 +653,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#submitted-code-screening-and-regex-migration" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Submitted-code screening and regex migration
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#features" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1900,6 +1911,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#submitted-code-screening-and-regex-migration" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Submitted-code screening and regex migration
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#features" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2052,6 +2074,7 @@ isolation do not by themselves provide a filesystem boundary.</p>
 </table>
 <h3 id="environment-model">Environment model<a class="headerlink" href="#environment-model" title="Permanent link">&para;</a></h3>
 <p><code>CodeExecutionServer</code> runs code in a session-backed kernel using an environment built from <code>ServerConfig.dependency_file</code>, regardless of <code>type</code> (<code>uv</code>, <code>conda</code>, or <code>pip</code>).</p>
+<p>Execution kernels require Python 3.11 or newer, including custom kernelspecs.</p>
 <ul>
 <li>For <code>type="uv"</code> and <code>type="pip"</code>, <code>dependency_file</code> contains <code>requirements.txt</code> content</li>
 <li>For <code>type="conda"</code>, <code>dependency_file</code> contains <code>environment.yml</code> content</li>
@@ -2448,6 +2471,80 @@ expose host-control or network-proxy Unix sockets (for example, a container
 runtime socket) to kernel code. Hostile multi-user workloads additionally
 require per-kernel OS identities or separate worker isolation.</p>
 </div>
+<h3 id="submitted-code-screening-and-regex-migration">Submitted-code screening and regex migration<a class="headerlink" href="#submitted-code-screening-and-regex-migration" title="Permanent link">&para;</a></h3>
+<p>Code screening is a per-cell, best-effort AST policy, <strong>not an OS sandbox</strong>.
+It does not replace worker isolation for hostile Python workloads.</p>
+<p>Screened filesystem/process method names now require a positive receiver proof.
+Unknown variables, factory results, unresolved attributes, mixed known/unknown
+branches, overridable parameter defaults, and values inherited from earlier
+cells no longer receive an exemption merely because no restricted source was
+found. Known restricted families retain their method-specific restrictions.
+Supported proofs include builtin literals, preceding unconditional lexical
+bindings (including fixed literal tuple/list unpacking), unambiguous absolute
+module imports, and a small catalog of known string and
+Path results (including string-valued <code>name</code>, <code>stem</code>, <code>suffix</code>, <code>drive</code>, <code>root</code>,
+and <code>anchor</code> properties). Unrelated scopes do not shadow these receiver bindings.
+Uncatalogued metadata attributes, namespace/environment lookups, and
+mapping-iteration variables do not by themselves establish receiver proofs,
+even when their values are commonly strings.
+Conflicting reference writes or bindings invalidate a proof; a later explicit
+builtin value can establish a fresh data proof after a wildcard import.
+Attribute writes also invalidate aliases of the changed module or object.
+When object identity is unclear, existing reference proofs are dropped
+conservatively. Resolved writes do not conflate distinct known modules, and
+later literal bindings can establish fresh proofs. Wildcard
+exports come from the configured kernel interpreter, not the server's Python.
+They are prepared off the event loop during environment initialization;
+validation only reads the prepared table and remains conservative when it is
+unavailable. Concurrent warm/startup calls share serialized initialization;
+readiness is published only after metadata probing and asset provisioning
+finish. Cancelled or failed attempts leave initialization retryable.</p>
+<p>Receiver and local-helper proofs are lexical, but restricted-callable provenance
+is accumulated conservatively across the submitted cell. Reusing an alias from
+an unrelated scope can still reject an imported callable that has no supported
+positive proof. Use distinct alias names for independent imported callables;
+proven builtin receivers and scope-proven local helpers retain their supported
+exemptions. This does not exempt calls inside a helper's body.</p>
+<p>If interpreter export discovery fails, initialization can still finish, but
+wildcard imports cannot establish which previous helpers or receiver bindings
+they leave unchanged. Valid cells relying on those exemptions may be rejected.
+Prefer explicit imports and fresh stable bindings instead of wildcard imports.
+Check that the configured interpreter starts in isolated, stdlib-only mode;
+after repairing its startup, restart the Workbench server to refresh cached
+export metadata. Missing metadata never grants a screening exemption.</p>
+<p>Relative imports do not earn standard-library proofs. Same-cell
+scope-proven local functions and lambdas retain their bare-call compatibility.</p>
+<p>For domain operations such as <code>frame.rename(...)</code> whose receiver cannot be
+proved, move the operation into a trusted registered domain tool and call its
+proxy, or explicitly customize the server's <code>validate_code</code> policy. Merely
+wrapping the same unresolved member call in a submitted helper does not exempt
+its body. Resubmit necessary imports and stable bindings with each cell.</p>
+<p>Direct <code>compile(...)</code>, <code>re.compile(...)</code>, and their tracked aliases are screened,
+including after a same-cell import. Replace submitted regex compilation with:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="n">pattern</span> <span class="o">=</span> <span class="n">agora_regex_compile</span><span class="p">(</span><span class="sa">r</span><span class="s2">&quot;[A-Z]+&quot;</span><span class="p">,</span> <span class="n">flags</span><span class="o">=</span><span class="mi">2</span><span class="p">)</span>  <span class="c1"># integer IGNORECASE flag</span>
+<a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a><span class="n">matches</span> <span class="o">=</span> <span class="n">pattern</span><span class="o">.</span><span class="n">findall</span><span class="p">(</span><span class="s2">&quot;one TWO three&quot;</span><span class="p">)</span>
+</code></pre></div>
+<p><code>agora_regex_compile</code> is pre-loaded on every new kernel. It accepts a plain
+<code>str</code> or <code>bytes</code> pattern and plain integer flags (use <code>int(re.IGNORECASE)</code> when
+working with <code>re</code> flag constants), and returns a native compiled regex pattern.
+Invalid patterns raise <code>ValueError</code>; invalid argument types raise <code>TypeError</code>.
+This reserved intrinsic supports direct calls (including function bodies and
+comprehensions), not first-class callable use: replace <code>map(re.compile, patterns)</code>
+with <code>[agora_regex_compile(p) for p in patterns]</code>. Do not alias, assign, import
+over, shadow, or introspect it. Transparent callable selectors containing it
+are supported, but their helper-valued results are not reusable callable aliases.
+Kernel dispatch binds it independently of the mutable user namespace, including
+inside persisted function bodies. Its compiler uses private stdlib module state
+initialized before submitted cells, rather than a mutable <code>re.compile</code> alias.
+Execution kernels, including custom kernelspecs, require Python 3.11 or newer,
+matching the server's minimum Python version. Older kernels are rejected at
+startup; rebuild their environments with Python 3.11+ before upgrading. The
+server and kernel may use different supported Python versions.
+This does not harden arbitrary Python introspection or kernel internals into a
+security boundary. Regex evaluation remains subject to normal execution limits.</p>
+<p>Restart the Workbench server/kernels when upgrading. Existing kernels do not
+gain a new bootstrap retroactively. Trusted host and domain-tool code can keep
+using <code>re.compile</code>; this migration applies to submitted code only.</p>
 <h3 id="features">Features<a class="headerlink" href="#features" title="Permanent link">&para;</a></h3>
 <table>
 <thead>
@@ -2469,40 +2566,40 @@ require per-kernel OS identities or separate worker isolation.</p>
 </table>
 <h2 id="authentication">Authentication<a class="headerlink" href="#authentication" title="Permanent link">&para;</a></h2>
 <p>Pass an <code>AuthConfig</code> to control how requests are authenticated:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agora_workbench.code_execution.auth</span><span class="w"> </span><span class="kn">import</span> <span class="n">create_noop_auth_config</span>
-<a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agora_workbench.code_execution.auth.entra</span><span class="w"> </span><span class="kn">import</span> <span class="n">create_entra_auth_config</span>
-<a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a>
-<a id="__codelineno-8-4" name="__codelineno-8-4" href="#__codelineno-8-4"></a><span class="c1"># For local development (no auth):</span>
-<a id="__codelineno-8-5" name="__codelineno-8-5" href="#__codelineno-8-5"></a><span class="n">server</span> <span class="o">=</span> <span class="n">CodeExecutionServer</span><span class="p">(</span><span class="n">server_config</span><span class="o">=</span><span class="n">config</span><span class="p">,</span> <span class="n">auth_config</span><span class="o">=</span><span class="n">create_noop_auth_config</span><span class="p">())</span>
-<a id="__codelineno-8-6" name="__codelineno-8-6" href="#__codelineno-8-6"></a>
-<a id="__codelineno-8-7" name="__codelineno-8-7" href="#__codelineno-8-7"></a><span class="c1"># For production with Entra ID:</span>
-<a id="__codelineno-8-8" name="__codelineno-8-8" href="#__codelineno-8-8"></a><span class="n">server</span> <span class="o">=</span> <span class="n">CodeExecutionServer</span><span class="p">(</span><span class="n">server_config</span><span class="o">=</span><span class="n">config</span><span class="p">,</span> <span class="n">auth_config</span><span class="o">=</span><span class="n">create_entra_auth_config</span><span class="p">())</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agora_workbench.code_execution.auth</span><span class="w"> </span><span class="kn">import</span> <span class="n">create_noop_auth_config</span>
+<a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agora_workbench.code_execution.auth.entra</span><span class="w"> </span><span class="kn">import</span> <span class="n">create_entra_auth_config</span>
+<a id="__codelineno-9-3" name="__codelineno-9-3" href="#__codelineno-9-3"></a>
+<a id="__codelineno-9-4" name="__codelineno-9-4" href="#__codelineno-9-4"></a><span class="c1"># For local development (no auth):</span>
+<a id="__codelineno-9-5" name="__codelineno-9-5" href="#__codelineno-9-5"></a><span class="n">server</span> <span class="o">=</span> <span class="n">CodeExecutionServer</span><span class="p">(</span><span class="n">server_config</span><span class="o">=</span><span class="n">config</span><span class="p">,</span> <span class="n">auth_config</span><span class="o">=</span><span class="n">create_noop_auth_config</span><span class="p">())</span>
+<a id="__codelineno-9-6" name="__codelineno-9-6" href="#__codelineno-9-6"></a>
+<a id="__codelineno-9-7" name="__codelineno-9-7" href="#__codelineno-9-7"></a><span class="c1"># For production with Entra ID:</span>
+<a id="__codelineno-9-8" name="__codelineno-9-8" href="#__codelineno-9-8"></a><span class="n">server</span> <span class="o">=</span> <span class="n">CodeExecutionServer</span><span class="p">(</span><span class="n">server_config</span><span class="o">=</span><span class="n">config</span><span class="p">,</span> <span class="n">auth_config</span><span class="o">=</span><span class="n">create_entra_auth_config</span><span class="p">())</span>
 </code></pre></div>
 <p>See <a href="../authentication/">Authentication options</a> for the full auth guide.</p>
 <h2 id="publishers-artifact-output">Publishers (artifact output)<a class="headerlink" href="#publishers-artifact-output" title="Permanent link">&para;</a></h2>
 <p>Configure publishers to allow the agent to publish artifacts (files, plots) from code execution:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agora_workbench.code_execution.auth</span><span class="w"> </span><span class="kn">import</span> <span class="n">create_noop_auth_config</span>
-<a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agora_workbench.data_lake.execution</span><span class="w"> </span><span class="kn">import</span> <span class="n">BlobPublisher</span><span class="p">,</span> <span class="n">LocalFilePublisher</span>
-<a id="__codelineno-9-3" name="__codelineno-9-3" href="#__codelineno-9-3"></a>
-<a id="__codelineno-9-4" name="__codelineno-9-4" href="#__codelineno-9-4"></a><span class="n">publishers</span> <span class="o">=</span> <span class="p">[</span>
-<a id="__codelineno-9-5" name="__codelineno-9-5" href="#__codelineno-9-5"></a>    <span class="n">LocalFilePublisher</span><span class="p">(</span><span class="n">base_dir</span><span class="o">=</span><span class="s2">&quot;/tmp/artifacts&quot;</span><span class="p">),</span>
-<a id="__codelineno-9-6" name="__codelineno-9-6" href="#__codelineno-9-6"></a>    <span class="n">BlobPublisher</span><span class="p">(</span><span class="n">account_url</span><span class="o">=</span><span class="s2">&quot;https://myaccount.blob.core.windows.net&quot;</span><span class="p">,</span> <span class="n">container</span><span class="o">=</span><span class="s2">&quot;outputs&quot;</span><span class="p">),</span>
-<a id="__codelineno-9-7" name="__codelineno-9-7" href="#__codelineno-9-7"></a><span class="p">]</span>
-<a id="__codelineno-9-8" name="__codelineno-9-8" href="#__codelineno-9-8"></a>
-<a id="__codelineno-9-9" name="__codelineno-9-9" href="#__codelineno-9-9"></a><span class="n">server</span> <span class="o">=</span> <span class="n">CodeExecutionServer</span><span class="p">(</span>
-<a id="__codelineno-9-10" name="__codelineno-9-10" href="#__codelineno-9-10"></a>    <span class="n">server_config</span><span class="o">=</span><span class="n">config</span><span class="p">,</span>
-<a id="__codelineno-9-11" name="__codelineno-9-11" href="#__codelineno-9-11"></a>    <span class="n">auth_config</span><span class="o">=</span><span class="n">create_noop_auth_config</span><span class="p">(),</span>
-<a id="__codelineno-9-12" name="__codelineno-9-12" href="#__codelineno-9-12"></a>    <span class="n">publishers</span><span class="o">=</span><span class="n">publishers</span><span class="p">,</span>
-<a id="__codelineno-9-13" name="__codelineno-9-13" href="#__codelineno-9-13"></a><span class="p">)</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agora_workbench.code_execution.auth</span><span class="w"> </span><span class="kn">import</span> <span class="n">create_noop_auth_config</span>
+<a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agora_workbench.data_lake.execution</span><span class="w"> </span><span class="kn">import</span> <span class="n">BlobPublisher</span><span class="p">,</span> <span class="n">LocalFilePublisher</span>
+<a id="__codelineno-10-3" name="__codelineno-10-3" href="#__codelineno-10-3"></a>
+<a id="__codelineno-10-4" name="__codelineno-10-4" href="#__codelineno-10-4"></a><span class="n">publishers</span> <span class="o">=</span> <span class="p">[</span>
+<a id="__codelineno-10-5" name="__codelineno-10-5" href="#__codelineno-10-5"></a>    <span class="n">LocalFilePublisher</span><span class="p">(</span><span class="n">base_dir</span><span class="o">=</span><span class="s2">&quot;/tmp/artifacts&quot;</span><span class="p">),</span>
+<a id="__codelineno-10-6" name="__codelineno-10-6" href="#__codelineno-10-6"></a>    <span class="n">BlobPublisher</span><span class="p">(</span><span class="n">account_url</span><span class="o">=</span><span class="s2">&quot;https://myaccount.blob.core.windows.net&quot;</span><span class="p">,</span> <span class="n">container</span><span class="o">=</span><span class="s2">&quot;outputs&quot;</span><span class="p">),</span>
+<a id="__codelineno-10-7" name="__codelineno-10-7" href="#__codelineno-10-7"></a><span class="p">]</span>
+<a id="__codelineno-10-8" name="__codelineno-10-8" href="#__codelineno-10-8"></a>
+<a id="__codelineno-10-9" name="__codelineno-10-9" href="#__codelineno-10-9"></a><span class="n">server</span> <span class="o">=</span> <span class="n">CodeExecutionServer</span><span class="p">(</span>
+<a id="__codelineno-10-10" name="__codelineno-10-10" href="#__codelineno-10-10"></a>    <span class="n">server_config</span><span class="o">=</span><span class="n">config</span><span class="p">,</span>
+<a id="__codelineno-10-11" name="__codelineno-10-11" href="#__codelineno-10-11"></a>    <span class="n">auth_config</span><span class="o">=</span><span class="n">create_noop_auth_config</span><span class="p">(),</span>
+<a id="__codelineno-10-12" name="__codelineno-10-12" href="#__codelineno-10-12"></a>    <span class="n">publishers</span><span class="o">=</span><span class="n">publishers</span><span class="p">,</span>
+<a id="__codelineno-10-13" name="__codelineno-10-13" href="#__codelineno-10-13"></a><span class="p">)</span>
 </code></pre></div>
 <h2 id="running-the-server">Running the server<a class="headerlink" href="#running-the-server" title="Permanent link">&para;</a></h2>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
-<a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a>
-<a id="__codelineno-10-3" name="__codelineno-10-3" href="#__codelineno-10-3"></a><span class="c1"># HTTP mode (standard deployment)</span>
-<a id="__codelineno-10-4" name="__codelineno-10-4" href="#__codelineno-10-4"></a><span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">server</span><span class="o">.</span><span class="n">run_http</span><span class="p">(</span><span class="n">host</span><span class="o">=</span><span class="s2">&quot;127.0.0.1&quot;</span><span class="p">,</span> <span class="n">port</span><span class="o">=</span><span class="mi">8000</span><span class="p">))</span>
-<a id="__codelineno-10-5" name="__codelineno-10-5" href="#__codelineno-10-5"></a>
-<a id="__codelineno-10-6" name="__codelineno-10-6" href="#__codelineno-10-6"></a><span class="c1"># Warm up environment without serving (useful in Docker builds)</span>
-<a id="__codelineno-10-7" name="__codelineno-10-7" href="#__codelineno-10-7"></a><span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">server</span><span class="o">.</span><span class="n">warm</span><span class="p">())</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
+<a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a>
+<a id="__codelineno-11-3" name="__codelineno-11-3" href="#__codelineno-11-3"></a><span class="c1"># HTTP mode (standard deployment)</span>
+<a id="__codelineno-11-4" name="__codelineno-11-4" href="#__codelineno-11-4"></a><span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">server</span><span class="o">.</span><span class="n">run_http</span><span class="p">(</span><span class="n">host</span><span class="o">=</span><span class="s2">&quot;127.0.0.1&quot;</span><span class="p">,</span> <span class="n">port</span><span class="o">=</span><span class="mi">8000</span><span class="p">))</span>
+<a id="__codelineno-11-5" name="__codelineno-11-5" href="#__codelineno-11-5"></a>
+<a id="__codelineno-11-6" name="__codelineno-11-6" href="#__codelineno-11-6"></a><span class="c1"># Warm up environment without serving (useful in Docker builds)</span>
+<a id="__codelineno-11-7" name="__codelineno-11-7" href="#__codelineno-11-7"></a><span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">server</span><span class="o">.</span><span class="n">warm</span><span class="p">())</span>
 </code></pre></div>
 <p>The server exposes:</p>
 <ul>
