@@ -1,5 +1,8 @@
 .md-footer-meta {
   background-color: #f2f2f2;
+  --md-footer-fg-color: #000;
+  --md-footer-fg-color--light: #616161;
+  --md-footer-fg-color--lighter: #616161;
 }
 
 .site-footer {
