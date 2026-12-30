@@ -160,7 +160,11 @@ print(json.dumps(exports))
             capture_output=True,
             text=True,
             timeout=10,
-            env={name: os.environ[name] for name in ("PATH", "SYSTEMROOT", "WINDIR") if name in os.environ},
+            env={
+                name: os.environ[name]
+                for name in ("PATH", "SYSTEMROOT", "WINDIR", "LD_LIBRARY_PATH")
+                if name in os.environ
+            },
         )
         exports = json.loads(result.stdout) if result.returncode == 0 else None
         if isinstance(exports, dict) and all(
@@ -521,8 +525,8 @@ def _validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Opti
     call_targets = {node: _call_target_leaves(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
     regex_helper_targets = {
         id(target)
-        for targets in call_targets.values()
-        for target in targets
+        for call in call_targets
+        for target in _call_target_leaves(call.func, unwrap_call=False)
         if isinstance(target, ast.Name) and target.id == "agora_regex_compile"
     }
     local_helper_targets = _local_helper_target_ids(tree, call_targets, wildcard_exports)
@@ -815,12 +819,14 @@ def _resolve_call_names(
     return names
 
 
-def _call_target_leaves(func: ast.expr) -> list[ast.expr]:
+def _call_target_leaves(func: ast.expr, *, unwrap_call: bool = True) -> list[ast.expr]:
     """List possible direct targets without following conditions or evaluated code."""
     pending = [func]
     targets = []
     while pending:
-        target = _unwrap_callable(pending.pop())
+        target = pending.pop()
+        if unwrap_call:
+            target = _unwrap_callable(target)
         if isinstance(target, ast.IfExp):
             pending.extend((target.orelse, target.body))
         elif isinstance(target, ast.BoolOp):
@@ -908,6 +914,8 @@ def _safe_receiver_types(tree: ast.Module, wildcard_exports: dict[str, set[str]]
                         unpacking.extend(zip(target.elts, value.elts))
 
     def position(node: ast.AST, end: bool = False) -> tuple[int, int]:
+        if isinstance(node, ast.comprehension):
+            node = parents[node]
         return (
             (getattr(node, "end_lineno", None) if end else None) or node.lineno,
             (getattr(node, "end_col_offset", None) if end else None) or node.col_offset,
@@ -980,6 +988,17 @@ def _safe_receiver_types(tree: ast.Module, wildcard_exports: dict[str, set[str]]
             continue
         external_writes.add((declared_owner(scope, name), name))
     binding_positions = {key: [event[0] for event in events] for key, events in bindings.items()}
+    import_run_starts = {}
+    for key, events in bindings.items():
+        starts = []
+        start = 0
+        previous = None
+        for index, (_, value) in enumerate(events):
+            if not isinstance(value, str) or value != previous:
+                start = index
+            starts.append(start)
+            previous = value
+        import_run_starts[key] = starts
     name_values: dict[ast.Name, ast.expr] = {}
     import_sources: dict[ast.Name, str] = {}
     reference_info = {}
@@ -1025,7 +1044,8 @@ def _safe_receiver_types(tree: ast.Module, wildcard_exports: dict[str, set[str]]
                 if references > 1 and not isinstance(
                     value, (ast.Constant, ast.List, ast.Tuple, ast.Set, ast.Dict, ast.JoinedStr)
                 ):
-                    break
+                    if not isinstance(value, str) or import_run_starts[key][index - 1] > index - references:
+                        break
                 if isinstance(value, ast.expr):
                     name_values[node] = value
                 elif isinstance(value, str):
@@ -1153,15 +1173,22 @@ def _safe_receiver_types(tree: ast.Module, wildcard_exports: dict[str, set[str]]
     # expression once rather than repeatedly rescanning alias chains.
     pending: list[tuple[ast.AST, bool]] = [(tree, False)]
     visited: set[ast.AST] = set()
+    active: set[ast.AST] = set()
+    cyclic: set[ast.AST] = set()
     ordered: list[ast.AST] = []
     while pending:
         node, ready = pending.pop()
         if node in visited:
             continue
+        if not ready and node in active:
+            cyclic.add(node)
+            continue
         if ready:
+            active.remove(node)
             visited.add(node)
             ordered.append(node)
         else:
+            active.add(node)
             pending.append((node, True))
             pending.extend((child, False) for child in ast.iter_child_nodes(node))
             if isinstance(node, ast.Name) and node in name_values:
@@ -1190,6 +1217,8 @@ def _safe_receiver_types(tree: ast.Module, wildcard_exports: dict[str, set[str]]
         "zfill",
     }
     for node in ordered:
+        if node in cyclic:
+            continue
         kinds: set[str] = set()
         origin = None
         if isinstance(node, ast.Constant):

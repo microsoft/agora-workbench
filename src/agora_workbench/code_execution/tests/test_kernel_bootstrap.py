@@ -11,10 +11,8 @@ These tests pin the generation-keyed scheme that makes every teardown path
 correct without the teardown path having to know about the bootstrap state.
 """
 
-import __future__
-import ast
 import asyncio
-import os
+import queue
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -30,6 +28,7 @@ from ..sessions.manager import (
 from ..sessions import manager as manager_module
 from ..tool_registry import ToolDefinition, ToolParameter, ToolRegistry
 from ..sessions.regex import REGEX_BOOTSTRAP, install_regex_helper
+from ..sessions import regex as regex_module
 
 
 @pytest.fixture
@@ -58,67 +57,10 @@ async def regex_kernel(manager, monkeypatch):
 
 
 class TestTrustedRegex:
-    def test_bootstrap_source_accepts_legacy_python_grammar(self):
-        ast.parse(REGEX_BOOTSTRAP, feature_version=(3, 6))
-
-    @pytest.mark.parametrize("version", ["3.6", "3.7", "3.8", "3.9", "3.10"])
-    async def test_legacy_kernelspec_startup(self, manager, version):
-        from jupyter_client.kernelspec import KernelSpecManager
-
-        kernel_name = "agora-legacy-" + version.replace(".", "")
-        if kernel_name not in KernelSpecManager().find_kernel_specs():
-            if os.environ.get("AGORA_REQUIRED_LEGACY_KERNEL") == version:
-                pytest.fail(f"Required Python {version} legacy kernelspec is missing: {kernel_name}")
-            pytest.skip(f"No Python {version} legacy kernelspec configured")
-        manager.kernel_name = kernel_name
-        session_id = manager.create_session({}, "legacy-test", "test", {})
-        try:
-            stdout, stderr, success, _, _ = await manager.execute_code_for_session(
-                session_id, "import sys\nprint('%d.%d' % sys.version_info[:2])", timeout=30
-            )
-            assert success, stderr
-            assert stdout.strip() == version
-            initial_flags = await manager.get_compiler_flags_for_session(session_id)
-            assert isinstance(initial_flags, int)
-            _, stderr, success, _, _ = await manager.execute_code_for_session(
-                session_id, "from __future__ import barry_as_FLUFL", timeout=30
-            )
-            assert success, stderr
-            flags = await manager.get_compiler_flags_for_session(session_id)
-            assert flags & __future__.barry_as_FLUFL.compiler_flag
-            source = (
-                "assert 1 <> 2\n"
-                "import re, _sre\n"
-                "original_compile, original_native = re.compile, _sre.compile\n"
-                "def changed(original):\n"
-                "    def wrapper(pattern, *args, **kwargs):\n"
-                "        if pattern == 'legacy-regex+': return 'mutated'\n"
-                "        return original(pattern, *args, **kwargs)\n"
-                "    return wrapper\n"
-                "re.compile = changed(original_compile)\n"
-                "_sre.compile = changed(original_native)\n"
-                "if sys.version_info < (3, 11):\n"
-                "    import sre_parse, sre_compile\n"
-                "    sre_parse.parse = changed(sre_parse.parse)\n"
-                "    sre_compile.compile = changed(sre_compile.compile)\n"
-                "globals()['agora_regex_compile'] = lambda *args: 'rebound'\n"
-                "def persisted():\n"
-                "    return agora_regex_compile('legacy-regex+')\n"
-                "print(persisted().pattern)"
-            )
-            stdout, stderr, success, _, _ = await manager.execute_code_for_session(session_id, source, timeout=30)
-            assert success, stderr
-            assert stdout.strip() == "legacy-regex+"
-            stdout, stderr, success, _, _ = await manager.execute_code_for_session(
-                session_id,
-                "print(persisted().fullmatch('legacy-regexxx').group())\n"
-                "print(agora_regex_compile(b'[A-Z]+', flags=2).fullmatch(b'abc').group())",
-                timeout=30,
-            )
-            assert success, stderr
-            assert stdout.splitlines() == ["legacy-regexxx", "b'abc'"]
-        finally:
-            await manager.aclose_session(session_id)
+    def test_unsupported_runtime_rejected_before_kernel_setup(self, monkeypatch):
+        monkeypatch.setattr(sys, "version_info", (3, 10, 0))
+        with pytest.raises(RuntimeError, match=r"Execution kernels require Python 3\.11 or newer"):
+            exec(REGEX_BOOTSTRAP, {})
 
     async def test_selector_preserves_callers_frame_without_compiler_warnings(self, regex_kernel):
         _, stderr, success = await regex_kernel("import warnings\nwarnings.simplefilter('error', SyntaxWarning)")
@@ -199,6 +141,21 @@ class TestTrustedRegex:
         with pytest.raises(RuntimeError, match="trusted regex helper: ImportError: compiler unavailable"):
             await install_regex_helper(client)
         assert client.execute.call_args.kwargs == {"silent": True, "store_history": False}
+
+    @pytest.mark.parametrize("reply_timeout", [False, True])
+    async def test_installation_timeouts_identify_bootstrap(self, monkeypatch, reply_timeout):
+        client = MagicMock()
+        client.execute.return_value = "regex-bootstrap"
+
+        async def unresponsive_kernel(**kwargs):
+            if reply_timeout:
+                raise queue.Empty
+            await asyncio.Event().wait()
+
+        client.get_shell_msg = AsyncMock(side_effect=unresponsive_kernel)
+        monkeypatch.setattr(regex_module, "_REGEX_BOOTSTRAP_TIMEOUT_S", 0.01)
+        with pytest.raises(RuntimeError, match="Timed out installing the trusted regex helper"):
+            await install_regex_helper(client)
 
 
 # ---------------------------------------------------------------------------

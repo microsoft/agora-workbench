@@ -355,6 +355,7 @@ class CodeExecutionServer(BaseMCPServer):
         self._python_executable: Optional[Path] = None
         self._environment_init_lock = asyncio.Lock()
         self._environment_ready = False
+        self._wildcard_exports_task: asyncio.Task | None = None
         self._kernel_wildcard_exports: dict[str, set[str]] = {}
 
         # Best-effort activity publisher (silent no-op when ACTIVITY_UI_URL is unset).
@@ -509,15 +510,26 @@ class CodeExecutionServer(BaseMCPServer):
                     f"Either build the environment manually or set auto_build=True in ServerConfig."
                 )
 
-            wildcard_exports = (
-                await asyncio.to_thread(execution_defaults._read_kernel_wildcard_exports, str(self._python_executable))
-            ) or {}
+            if self._wildcard_exports_task is None or self._wildcard_exports_task.cancelled():
+                self._wildcard_exports_task = asyncio.create_task(
+                    asyncio.to_thread(execution_defaults._read_kernel_wildcard_exports, str(self._python_executable))
+                )
+                self._wildcard_exports_task.add_done_callback(
+                    lambda task: task.exception() if not task.cancelled() else None
+                )
+            try:
+                # Cancellation leaves the in-flight probe available to the next initializer.
+                wildcard_exports = (await asyncio.shield(self._wildcard_exports_task)) or {}
+            except Exception:
+                self._wildcard_exports_task = None
+                raise
 
             # Provision large assets before declaring the environment ready.
             if config.assets and config.auto_provision:
                 await asset_provisioner.provision_assets(config)
             self._kernel_wildcard_exports = wildcard_exports
             self._environment_ready = True
+            self._wildcard_exports_task = None
 
     async def _build_environment(self, config: ServerConfig):
         """Build the Python environment based on config."""

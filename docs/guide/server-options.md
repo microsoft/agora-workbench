@@ -79,6 +79,8 @@ The `type` field on `ServerConfig` controls how the Python environment is manage
 
 `CodeExecutionServer` runs code in a session-backed kernel using an environment built from `ServerConfig.dependency_file`, regardless of `type` (`uv`, `conda`, or `pip`).
 
+Execution kernels require Python 3.11 or newer, including custom kernelspecs.
+
 - For `type="uv"` and `type="pip"`, `dependency_file` contains `requirements.txt` content
 - For `type="conda"`, `dependency_file` contains `environment.yml` content
 - For native/compiled dependencies in conda environments (for example `ngspice`, `gdal`, `netcdf4`), use **`conda-forge`** rather than system package managers like `apt-get`
@@ -481,15 +483,10 @@ are supported, but their helper-valued results are not reusable callable aliases
 Kernel dispatch binds it independently of the mutable user namespace, including
 inside persisted function bodies. Its compiler uses private stdlib module state
 initialized before submitted cells, rather than a mutable `re.compile` alias.
-Both the legacy Python 3.6–3.10 module layout and the Python 3.11+ package layout
-use private compiler/parser state; the server's Python version does not need to
-match the configured kernel's version.
-Compatibility CI provisions actual Python 3.6, 3.7 and 3.10 kernels, covering
-the documented minimum and both legacy code-object reconstruction paths. The
-Python 3.6 job uses an isolated, pinned Ubuntu 20.04 userland with compatible
-kernel dependencies and an explicit runtime library path in its private
-kernelspec; the server still runs on Python 3.11 or newer. Startup and cross-cell
-dispatch checks must execute without skipping.
+Execution kernels, including custom kernelspecs, require Python 3.11 or newer,
+matching the server's minimum Python version. Older kernels are rejected at
+startup; rebuild their environments with Python 3.11+ before upgrading. The
+server and kernel may use different supported Python versions.
 This does not harden arbitrary Python introspection or kernel internals into a
 security boundary. Regex evaluation remains subject to normal execution limits.
 

@@ -159,6 +159,7 @@ class TestServerWarm:
         monkeypatch.setattr(code_execution, "_read_kernel_wildcard_exports", probe_mock)
         monkeypatch.setattr(asset_provisioner, "provision_assets", provision_mock)
         initializing = asyncio.create_task(server._ensure_environment())
+        retrying = None
         try:
             await asyncio.wait_for(entered.wait(), timeout=5)
             initializing.cancel()
@@ -168,13 +169,25 @@ class TestServerWarm:
             assert server._kernel_wildcard_exports == {}
             assert not assets_complete
             server._register_kernel.assert_not_awaited()
+            retry_entered = asyncio.Event()
+
+            async def retry():
+                retry_entered.set()
+                await server.warm()
+
+            retrying = asyncio.create_task(retry())
+            await asyncio.wait_for(retry_entered.wait(), timeout=5)
+            assert probe_mock.call_count == 1
+            if stage == "probe":
+                assert not retrying.done()
+                assert not server._environment_ready
             probe_release.set()
             if stage == "probe":
                 await asyncio.wait_for(probe_finished.wait(), timeout=5)
-            await asyncio.wait_for(server.warm(), timeout=5)
+            await asyncio.wait_for(retrying, timeout=5)
             assert server._environment_ready
             assert server._kernel_wildcard_exports == {"os": {"popen"}}
-            assert probe_mock.call_count == 2
+            assert probe_mock.call_count == 1
             assert provision_mock.await_count == (1 if stage == "probe" else 2)
             server._build_environment.assert_awaited_once_with(server.server_config)
             server._register_kernel.assert_awaited_once_with(kernel_name=server.kernel_name)
@@ -183,6 +196,23 @@ class TestServerWarm:
             assets_release.set()
             initializing.cancel()
             await asyncio.gather(initializing, return_exceptions=True)
+            if retrying is not None:
+                await asyncio.wait_for(asyncio.gather(retrying, return_exceptions=True), timeout=10)
+
+    async def test_failed_probe_can_retry(self, environment_server, monkeypatch):
+        from .. import code_execution
+
+        server = environment_server
+        server.server_config.assets = []
+        probe = MagicMock(side_effect=[RuntimeError("probe failed"), {"os": {"popen"}}])
+        monkeypatch.setattr(code_execution, "_read_kernel_wildcard_exports", probe)
+        with pytest.raises(RuntimeError, match="probe failed"):
+            await server._ensure_environment()
+        assert not server._environment_ready
+        await server._ensure_environment()
+        assert server._environment_ready
+        assert server._kernel_wildcard_exports == {"os": {"popen"}}
+        assert probe.call_count == 2
 
     async def test_export_initialization_does_not_block_validation_or_event_loop(self, monkeypatch):
         from .. import code_execution

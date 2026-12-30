@@ -14,12 +14,11 @@ changes that require action from existing users. Each entry there states who is 
 
 - Code validation now applies filesystem and process-call policies more consistently
   while preserving supported local helpers, lexical receiver bindings,
-  fixed literal unpacking, non-filesystem operations, and legacy kernel startup.
+  fixed literal unpacking, and non-filesystem operations.
   Configured-interpreter metadata is prepared without blocking validation,
   concurrent initialization waits for metadata and assets to finish and can
   retry interrupted attempts, and startup failures retain their diagnostic details.
-  Attribute updates invalidate shared receiver aliases conservatively, and
-  compatibility checks exercise the documented minimum kernel. Migration
+  Attribute updates invalidate shared receiver aliases conservatively. Migration
   guidance explains conservative provenance, data-derived receiver proofs,
   and unavailable-metadata handling
   ([#442](https://github.com/microsoft/agora-workbench/pull/442)).
@@ -52,8 +51,9 @@ changes that require action from existing users. Each entry there states who is 
 
 ### Breaking
 
-- Submitted code now requires explicit receiver-result proofs for screened
-  operations and uses the pre-loaded `agora_regex_compile(pattern, flags=0)`
+- Execution kernels now require Python 3.11 or newer; rebuild older kernel
+  environments before upgrading. Submitted code requires explicit receiver-result
+  proofs for screened operations and uses the pre-loaded `agora_regex_compile(pattern, flags=0)`
   helper instead of `re.compile`. Migrate opaque domain operations to trusted
   tools or explicit server policies; see the
   [migration guide](docs/guide/server-options.md#submitted-code-screening-and-regex-migration)

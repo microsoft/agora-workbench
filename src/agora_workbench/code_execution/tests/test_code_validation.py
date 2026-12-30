@@ -12,6 +12,7 @@ import threading
 import tracemalloc
 from contextvars import ContextVar
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -771,6 +772,64 @@ class TestBlockedModules:
 
 
 class TestReceiverAndRegexPolicy:
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import os\nimport os\nos.sep.replace('a', 'b')",
+            "from os import sep\nfrom os import sep\nsep.replace('a', 'b')",
+            "from pathlib import Path\nfrom pathlib import Path\nPath('report.csv').stem.replace('a', 'b')",
+        ],
+    )
+    def test_identical_repeated_imports_preserve_proofs(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import os\nos = unknown\nimport os\nos.sep.replace('a', 'b')",
+            "import os\nimport other as os\nimport os\nos.sep.replace('a', 'b')",
+            "import os\nimport os\nfrom unknown import *\nos.sep.replace('a', 'b')",
+        ],
+    )
+    def test_repeated_imports_with_conflicting_bindings_remain_screened(self, server, code):
+        assert server.validate_code(code)[0] is False
+
+    @pytest.mark.parametrize("kind", ["list", "generator", "set", "dict"])
+    def test_attribute_comprehension_targets_are_screened(self, server, kind):
+        expression = {
+            "list": "[item for module.changed in values]",
+            "generator": "(item for module.changed in values)",
+            "set": "{item for module.changed in values}",
+            "dict": "{item: item for module.changed in values}",
+        }[kind]
+        code = f"import workflow as module\n{expression}\nmodule.rename('a', 'b')"
+        assert server.validate_code(code)[0] is False
+
+    @pytest.mark.timeout(5)
+    def test_cyclic_receiver_proofs_are_discarded(self):
+        tree = ast.parse("value = value.strip()\nvalue.replace('a', 'b')")
+        tree.body[0].end_lineno = None
+        tree.body[0].end_col_offset = None
+        proofs = code_execution._safe_receiver_types(tree, {})
+        assert all(node not in proofs for node in ast.walk(tree) if isinstance(node, ast.Name))
+
+    def test_regex_helper_call_wrapper_is_not_a_supported_target(self, server):
+        assert server.validate_code("(agora_regex_compile if enabled else print).__call__('abc')")[0] is False
+
+    def test_export_probe_keeps_loader_path_without_python_startup_overrides(self, monkeypatch):
+        monkeypatch.setenv("LD_LIBRARY_PATH", "/runtime/lib")
+        monkeypatch.setenv("PYTHONPATH", "/untrusted/python")
+        run = MagicMock(return_value=SimpleNamespace(returncode=0, stdout='{"os": []}'))
+        monkeypatch.setattr(code_execution.subprocess, "run", run)
+        code_execution._read_kernel_wildcard_exports.cache_clear()
+        try:
+            assert code_execution._read_kernel_wildcard_exports("/runtime/python") == {"os": set()}
+            env = run.call_args.kwargs["env"]
+            assert env["LD_LIBRARY_PATH"] == "/runtime/lib"
+            assert "PYTHONPATH" not in env
+        finally:
+            code_execution._read_kernel_wildcard_exports.cache_clear()
+
     @pytest.mark.parametrize(
         "code",
         [
