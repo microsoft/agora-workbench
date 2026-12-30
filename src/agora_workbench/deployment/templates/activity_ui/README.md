@@ -38,5 +38,6 @@ upgrades the scope to administrator consent. Previously consented viewers must
 also receive the reader role and sign in again to acquire a fresh token.
 
 Publisher identities separately require the `ActivityEventWriter` application
-role. Every authorized reader can see the shared feed, including code and stdout;
-assign `ActivityEventReader` only to intended viewers.
+role. Authorized readers see only events for their canonical user-and-tenant
+identity, including code and stdout. Update publishers and the UI together so
+events carry ownership; assign `ActivityEventReader` only to intended viewers.

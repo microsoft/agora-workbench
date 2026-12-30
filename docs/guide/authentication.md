@@ -127,7 +127,7 @@ For local development without managed identity, use `create_noop_auth_config()` 
 
 The `AuthMiddleware` (Starlette level) runs on every request:
 
-- **Protected paths**: `/mcp`, `/object-transfer/*` — require valid bearer token
+- **Protected paths**: `/mcp`, `/object-transfer/*`, `/artifacts/*` — require valid bearer token
 - **Browser origins**: protected paths reject requests with an `Origin` header unless
   explicitly listed in `AuthConfig.allowed_origins`, including in no-op mode
 - **Bypassed paths**: `/health`, `/healthz`, `/catalog`, `/.well-known/*` — no auth required
@@ -165,9 +165,13 @@ validated snapshot at initialization. This policy does not enable CORS, relax
 transport-level host/origin checks, or replace authentication. Browser clients
 may also need appropriate CORS configuration at their HTTP hosting boundary.
 
-The allowlist does not override the additional no-op/open-mode Host,
-same-origin, Fetch Metadata, or JSON requirements described above. Even
-same-origin browser requests require an explicitly configured origin.
+The allowlist does not override no-op/open-mode Host or JSON requirements,
+or the same-origin and Fetch Metadata restrictions on execution and transfer
+routes. An explicitly configured UI origin may make owner-checked artifact
+`GET`/`HEAD` requests for local previews, including when the UI uses another port.
+Requests must identify that configured origin through `Origin` or `Referer`;
+conflicting browser metadata is rejected. Other same-origin browser requests
+still require an explicitly configured origin when they carry `Origin`.
 Object transfer remains server-to-server only: requests with `Origin` or
 `Sec-Fetch-Site` are rejected even when the origin is configured.
 
@@ -176,6 +180,69 @@ Object-transfer requests additionally require `Content-Type: application/json`
 protocol headers. Missing, duplicate, or other media types on v2 requests return
 415 before the body is read or staged. The built-in senders already supply the
 required JSON type.
+
+The validated identity also travels with MCP HTTP request metadata. Discovery and
+other sessionless activity remain caller-owned even before an execution session
+exists or when a StreamableHTTP tool task does not inherit the HTTP handler's
+context variables.
+For this activity, validated request metadata takes precedence over an
+inherited identity; context variables are used only when that metadata is absent.
+Session-bound execution activity continues to use the session owner instead.
+Execution and received-object activity capture ownership after authorization,
+before further asynchronous work. Only failures before session acquisition use
+request ownership. Incoming imports retain their original session-generation
+admission across upload waits.
+Session lookups capture the manager's lifecycle generation before authorization
+awaits. Admission checks that generation, not Python object identity, so storage
+backends may return copied or deserialized sessions without weakening reuse fencing.
+Failed batch cancellations use caller ownership until the batch's parent session
+has been authorized; later failures retain that verified session's ownership.
+That ownership is captured before cancellation awaits cleanup, including when
+the parent session is closed or its ID is reused during cancellation.
+Send activity also captures the authorized session's ownership before awaiting
+artifact materialization or publication. Both run under the captured generation's
+resource lease, preventing ID reuse and resource cleanup until publication ends,
+including failure or cancellation. Artifact downloads acquire the same admission
+before opening the file and retain it throughout delivery, including HEAD and range
+responses; stale responses fail closed if the ID was reused before admission.
+Parallel batch cleanup registration is persisted before workers start, including
+when storage returns independent session snapshots.
+The manager also retains these cleanup resources by lifecycle generation, so an
+overlapping execution's older snapshot cannot erase them. Parent registration
+preserves the validated request's token and claims together; older managed snapshot
+updates cannot roll back a concurrently saved credential refresh.
+Catalog authorization and downstream credentials are rebound to the selected
+pair before a session save; existing in-flight catalog snapshots retain their
+own authorization view.
+Parallel jobs bind their child session's owner before concurrency waits and
+retain it through terminal publication, including failures and cancellation.
+Their execution and result extraction share a generation-bound session lease.
+Terminal background-job activity uses the job's retained owner snapshot, so
+session teardown or reuse of its ID does not change the terminal event's owner.
+Background-job trace reads are restricted to the job's original live kernel
+generation and are skipped after teardown or replacement.
+
+Artifact downloads additionally require the authenticated caller to own the
+referenced session. A download URL alone no longer grants access. In authenticated
+deployments, use a download client that supplies a bearer token accepted by the
+source MCP server; ordinary browser links and image requests do not attach one.
+Direct browser downloads remain available in single-user no-op development mode.
+For inline previews from a local UI on another port, explicitly allow that UI's
+origin before constructing the MCP server:
+
+```python
+from dataclasses import replace
+
+from agora_workbench.code_execution.auth import create_noop_auth_config
+
+auth_config = replace(
+    create_noop_auth_config(),
+    allowed_origins=("http://localhost:8080",),
+)
+```
+
+Only artifact `GET`/`HEAD` requests receive this read-only exception. Session
+ownership, trusted-host checks, and execution/transfer restrictions still apply.
 
 ## Custom auth implementations
 

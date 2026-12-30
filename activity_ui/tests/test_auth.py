@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import jwt
 import pytest
@@ -88,9 +88,9 @@ def _trusted_proxy(_auth_enabled):
 @pytest.fixture
 def client():
     """Fresh test client (re-creates app to pick up patched env)."""
-    from activity_ui.server import create_app
+    import activity_ui.server as server_mod
 
-    app = create_app()
+    app = server_mod.create_app()
     return TestClient(app, base_url="https://testserver")
 
 
@@ -116,6 +116,14 @@ class TestAuthDisabled:
         """In dev mode, /events/recent is accessible without a stream token."""
         resp = client.get("/events/recent")
         assert resp.status_code == 200
+
+    @pytest.mark.usefixtures("_auth_disabled")
+    def test_single_user_development_keeps_the_complete_feed(self, client):
+        for owner in ["alice@tenant", "bob@tenant", None]:
+            response = client.post("/events", json={"type": "code_executed", "server": "test", "user_identity": owner})
+            assert response.status_code == 200
+
+        assert len(client.get("/events/recent").json()) == 3
 
     @pytest.mark.usefixtures("_auth_disabled")
     def test_anonymous_stream_token_in_explicit_dev_mode(self, client):
@@ -237,7 +245,12 @@ class TestStreamToken:
         response = client.post(
             "/events",
             headers={"Authorization": f"Bearer {token}"},
-            json={"type": "code_executed", "server": "test", "timestamp": time.time()},
+            json={
+                "type": "code_executed",
+                "server": "test",
+                "timestamp": time.time(),
+                "user_identity": "test-user-oid@test-tenant-id",
+            },
         )
         assert response.status_code == 200
 
@@ -367,6 +380,7 @@ class TestStreamToken:
 
         payload = {
             "sub": "test-user",
+            "user_identity": "test-user@test-tenant-id",
             "purpose": "other",
             "iat": int(time.time()),
             "exp": int(time.time()) + 300,
@@ -401,3 +415,166 @@ class TestHealthEndpoints:
     @pytest.mark.usefixtures("_auth_enabled")
     def test_healthz(self, client):
         assert client.get("/healthz").status_code == 200
+
+
+@pytest.fixture
+def _trusted_writer(_auth_enabled):
+    import activity_ui.auth as auth_mod
+
+    with patch.object(auth_mod._get_validator(), "validate", new=AsyncMock(return_value={})):
+        yield
+
+
+@pytest.mark.usefixtures("_trusted_writer")
+class TestOwnerIsolation:
+    @pytest.mark.parametrize("reader", ["alice@test-tenant-id", "bob@test-tenant-id", "alice@other-tenant"])
+    def test_recent_events_only_include_the_reader_owner(self, client, reader):
+        import activity_ui.auth as auth_mod
+
+        for owner in ["alice@test-tenant-id", "bob@test-tenant-id", "alice@other-tenant"]:
+            response = client.post(
+                "/events",
+                headers={"Authorization": "Bearer writer-token"},
+                json={
+                    "id": owner,
+                    "type": "artifact_published",
+                    "server": "test",
+                    "user_identity": owner,
+                    "saved_files": [{"download_url": f"https://server.example/artifacts/{owner}/token/file"}],
+                    "remote_uri": f"https://server.example/artifacts/{owner}/token/image.png",
+                },
+            )
+            assert response.status_code == 200
+
+        token = auth_mod.mint_stream_token("reader", user_identity=reader)
+        response = client.get("/events/recent", params={"token": token})
+
+        assert response.status_code == 200
+        assert [event["id"] for event in response.json()] == [reader]
+        assert response.headers["cache-control"] == "no-store"
+
+    def test_ingest_rejects_ownerless_events(self, client):
+        response = client.post(
+            "/events",
+            headers={"Authorization": "Bearer writer-token"},
+            json={"type": "code_executed", "server": "test"},
+        )
+
+        assert response.status_code == 422
+
+    @pytest.mark.parametrize("reader", ["alice", "bob"])
+    def test_browser_identity_is_scoped_to_the_configured_tenant(self, client, browser_token, reader):
+        import activity_ui.auth as auth_mod
+
+        for owner in ["alice@test-tenant-id", "bob@test-tenant-id", f"{reader}@other-tenant"]:
+            client.post(
+                "/events",
+                headers={"Authorization": "Bearer writer-token"},
+                json={"id": owner, "type": "code_executed", "server": "test", "user_identity": owner},
+            )
+        response = client.post(
+            "/stream-token",
+            headers={
+                "Authorization": f"Bearer {browser_token({'oid': reader})}",
+                "X-MS-CLIENT-PRINCIPAL-ID": "another-user",
+            },
+        )
+
+        assert response.status_code == 200
+        claims = auth_mod.validate_stream_token(response.cookies["activity_stream_token"])
+        assert claims["user_identity"] == f"{reader}@test-tenant-id"
+        assert [event["id"] for event in client.get("/events/recent").json()] == [f"{reader}@test-tenant-id"]
+
+    def test_stream_token_requires_a_browser_token(self, client):
+        assert client.post("/stream-token").status_code == 401
+
+    @pytest.mark.parametrize("subject", [None, "", " "])
+    def test_owner_claim_does_not_replace_a_valid_subject(self, client, subject):
+        import activity_ui.auth as auth_mod
+        import jwt
+
+        payload = {
+            "purpose": "stream",
+            "user_identity": "alice@test-tenant-id",
+            "iat": int(time.time()),
+            "exp": int(time.time()) + 300,
+        }
+        if subject is not None:
+            payload["sub"] = subject
+        token = jwt.encode(payload, auth_mod._STREAM_TOKEN_SECRET, algorithm="HS256")
+
+        assert client.get("/events/recent", params={"token": token}).status_code == 401
+
+    @pytest.mark.parametrize("endpoint", ["/events/recent", "/stream"])
+    @pytest.mark.parametrize("owner", [None, "", []])
+    def test_legacy_or_invalid_owner_tokens_require_refresh(self, client, endpoint, owner):
+        import activity_ui.auth as auth_mod
+        import jwt
+
+        payload = {"sub": "alice", "purpose": "stream", "iat": int(time.time()), "exp": int(time.time()) + 300}
+        if owner is not None:
+            payload["user_identity"] = owner
+        token = jwt.encode(payload, auth_mod._STREAM_TOKEN_SECRET, algorithm="HS256")
+
+        response = client.get(endpoint, params={"token": token})
+
+        assert response.status_code == 401
+
+    def test_stream_replay_uses_the_validated_owner(self, client, monkeypatch):
+        import json
+
+        import activity_ui.auth as auth_mod
+        import activity_ui.server as server_mod
+        from starlette.responses import StreamingResponse
+
+        async def first_event(generator):
+            try:
+                yield json.dumps(await anext(generator))
+            finally:
+                await generator.aclose()
+
+        monkeypatch.setattr(
+            server_mod, "EventSourceResponse", lambda generator: StreamingResponse(first_event(generator))
+        )
+        for owner in ["bob@test-tenant-id", "alice@test-tenant-id"]:
+            client.post(
+                "/events",
+                headers={"Authorization": "Bearer writer-token"},
+                json={"type": "code_executed", "server": "test", "user_identity": owner},
+            )
+        token = auth_mod.mint_stream_token("alice", user_identity="alice@test-tenant-id")
+
+        response = client.get("/stream", params={"token": token})
+
+        assert response.status_code == 200
+        assert json.loads(response.json()["data"])["user_identity"] == "alice@test-tenant-id"
+        assert not client.app.state.bus._subscribers
+
+
+async def test_event_bus_filters_history_live_delivery_and_reconnects():
+    import activity_ui.server as server_mod
+    from activity_ui.models import ActivityEvent
+
+    bus = server_mod.EventBus()
+    for owner in ["alice@tenant", "bob@tenant", None]:
+        await bus.publish(ActivityEvent(type="code_executed", server="test", user_identity=owner))
+
+    alice = await bus.subscribe("alice@tenant")
+    bob = await bus.subscribe("bob@tenant")
+    assert alice.get_nowait().user_identity == "alice@tenant"
+    assert bob.get_nowait().user_identity == "bob@tenant"
+    assert alice.empty() and bob.empty()
+
+    for owner in ["alice@tenant", "bob@tenant", None]:
+        await bus.publish(ActivityEvent(type="job_finished", server="test", user_identity=owner))
+
+    assert alice.get_nowait().user_identity == "alice@tenant"
+    assert bob.get_nowait().user_identity == "bob@tenant"
+    assert alice.empty() and bob.empty()
+    await bus.unsubscribe(alice)
+    reconnected = await bus.subscribe("alice@tenant")
+    assert [reconnected.get_nowait().user_identity for _ in range(reconnected.qsize())] == ["alice@tenant"] * 2
+    assert all(event.user_identity == "alice@tenant" for event in bus.snapshot("alice@tenant"))
+    assert len(bus.snapshot(None)) == 6
+    await bus.unsubscribe(bob)
+    await bus.unsubscribe(reconnected)

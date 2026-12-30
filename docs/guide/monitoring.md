@@ -145,7 +145,9 @@ These are intentional:
   viewers the reader role, and sign in again to obtain updated claims.
   Browser MSAL sign-in supplies a bearer token that the app validates
   before issuing its stream cookie; proxy identity headers are not trusted.
-  Readers see the shared feed, including raw agent code and stdout.
+  Readers see only events for their canonical user-and-tenant identity,
+  including their raw agent code and stdout. Update publishers and the UI together
+  so events carry ownership and refresh existing stream cookies after upgrading.
 - **No intra-call streaming** — events fire at MCP tool-call boundaries, not while code is running. A long `execute_code` shows nothing until it completes.
 - **No events for poll/housekeeping tools** — `check_job`, `check_batch`, `list_sessions`, `get_session_info` don't publish events. Only lifecycle transitions appear. (Note: `job_finished` events are emitted automatically when a background or promoted job reaches a terminal state — they are not triggered by `check_job` polling.)
 

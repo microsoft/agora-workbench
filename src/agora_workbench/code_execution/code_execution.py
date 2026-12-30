@@ -283,9 +283,8 @@ _VALIDATION_MEMORY_ERROR = "Code exceeds the validation memory budget. Simplify 
 def _saved_files_for_event(server: "CodeExecutionServer", session_id: str, artifacts: list[dict]) -> list[dict]:
     """Build saved-file metadata (name, mime, direct download URL) for the activity event.
 
-    ``download_url`` points at the server's token-capability ``/artifacts``
-    endpoint so the user can download a saved file straight from the feed,
-    without the agent publishing it.  Composed the same way the GUI publisher
+    ``download_url`` points at the server's authenticated, owner-checked
+    ``/artifacts`` endpoint. Composed the same way the GUI publisher
     builds reachable links (SERVER_PUBLIC_URL wins over the bind host/port).
     """
     public_base = (os.getenv("SERVER_PUBLIC_URL") or server.public_url()).rstrip("/")
@@ -2114,13 +2113,14 @@ async def _publish_job_finished_when_done(server: "CodeExecutionServer", session
         from .tool_proxy import FLUSH_SNIPPET
 
         try:
-            trace_result = await server.session_manager.execute_code_for_session(
-                session_id=session_id, code=FLUSH_SNIPPET, timeout=10
+            trace_result = await server.session_manager.execute_code_for_job_kernel(
+                job_id, session_id=session_id, code=FLUSH_SNIPPET, timeout=10
             )
-            stdout, _stderr, success, _displays, _artifacts = trace_result
-            if success and stdout:
-                raw_calls = json.loads(stdout.strip())
-                tool_calls = [ToolCallRecord(**record).model_dump() for record in raw_calls]
+            if trace_result is not None:
+                stdout, _stderr, success, _displays, _artifacts = trace_result
+                if success and stdout:
+                    raw_calls = json.loads(stdout.strip())
+                    tool_calls = [ToolCallRecord(**record).model_dump() for record in raw_calls]
         except Exception:
             LOGGER.debug("Failed to flush tool-call trace for job_finished event (job %s)", job_id)
 
@@ -2235,6 +2235,7 @@ def build_tool(server: "CodeExecutionServer") -> "Callable[..., Awaitable[str]]"
                 pass
 
         session = None
+        publish_activity = server.activity_publisher.publish_nowait
         catalog_resolution = None
         catalog_resolution_entered = False
         catalog_resolution_suspension = None
@@ -2264,8 +2265,11 @@ def build_tool(server: "CodeExecutionServer") -> "Callable[..., Awaitable[str]]"
                 session = await server._get_existing_session(execution_session_id)
             else:
                 session = await server._get_or_create_session(server.get_tool_name(), session_id=session_id)
+            publish_activity = server.activity_publisher.bind_session(session)
             server._validate_execution_session(session)
-            session_resource_operation = server.session_manager.session_resource_operation(session.session_id)
+            session_resource_operation = server.session_manager.session_resource_operation(
+                session.session_id, expected_generation=session.lifecycle_generation
+            )
             await session_resource_operation.__aenter__()
             session_resource_operation_entered = True
             set_current_session(session)
@@ -2356,7 +2360,7 @@ def build_tool(server: "CodeExecutionServer") -> "Callable[..., Awaitable[str]]"
                 server.session_manager.update_session(session.session_id, session)
                 bg_session_id = session.session_id
                 bg_job_id = job_result.get("job_id")
-                server.activity_publisher.publish_nowait(
+                publish_activity(
                     {
                         "type": "job_started",
                         "description": description,
@@ -2390,7 +2394,7 @@ def build_tool(server: "CodeExecutionServer") -> "Callable[..., Awaitable[str]]"
                     server.session_manager.update_session(session.session_id, session)
                     bg_session_id = session.session_id
                     bg_job_id = adaptive_result.get("job_id")
-                    server.activity_publisher.publish_nowait(
+                    publish_activity(
                         {
                             "type": "job_started",
                             "description": description,
@@ -2420,7 +2424,7 @@ def build_tool(server: "CodeExecutionServer") -> "Callable[..., Awaitable[str]]"
             # Publish activity event (best-effort; no-op when ACTIVITY_UI_URL is unset).
             # Artifact download URLs are no longer emitted here — agents use the
             # send tool with to="user" to explicitly surface files.
-            server.activity_publisher.publish_nowait(
+            publish_activity(
                 {
                     "type": "code_executed" if result.success else "code_failed",
                     "description": description,
@@ -2434,7 +2438,7 @@ def build_tool(server: "CodeExecutionServer") -> "Callable[..., Awaitable[str]]"
                     "session_id": session.session_id,
                     "displays": result.displays,
                     # Saved files surfaced as a reminder + direct download button
-                    # in the feed (download_url is a token capability link).
+                    # in the feed (downloads require the session owner's auth).
                     "saved_files": _saved_files_for_event(server, session.session_id, result.artifacts),
                 }
             )
@@ -2472,7 +2476,7 @@ def build_tool(server: "CodeExecutionServer") -> "Callable[..., Awaitable[str]]"
             error_dict = _agent_execution_payload(error_result)
             if session:
                 error_dict["session_id"] = session.session_id
-            server.activity_publisher.publish_nowait(
+            publish_activity(
                 {
                     "type": "code_failed",
                     "description": description,
@@ -2489,7 +2493,7 @@ def build_tool(server: "CodeExecutionServer") -> "Callable[..., Awaitable[str]]"
             error_dict = _agent_execution_payload(error_result)
             if session:
                 error_dict["session_id"] = session.session_id
-            server.activity_publisher.publish_nowait(
+            publish_activity(
                 {
                     "type": "code_failed",
                     "description": description,

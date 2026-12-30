@@ -30,9 +30,15 @@ import collections
 import logging
 import os
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional, TYPE_CHECKING
 
 import httpx
+from fastmcp.server.dependencies import get_http_request
+
+from agora_workbench.code_execution.sessions.context import AUTHENTICATED_USER_SCOPE_KEY, get_current_user_identity
+
+if TYPE_CHECKING:
+    from agora_workbench.code_execution.sessions import Session
 
 LOGGER = logging.getLogger(__name__)
 
@@ -49,6 +55,8 @@ class ActivityPublisher:
         ui_url: Optional[str] = None,
         queue_size: int = DEFAULT_QUEUE_SIZE,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+        session_owner: Optional[Callable[[str], Optional[str]]] = None,
+        job_owner: Optional[Callable[[str, str], Optional[str]]] = None,
     ) -> None:
         self.server_name = server_name
         self.ui_url = (ui_url if ui_url is not None else os.getenv("ACTIVITY_UI_URL", "")).rstrip("/")
@@ -62,6 +70,8 @@ class ActivityPublisher:
         self._client: Optional[httpx.AsyncClient] = None
         self._timeout = timeout_seconds
         self._stopped = False
+        self._session_owner = session_owner
+        self._job_owner = job_owner
 
     @property
     def enabled(self) -> bool:
@@ -102,6 +112,43 @@ class ActivityPublisher:
         """Enqueue an event for delivery. Always safe; never raises."""
         if not self.enabled:
             return
+        user_identity = get_current_user_identity()
+        # Discovery can precede an execution session and belongs to the caller.
+        request_scoped = event.get("type") in {"tool_search", "data_searched", "skill_loaded", "workflow_planned"}
+        # Early execution failures also belong to the caller, before a session exists.
+        if request_scoped or not event.get("session_id"):
+            try:
+                user_identity = get_http_request().scope.get(AUTHENTICATED_USER_SCOPE_KEY, user_identity)
+            except RuntimeError:
+                # Local calls may have neither HTTP request metadata nor a session.
+                pass
+        if not request_scoped and event.get("session_id"):
+            try:
+                if self._job_owner is not None and event.get("type") == "job_finished" and event.get("job_id"):
+                    # Retained job ownership survives session teardown and ID reuse.
+                    user_identity = self._job_owner(event["session_id"], event["job_id"])
+                elif self._session_owner is not None:
+                    user_identity = self._session_owner(event["session_id"])
+            except Exception:  # noqa: BLE001 - observability must not affect execution
+                user_identity = None
+                LOGGER.debug("ActivityPublisher could not resolve event owner", exc_info=True)
+        self._enqueue_owned(event, user_identity)
+
+    def bind_session(self, session: "Session") -> Callable[[dict[str, Any]], None]:
+        """Capture ownership for delayed activity from an already-authorized session."""
+        session_id, user_identity = session.session_id, session.user_identity
+
+        def publish(event: dict[str, Any]) -> None:
+            self._enqueue_owned({**event, "session_id": session_id}, user_identity)
+
+        return publish
+
+    def _enqueue_owned(self, event: dict[str, Any], user_identity: Optional[str]) -> None:
+        if not self.enabled:
+            return
+        event = dict(event)
+        # Capture ownership in the producing task, not the shared drain task.
+        event["user_identity"] = user_identity
         event.setdefault("server", self.server_name)
         event.setdefault("timestamp", time.time())
         # deque with maxlen drops the oldest automatically — that's what we want.

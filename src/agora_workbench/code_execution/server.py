@@ -14,6 +14,7 @@ import os
 import subprocess
 import time
 import uuid
+from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Annotated, Any, Optional, TYPE_CHECKING
 
@@ -44,7 +45,6 @@ from .sessions import (
     KERNEL_BOOTSTRAP_TOOL_PROXIES,
     MaxSessionsReachedError,
     SessionConfig,
-    SessionContext,
     SessionManager,
     SessionResources,
     SessionNotFound,
@@ -78,6 +78,31 @@ logging.basicConfig(level=logging.INFO)
 logging.getLogger("azure.core.pipeline.policies.http_logging_policy").setLevel(logging.WARNING)
 logging.getLogger("azure.identity").setLevel(logging.WARNING)
 LOGGER = logging.getLogger(__name__)
+
+
+class _SessionArtifactResponse(FileResponse):
+    """Retain the authorized session generation until file delivery finishes."""
+
+    def __init__(self, *args, resource_operation, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._resource_operation = resource_operation
+
+    async def __call__(self, scope, receive, send):
+        async with AsyncExitStack() as resources:
+            try:
+                await resources.enter_async_context(self._resource_operation)
+            except ValueError:
+                await JSONResponse({"error": "artifact not found"}, status_code=404)(scope, receive, send)
+                return
+            # A path-send response could defer opening the file beyond this lease.
+            if "http.response.pathsend" in scope.get("extensions", {}):
+                scope = {
+                    **scope,
+                    "extensions": {
+                        key: value for key, value in scope["extensions"].items() if key != "http.response.pathsend"
+                    },
+                }
+            await super().__call__(scope, receive, send)
 
 
 class _ParallelBatchResources:
@@ -361,7 +386,13 @@ class CodeExecutionServer(BaseMCPServer):
         # Best-effort activity publisher (silent no-op when ACTIVITY_UI_URL is unset).
         from .activity_publisher import ActivityPublisher
 
-        self.activity_publisher = ActivityPublisher(server_name=server_config.name)
+        self.activity_publisher = ActivityPublisher(
+            server_name=server_config.name,
+            session_owner=lambda session_id: self.session_manager.get_session(session_id).user_identity,
+            job_owner=lambda session_id, job_id: self.session_manager.get_background_job_owner(
+                job_id, session_id=session_id
+            ),
+        )
 
         self.mcp = FastMCP(
             f"{server_config.name}-executor",
@@ -1079,26 +1110,14 @@ class CodeExecutionServer(BaseMCPServer):
         via `get_current_request_token()` at use time rather than caching it.
         """
         fresh_token = get_current_request_token()
-        if fresh_token and fresh_token != session.user_token:
+        if fresh_token:
+            changed = fresh_token != session.user_token
             # Keep token_claims in sync so cached claims match the new token.
             fresh_claims = get_current_token_claims()
-            refreshed_claims = fresh_claims if fresh_claims is not None else session.token_claims
-            catalog_binding = session.extensions.get("catalog")
-            refresh_context = getattr(catalog_binding, "refresh_context", None)
-            if callable(refresh_context):
-                refresh_context(
-                    SessionContext(
-                        session_id=session.session_id,
-                        user_identity=session.user_identity,
-                        user_token=fresh_token,
-                        token_claims=refreshed_claims,
-                        session_type=session.session_type,
-                        metadata=session.metadata,
-                    )
-                )
-            session.user_token = fresh_token
-            session.token_claims = refreshed_claims
-            LOGGER.debug(f"Refreshed token for session {session.session_id[:8]}")
+            refreshed_claims = fresh_claims if changed and fresh_claims is not None else session.token_claims
+            session.refresh_credentials(fresh_token, refreshed_claims)
+            if changed:
+                LOGGER.debug(f"Refreshed token for session {session.session_id[:8]}")
 
     async def _get_existing_session(self, session_id: str) -> "Session":
         """Load an existing execution session after validating caller ownership.
@@ -1965,6 +1984,8 @@ class CodeExecutionServer(BaseMCPServer):
             import tempfile
             import uuid as _uuid
 
+            from agora_workbench.data_lake.transfer import safe_artifact_reference
+
             from .object_transfer import MAX_TRANSFER_SIZE_BYTES
 
             transfer_id = _uuid.uuid4().hex
@@ -2015,6 +2036,7 @@ class CodeExecutionServer(BaseMCPServer):
             except Exception as e:
                 return _json.dumps({"success": False, "error": f"Session error: {e}"}, indent=2)
 
+            publish_activity = server.activity_publisher.bind_session(session)
             effective_name = name or data_ref
             # For path-based destinations (blob/local), use path if provided
             logical_name = path or effective_name
@@ -2055,7 +2077,13 @@ class CodeExecutionServer(BaseMCPServer):
                 # path is not meaningful for server destinations
                 logical_name = target_var_name
 
+            resources = AsyncExitStack()
             try:
+                await resources.enter_async_context(
+                    server.session_manager.session_resource_operation(
+                        session.session_id, expected_generation=session.lifecycle_generation
+                    )
+                )
                 if is_variable:
                     # Try to serialize from kernel namespace
                     fd, temp_path = tempfile.mkstemp(prefix="_mcp_send_", suffix=".pkl")
@@ -2178,7 +2206,6 @@ class CodeExecutionServer(BaseMCPServer):
 
                 target_session = session_id if is_server_destination else session.session_id
                 from agora_workbench.data_lake import RequestContext
-                from agora_workbench.data_lake.transfer import safe_artifact_reference
                 from .data_access.publishers import publish_compat
 
                 remote_uri = await publish_compat(
@@ -2198,7 +2225,7 @@ class CodeExecutionServer(BaseMCPServer):
                 # Activity event types: server destinations → object_sent,
                 # file destinations → artifact_published.
                 event_type = "object_sent" if is_server_destination else "artifact_published"
-                server.activity_publisher.publish_nowait(
+                publish_activity(
                     {
                         "type": event_type,
                         "description": f"send '{data_ref}' → {to}",
@@ -2227,7 +2254,7 @@ class CodeExecutionServer(BaseMCPServer):
             except _ObjectTransferError as exc:
                 error_payload = exc.to_payload()
                 LOGGER.error("send tool failed: %s", error_payload["error"])
-                server.activity_publisher.publish_nowait(
+                publish_activity(
                     {
                         **error_payload,
                         "type": "object_sent",
@@ -2243,7 +2270,7 @@ class CodeExecutionServer(BaseMCPServer):
                 safe_error = f"{type(exc).__name__}: {safe_artifact_reference(str(exc))}"
                 LOGGER.error("send tool failed: %s", safe_error)
                 event_type = "object_sent" if is_server_destination else "artifact_published"
-                server.activity_publisher.publish_nowait(
+                publish_activity(
                     {
                         "type": event_type,
                         "description": f"send '{data_ref}' → {to} failed: {type(exc).__name__}",
@@ -2260,13 +2287,16 @@ class CodeExecutionServer(BaseMCPServer):
                     indent=2,
                 )
             finally:
-                server._clear_auth_context()
-                # Clean up temp file if we created one
-                if temp_path:
-                    try:
-                        os.unlink(temp_path)
-                    except OSError:
-                        pass
+                try:
+                    server._clear_auth_context()
+                    # Clean up temp file if we created one
+                    if temp_path:
+                        try:
+                            os.unlink(temp_path)
+                        except OSError as cleanup_error:
+                            LOGGER.debug("Failed to remove object-transfer temporary file: %s", cleanup_error)
+                finally:
+                    await resources.aclose()
 
         # Build dynamic description with available destinations
         dest_examples = []
@@ -2465,7 +2495,7 @@ else:
         self,
         *,
         job_id: str,
-        session_id: str,
+        session: "Session",
         code: str,
         input_bindings: str,
         timeout: int,
@@ -2480,40 +2510,48 @@ else:
         is only released if it was successfully acquired, so a CancelledError
         raised while waiting does not release a slot that was never taken.
         """
+        session_id = session.session_id
+        publish_activity = self.activity_publisher.bind_session(session)
         try:
+            # Capture admission before queuing so a reused ID cannot target another session.
+            resource_operation = self.session_manager.session_resource_operation(
+                session_id, expected_generation=session.lifecycle_generation
+            )
             if semaphore is not None:
                 # CancelledError raised here means the task was cancelled while
                 # waiting for a free slot.  We haven't acquired anything, so the
                 # except block below handles the status update and we propagate.
                 await semaphore.acquire()
             try:
-                session = self.session_manager.get_session(session_id)
-                set_current_session(session)
-                await self._inject_tool_proxies(session_id)
-                result = None
-                if input_bindings and not code.strip():
-                    code = input_bindings + code
-                elif input_bindings:
-                    try:
-                        tree = await execution_defaults._run_validation(
-                            self, execution_defaults._parse_code_for_validation, self, code
-                        )
-                        code = insert_asset_preamble(code, input_bindings, tree)
-                    except ValueError as exc:
-                        result = CodeExecutionResult(success=False, error=str(exc))
-                if result is None:
-                    result = await self._execute_code_with_tracing(code=code, timeout=timeout)
-                self.session_manager.update_session(session_id, session)
+                async with resource_operation:
+                    set_current_session(session)
+                    await self._inject_tool_proxies(session_id)
+                    result = None
+                    if input_bindings and not code.strip():
+                        code = input_bindings + code
+                    elif input_bindings:
+                        try:
+                            tree = await execution_defaults._run_validation(
+                                self, execution_defaults._parse_code_for_validation, self, code
+                            )
+                            code = insert_asset_preamble(code, input_bindings, tree)
+                        except ValueError as exc:
+                            result = CodeExecutionResult(success=False, error=str(exc))
+                    if result is None:
+                        result = await self._execute_code_with_tracing(code=code, timeout=timeout)
+                    self.session_manager.update_session(session_id, session)
 
-                payload = await self._capture_result_variable(session_id, result_variable) if result.success else None
-                export = None
-                batch = self._parallel_batches[batch_id]
-                if batch.get("export_variable"):
-                    export = (
-                        await self._stage_parallel_export(batch, session_id, job_id)
-                        if result.success
-                        else {"status": "skipped", "reason": "execution_failed"}
+                    payload = (
+                        await self._capture_result_variable(session_id, result_variable) if result.success else None
                     )
+                    export = None
+                    batch = self._parallel_batches[batch_id]
+                    if batch.get("export_variable"):
+                        export = (
+                            await self._stage_parallel_export(batch, session_id, job_id)
+                            if result.success
+                            else {"status": "skipped", "reason": "execution_failed"}
+                        )
                 status = "completed" if result.success else "failed"
                 async with self._parallel_state_lock:
                     self._parallel_jobs[job_id].update(
@@ -2525,7 +2563,7 @@ else:
                             "export": export,
                         }
                     )
-                self.activity_publisher.publish_nowait(
+                publish_activity(
                     {
                         "type": "code_executed" if result.success else "code_failed",
                         "description": f"Parallel job {job_id} {status}",
@@ -2549,7 +2587,7 @@ else:
         except asyncio.CancelledError:
             async with self._parallel_state_lock:
                 self._parallel_jobs[job_id].update({"status": "cancelled", "completed_at": time.monotonic()})
-            self.activity_publisher.publish_nowait(
+            publish_activity(
                 {
                     "type": "code_failed",
                     "description": f"Parallel job {job_id} cancelled",
@@ -2572,7 +2610,7 @@ else:
                         "result": CodeExecutionResult(success=False, error=str(exc)).model_dump(),
                     }
                 )
-            self.activity_publisher.publish_nowait(
+            publish_activity(
                 {
                     "type": "code_failed",
                     "description": f"Parallel job {job_id} failed",
@@ -2899,8 +2937,12 @@ else:
         jobs_out: list[dict[str, Any]] = []
         try:
             async with self._parallel_state_lock:
-                if self.session_manager.get_session(parent_session.session_id) is not parent_session:
+                stored_parent = self.session_manager.get_session(parent_session.session_id)
+                if stored_parent.lifecycle_generation != parent_session.lifecycle_generation:
                     raise ValueError(f"Session {parent_session.session_id} was replaced or is closing")
+                self._refresh_session_token(stored_parent)
+                # Merge against the authorized snapshot's credential baseline, not the later reload.
+                stored_parent._credential_token_at_lookup = parent_session._credential_token_at_lookup
                 if export_variable:
                     pending = sum(
                         bool(batch.get("export_variable")) and not batch.get("receipt")
@@ -2908,9 +2950,13 @@ else:
                     )
                     if pending >= batch_exports.MAX_PENDING_EXPORT_BATCHES:
                         raise ValueError("Too many pending export batches. Collect or cancel an existing batch first.")
-                resources = parent_session.extensions.setdefault(
-                    "_agora_parallel_batches", _ParallelBatchResources(self)
+                resources = self.session_manager.get_or_create_session_extension(
+                    stored_parent.session_id,
+                    "_agora_parallel_batches",
+                    lambda: _ParallelBatchResources(self),
+                    expected_generation=parent_session.lifecycle_generation,
                 )
+                stored_parent.extensions["_agora_parallel_batches"] = resources
                 resources.batch_ids.add(batch_id)
                 self._parallel_batches[batch_id] = {
                     "batch_id": batch_id,
@@ -2925,13 +2971,16 @@ else:
                     "export_bytes": 0,
                     "lifecycle_lock": asyncio.Lock(),
                 }
+                self.session_manager.update_session(
+                    stored_parent.session_id, stored_parent, expected_generation=parent_session.lifecycle_generation
+                )
 
                 for input_index, input_bindings in enumerate(bindings):
                     child_session_id = self.session_manager.create_session(
                         data={},
                         user_identity=parent_session.user_identity,
-                        user_token=parent_session.user_token,
-                        token_claims=parent_session.token_claims,
+                        user_token=stored_parent.user_token,
+                        token_claims=stored_parent.token_claims,
                         metadata={
                             "type": "parallel_child",
                             "parent_session_id": parent_session.session_id,
@@ -2967,7 +3016,7 @@ else:
                     task = asyncio.create_task(
                         self._run_parallel_job(
                             job_id=job_id,
-                            session_id=child_session_id,
+                            session=self.session_manager.get_session(child_session_id),
                             code=code,
                             input_bindings=input_bindings,
                             timeout=timeout,
@@ -3346,7 +3395,7 @@ else:
             finally:
                 self._clear_auth_context()
 
-        async def _restore_auth_and_verify_batch_access(ctx: Context, batch_id: str) -> str:
+        async def _restore_auth_and_verify_batch_access(ctx: Context, batch_id: str) -> "Session":
             transport_session_id = None
             if ctx:
                 try:
@@ -3362,7 +3411,7 @@ else:
             request_token = get_current_request_token()
             if not await self._verify_session_ownership(parent_session, request_token):
                 raise HTTPException(status_code=403, detail="Not authorized to access this batch")
-            return parent_session_id
+            return parent_session
 
         async def check_batch(ctx: Context, batch_id: str) -> str:
             try:
@@ -3376,34 +3425,31 @@ else:
                 self._clear_auth_context()
 
         async def cancel_batch(ctx: Context, batch_id: str) -> str:
-            transport_session_id = None
-            if ctx:
-                try:
-                    transport_session_id = ctx.session_id
-                except (RuntimeError, AttributeError):
-                    # ctx/session metadata may be unavailable for some transports; fall back to None.
-                    pass
+            parent_session_id = None
+            publish_activity = self.activity_publisher.publish_nowait
             try:
-                await _restore_auth_and_verify_batch_access(ctx, batch_id)
+                parent_session = await _restore_auth_and_verify_batch_access(ctx, batch_id)
+                parent_session_id = parent_session.session_id
+                publish_activity = self.activity_publisher.bind_session(parent_session)
                 payload = await self._cancel_batch_payload(batch_id)
-                self.activity_publisher.publish_nowait(
+                publish_activity(
                     {
                         "type": "batch_cancelled",
                         "description": f"cancel_batch {batch_id} ({payload.get('status')})",
                         "batch_id": batch_id,
-                        "session_id": payload.get("parent_session_id") or transport_session_id,
+                        "session_id": parent_session_id,
                         "success": True,
                     }
                 )
                 return json.dumps(payload, indent=2)
             except Exception as e:
                 LOGGER.error(f"cancel_batch failed for {batch_id}: {e}", exc_info=True)
-                self.activity_publisher.publish_nowait(
+                publish_activity(
                     {
                         "type": "batch_cancelled",
                         "description": f"cancel_batch {batch_id} failed: {type(e).__name__}",
                         "batch_id": batch_id,
-                        "session_id": transport_session_id,
+                        "session_id": parent_session_id,
                         "success": False,
                         "error": str(e),
                     }
@@ -3754,24 +3800,36 @@ else:
         super()._add_custom_endpoints(app)
 
         # Artifact download endpoint: streams a file produced by an execute
-        # under the session's outputs dir.  The auth middleware enforces a
-        # valid Bearer token; the (session_id, token) pair is the authz
-        # check — only sessions the caller can otherwise reach contain the
-        # token mapping, and tokens are unguessable UUIDs.  Filename in the
+        # under the session's outputs dir. The auth middleware validates the
+        # caller, and the handler checks session ownership before looking up
+        # the download token. Filename in the
         # URL is purely cosmetic so browser save-as picks a sensible default.
         async def download_artifact(request: Request):
             session_id = request.path_params["session_id"]
             token = request.path_params["token"]
+            caller_identity = get_current_user_identity()
+            if not caller_identity:
+                return JSONResponse({"error": "authentication required"}, status_code=401)
+            try:
+                session = self.session_manager.get_session(session_id)
+            except (KeyError, ValueError):
+                return JSONResponse({"error": "artifact not found"}, status_code=404)
+            if session.user_identity != caller_identity:
+                return JSONResponse({"error": "not authorized to download this artifact"}, status_code=403)
             record = self.session_manager.get_artifact_record(session_id, token)
             if record is None:
                 return JSONResponse(
                     {"error": "artifact not found"},
                     status_code=404,
                 )
-            return FileResponse(
+            return _SessionArtifactResponse(
+                resource_operation=self.session_manager.session_resource_operation(
+                    session_id, expected_generation=session.lifecycle_generation
+                ),
                 path=str(record.path),
                 media_type=record.mime_type,
                 filename=Path(record.name).name,
+                headers={"Cache-Control": "private, no-store"},
             )
 
         app.routes.append(
@@ -4070,11 +4128,16 @@ else:
                     status_code=403,
                 )
 
+            publish_activity = self.activity_publisher.bind_session(session)
             # Inject the object into the kernel namespace via temp file
             if temp_path is None:
                 create_transfer_stage()
             assert temp_path is not None
             try:
+                # Bind import admission before upload waits so it cannot target a replacement session.
+                resource_operation = self.session_manager.session_resource_operation(
+                    session.session_id, expected_generation=session.lifecycle_generation
+                )
                 try:
                     await receive_streaming_transfer(
                         request.stream(),
@@ -4134,9 +4197,22 @@ else:
                     raise RuntimeError("Object transfer staging file identity is unavailable.")
                 deserialize_code = build_kernel_object_load_code(variable_name, temp_path, stage_file_identity)
                 working_dir_str = str(self.working_dir) if self.working_dir else None
-                stdout, stderr, success, _displays, _artifacts = await self.session_manager.execute_code_for_session(
-                    session_id=session.session_id, code=deserialize_code, timeout=60, working_dir=working_dir_str
-                )
+                try:
+                    async with resource_operation:
+                        (
+                            stdout,
+                            stderr,
+                            success,
+                            _displays,
+                            _artifacts,
+                        ) = await self.session_manager.execute_code_for_session(
+                            session_id=session.session_id,
+                            code=deserialize_code,
+                            timeout=60,
+                            working_dir=working_dir_str,
+                        )
+                except ValueError as exc:
+                    stderr, success = str(exc), False
 
                 if not success:
                     error_msg = stderr.strip() or "Failed to inject variable into kernel"
@@ -4149,7 +4225,7 @@ else:
                         transfer_id,
                         error_msg,
                     )
-                    self.activity_publisher.publish_nowait(
+                    publish_activity(
                         {
                             "type": "object_received",
                             "description": (
@@ -4182,7 +4258,7 @@ else:
                         )
                     return JSONResponse(response_body, status_code=500)
 
-                self.activity_publisher.publish_nowait(
+                publish_activity(
                     {
                         "type": "object_received",
                         "description": (f"Received '{variable_name}' from {source_server or 'another server'}"),
@@ -4214,5 +4290,8 @@ else:
         app.routes.append(Route("/object-transfer/receive", object_transfer_receive, methods=["POST"]))
 
     def _auth_protected_paths(self) -> list[str]:
-        """Paths requiring Bearer auth — extends base with /object-transfer/."""
-        return ["/mcp", "/object-transfer/"]
+        """Paths requiring caller authentication, including transfer and artifact routes."""
+        return ["/mcp", "/object-transfer/", "/artifacts/"]
+
+    def _auth_read_only_paths(self) -> list[str]:
+        return ["/artifacts/"]

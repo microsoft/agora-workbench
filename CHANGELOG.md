@@ -58,6 +58,11 @@ changes that require action from existing users. Each entry there states who is 
 
 ### Breaking
 
+- Activity feeds and artifact downloads enforce user-scoped access. Update
+  publishers and Activity UI together, and use token-aware clients for
+  authenticated downloads. Cross-origin single-user development previews
+  require explicitly allowing the local UI origin in `AuthConfig.allowed_origins`
+  ([#452](https://github.com/microsoft/agora-workbench/pull/452)).
 - Activity UI uses browser-based Entra sign-in instead of proxy identities.
   Existing deployments must rerun app-registration setup, assign the
   `ActivityEventReader` role to approved readers, and redeploy to configure the

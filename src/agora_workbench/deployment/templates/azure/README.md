@@ -293,8 +293,9 @@ The activity UI validates the token and requires the `ActivityEventWriter` role.
 
 No shared secrets are used. MCP servers authenticate using their managed
 identity to acquire a token for the activity UI's app registration audience.
-Authorized browser readers see the entire shared feed. Assign `ActivityEventReader`
-only to users allowed to inspect all publishers' events. Caller-supplied
+Authorized browser readers see only events for their canonical user-and-tenant
+identity. Update publishers and the UI together so events carry ownership, and
+assign `ActivityEventReader` only to intended viewers. Caller-supplied
 EasyAuth principal headers are never accepted as authentication.
 
 ## Seccomp kernel isolation

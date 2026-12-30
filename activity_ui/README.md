@@ -69,6 +69,25 @@ no-op — tool execution is never blocked or failed by observability.
 The activity-ui itself owns no agent state; it's a fan-out relay with
 a small in-memory buffer.
 
+With authentication enabled, event history, replay, and live delivery are scoped
+to the reader's canonical `oid@tid` identity. Publishers capture `user_identity`
+when enqueueing each event; the managed identity used to authenticate ingestion
+is not the end-user identity. The UI combines the validated browser token's
+user ID with the configured Entra tenant when issuing browser stream tokens. Deploy
+updated publishers alongside the UI: ownerless events are rejected, and older
+stream tokens must be refreshed. Proxy identity headers are never used to
+select a reader's event ownership.
+
+Artifact URLs require a bearer token accepted by the source MCP server and
+ownership of the corresponding session. In authenticated deployments, ordinary
+browser links and inline artifact previews cannot supply that token; use an
+authenticated download client instead. The single-user, auth-disabled local
+development setup retains direct browser downloads.
+For inline previews when the local UI and MCP server use different ports,
+explicitly add the UI's exact origin (for example `http://localhost:8080`) to the
+MCP server's `AuthConfig.allowed_origins`. This permits only owner-checked
+artifact `GET`/`HEAD` requests; execution and transfer policies are unchanged.
+
 ## Quickstart
 
 Install Agora Workbench from PyPI when using it as a library or deployment CLI:
@@ -213,8 +232,9 @@ can take effect after sign-in completes.
 audience, expiry, user identity, `Activity.Read` scope, and `ActivityEventReader`
 role. It ignores proxy principal headers, including on direct requests.
 `/events` separately requires `ActivityEventWriter`; `/stream` and `/events/recent`
-require the short-lived stream cookie. All authorized readers see the **shared** feed, not a per-user
-partition; assign `ActivityEventReader` only to users allowed to inspect it.
+require the short-lived stream cookie. Authorized readers see only events for
+their canonical user-and-tenant identity; assign `ActivityEventReader` only to
+intended viewers.
 
 ## Development
 

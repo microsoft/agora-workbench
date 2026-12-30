@@ -61,6 +61,8 @@ async def test_execute_tool_has_no_duplicate_structured_content():
 
     session = SimpleNamespace(
         session_id="test-session",
+        user_identity="dev-user@dev-tenant",
+        lifecycle_generation=1,
         metadata={},
         extensions={},
         data_manager=MagicMock(),
@@ -81,7 +83,7 @@ async def test_execute_tool_has_no_duplicate_structured_content():
     )
     server.session_manager.session_resource_operation = MagicMock(return_value=_SessionResourceOperation())
     server.session_manager.update_session = MagicMock()
-    server.activity_publisher.publish_nowait = MagicMock()
+    server.activity_publisher = MagicMock()
 
     async with Client(server.mcp) as client:
         result = await client.call_tool(tool_name, {"code": "print('hello')"})
@@ -91,7 +93,7 @@ async def test_execute_tool_has_no_duplicate_structured_content():
     assert "tool_calls" not in payload
     assert "failed_tool_calls" not in payload
     assert result.structured_content is None
-    activity_event = server.activity_publisher.publish_nowait.call_args.args[0]
+    activity_event = server.activity_publisher.bind_session.return_value.call_args.args[0]
     assert activity_event["tool_calls"][0]["result"] == {"large": "output"}
 
 
@@ -110,6 +112,8 @@ async def test_execute_tool_returns_bounded_failed_internal_tool_calls():
     tool_name = server.get_tool_name()
     session = SimpleNamespace(
         session_id="test-session",
+        user_identity="dev-user@dev-tenant",
+        lifecycle_generation=1,
         metadata={},
         extensions={},
         data_manager=MagicMock(),
@@ -147,7 +151,7 @@ async def test_execute_tool_returns_bounded_failed_internal_tool_calls():
     )
     server.session_manager.session_resource_operation = MagicMock(return_value=_SessionResourceOperation())
     server.session_manager.update_session = MagicMock()
-    server.activity_publisher.publish_nowait = MagicMock()
+    server.activity_publisher = MagicMock()
 
     async with Client(server.mcp) as client:
         result = await client.call_tool(tool_name, {"code": "run_tools()"})
@@ -175,7 +179,7 @@ async def test_execute_tool_returns_bounded_failed_internal_tool_calls():
     assert "not returned" not in serialized
     assert "secret" not in serialized
     assert "example.invalid" not in serialized
-    activity_event = server.activity_publisher.publish_nowait.call_args.args[0]
+    activity_event = server.activity_publisher.bind_session.return_value.call_args.args[0]
     assert activity_event["tool_calls"][1]["error"] == (
         "ValueError: request https://example.invalid/?token=proxy-secret failed"
     )
@@ -197,6 +201,8 @@ async def test_execute_tool_bounds_and_deduplicates_failed_internal_tool_calls()
     tool_name = server.get_tool_name()
     session = SimpleNamespace(
         session_id="test-session",
+        user_identity="dev-user@dev-tenant",
+        lifecycle_generation=1,
         metadata={},
         extensions={},
         data_manager=MagicMock(),
@@ -229,7 +235,7 @@ async def test_execute_tool_bounds_and_deduplicates_failed_internal_tool_calls()
     )
     server.session_manager.session_resource_operation = MagicMock(return_value=_SessionResourceOperation())
     server.session_manager.update_session = MagicMock()
-    server.activity_publisher.publish_nowait = MagicMock()
+    server.activity_publisher = MagicMock()
 
     async with Client(server.mcp) as client:
         result = await client.call_tool(tool_name, {"code": "run_tools()"})
@@ -258,6 +264,8 @@ async def test_execute_tool_does_not_deduplicate_distinct_private_errors():
     tool_name = server.get_tool_name()
     session = SimpleNamespace(
         session_id="test-session",
+        user_identity="dev-user@dev-tenant",
+        lifecycle_generation=1,
         metadata={},
         extensions={},
         data_manager=MagicMock(),
@@ -276,7 +284,7 @@ async def test_execute_tool_does_not_deduplicate_distinct_private_errors():
     )
     server.session_manager.session_resource_operation = MagicMock(return_value=_SessionResourceOperation())
     server.session_manager.update_session = MagicMock()
-    server.activity_publisher.publish_nowait = MagicMock()
+    server.activity_publisher = MagicMock()
 
     async with Client(server.mcp) as client:
         result = await client.call_tool(tool_name, {"code": "run_tools()"})

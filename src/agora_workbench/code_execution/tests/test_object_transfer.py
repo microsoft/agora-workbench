@@ -691,7 +691,7 @@ def test_streaming_receive_endpoint_uses_versioned_incremental_path(tmp_path, mo
     assert response.status_code == 200
     assert response.json()["size_bytes"] == len(data)
     server.session_manager.execute_code_for_session.assert_awaited_once()
-    activity = server.activity_publisher.publish_nowait.call_args.args[0]
+    activity = server.activity_publisher.bind_session.return_value.call_args.args[0]
     assert activity["source_server"] == "source"
     assert activity["transfer_id"] == "transfer-1"
 
@@ -1064,7 +1064,10 @@ async def test_v2_publisher_round_trips_through_receive_endpoint(
         server.session_manager.list_sessions.assert_not_called()
     else:
         server.session_manager.list_sessions.assert_called_once()
-    activity = server.activity_publisher.publish_nowait.call_args.args[0]
+    server.activity_publisher.bind_session.assert_called_once_with(server.session_manager.get_session.return_value)
+    publish_activity = server.activity_publisher.bind_session.return_value
+    publish_activity.assert_called_once()
+    activity = publish_activity.call_args.args[0]
     assert activity["source_server"] == "source"
     assert activity["transfer_id"] == "roundtrip-1"
 
