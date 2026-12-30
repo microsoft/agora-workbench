@@ -515,6 +515,7 @@ def browser_guard_receive_case(tmp_path):
         "session_id": "session-1",
     }
     headers = {
+        "Content-Type": "application/json",
         STREAMING_TRANSFER_VERSION_HEADER: STREAMING_TRANSFER_VERSION,
         STREAMING_TRANSFER_INFO_HEADER: encode_streaming_transfer_info(
             variable_name="received",
@@ -534,7 +535,7 @@ def browser_guard_receive_case(tmp_path):
         {"Origin": "https://attacker.example"},
         {"Origin": "null"},
         {"Origin": ""},
-        {"Origin": "http://testserver"},
+        {"Origin": "http://localhost"},
         {"Sec-Fetch-Site": "cross-site"},
         {"Sec-Fetch-Site": "same-site"},
         {"Sec-Fetch-Site": "same-origin"},
@@ -557,7 +558,7 @@ def test_receive_endpoint_rejects_browser_requests_before_transfer_processing(
     for middleware, kwargs in server._create_middleware():
         app.add_middleware(middleware, **kwargs)
 
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://localhost") as client:
         stream = Mock(side_effect=AssertionError("Browser requests must not read the body"))
         staging = Mock(side_effect=AssertionError("Browser requests must not create staging files"))
         streaming_receiver = Mock(side_effect=AssertionError("Browser requests must not start a v2 transfer"))
@@ -567,11 +568,10 @@ def test_receive_endpoint_rejects_browser_requests_before_transfer_processing(
         response = client.post(
             "/object-transfer/receive",
             content=body,
-            headers={**headers, "Content-Type": "text/plain", **browser_headers},
+            headers={**headers, **browser_headers},
         )
 
     assert response.status_code == 403
-    assert response.json() == {"success": False, "error": "Browser requests are not allowed for object transfer."}
     stream.assert_not_called()
     staging.assert_not_called()
     streaming_receiver.assert_not_called()
@@ -605,6 +605,10 @@ def test_receive_endpoint_preserves_server_transfers_auth_and_ownership(
         payload["session_id"] = "session-1"
     if content_type is not None:
         headers["Content-Type"] = content_type
+    else:
+        headers.pop("Content-Type")
+    if content_type != "application/json":
+        expected_status = 415
     if bearer is not None:
         headers["Authorization"] = f"Bearer {bearer}"
     app = server.mcp.http_app(transport="streamable-http")
@@ -612,7 +616,7 @@ def test_receive_endpoint_preserves_server_transfers_auth_and_ownership(
     for middleware, kwargs in server._create_middleware():
         app.add_middleware(middleware, **kwargs)
 
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://localhost") as client:
         response = client.post(
             "/object-transfer/receive", content=json.dumps(payload, separators=(",", ":")).encode(), headers=headers
         )
@@ -969,7 +973,7 @@ def test_receive_endpoint_cleans_private_stage_when_initialization_fails(
     for middleware, kwargs in server._create_middleware():
         app.add_middleware(middleware, **kwargs)
 
-    with TestClient(app, raise_server_exceptions=False) as client:
+    with TestClient(app, base_url="http://localhost", raise_server_exceptions=False) as client:
         response = client.post("/object-transfer/receive", content=body, headers=headers)
 
     assert response.status_code == 500

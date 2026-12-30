@@ -31,7 +31,13 @@ pytestmark = pytest.mark.unit
 def http_server(tmp_path, monkeypatch):
     monkeypatch.delenv("AGORA_ALLOWED_HOSTS", raising=False)
     server = CodeExecutionServer(
-        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
+        server_config=ServerConfig(
+            name="test",
+            type="uv",
+            description="Test",
+            dependency_file="# Test",
+            allow_unauthenticated_object_transfer=True,
+        ),
         auth_config=create_noop_auth_config(),
         working_dir=tmp_path,
     )
@@ -291,7 +297,7 @@ async def test_http_app_without_host_allowlist_api_remains_supported(http_server
 def test_cross_origin_requests_are_rejected_before_body_parsing(http_server, monkeypatch, path, headers):
     server, app = http_server
     parse_body = AsyncMock(side_effect=AssertionError("Rejected requests must not parse the body"))
-    monkeypatch.setattr("agora_workbench.code_execution.object_transfer.receive_legacy_streaming_transfer", parse_body)
+    monkeypatch.setattr("agora_workbench.code_execution.object_transfer.receive_streaming_transfer", parse_body)
 
     response = TestClient(app, base_url="http://localhost").post(
         path, content=b"{}", headers={"Content-Type": "application/json", **headers}
@@ -397,33 +403,33 @@ def test_non_json_posts_are_rejected_even_without_browser_headers(http_server, p
     server.session_manager.execute_code_for_session.assert_not_awaited()
 
 
-@pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize(
-    "browser_headers",
+    ("browser_headers", "expected_status"),
     [
-        {},
-        {"Origin": "http://localhost", "Referer": "http://localhost/tools", "Sec-Fetch-Site": "same-origin"},
-        {"Origin": "http://localhost:80"},
-        {"Referer": "http://localhost/tools", "Sec-Fetch-Site": "none"},
+        ({}, 200),
+        ({"Origin": "http://localhost", "Referer": "http://localhost/tools", "Sec-Fetch-Site": "same-origin"}, 403),
+        ({"Origin": "http://localhost:80"}, 403),
+        ({"Referer": "http://localhost/tools", "Sec-Fetch-Site": "none"}, 403),
     ],
 )
-def test_trusted_json_object_transfer_preserves_no_header_clients(http_server, streaming, browser_headers):
+def test_object_transfer_keeps_native_clients_and_rejects_browser_headers(
+    http_server, browser_headers, expected_status
+):
     server, app = http_server
     data = dill.dumps({"value": 1})
     headers = {"Content-Type": "application/json; charset=utf-8", **browser_headers}
-    if streaming:
-        headers.update(
-            {
-                STREAMING_TRANSFER_VERSION_HEADER: STREAMING_TRANSFER_VERSION,
-                STREAMING_TRANSFER_INFO_HEADER: encode_streaming_transfer_info(
-                    variable_name="received",
-                    session_id="session-1",
-                    metadata={},
-                    size_bytes=len(data),
-                    checksum_sha256=hashlib.sha256(data).hexdigest(),
-                ),
-            }
-        )
+    headers.update(
+        {
+            STREAMING_TRANSFER_VERSION_HEADER: STREAMING_TRANSFER_VERSION,
+            STREAMING_TRANSFER_INFO_HEADER: encode_streaming_transfer_info(
+                variable_name="received",
+                session_id="session-1",
+                metadata={},
+                size_bytes=len(data),
+                checksum_sha256=hashlib.sha256(data).hexdigest(),
+            ),
+        }
+    )
 
     response = TestClient(app, base_url="http://localhost").post(
         "/object-transfer/receive",
@@ -436,9 +442,12 @@ def test_trusted_json_object_transfer_preserves_no_header_clients(http_server, s
         headers=headers,
     )
 
-    assert response.status_code == 200, response.text
-    assert response.json()["session_id"] == "session-1"
-    server.session_manager.execute_code_for_session.assert_awaited_once()
+    assert response.status_code == expected_status, response.text
+    if expected_status == 200:
+        assert response.json()["session_id"] == "session-1"
+        server.session_manager.execute_code_for_session.assert_awaited_once()
+    else:
+        server.session_manager.execute_code_for_session.assert_not_awaited()
 
 
 @pytest.mark.parametrize("method", ["GET", "POST", "DELETE"])
