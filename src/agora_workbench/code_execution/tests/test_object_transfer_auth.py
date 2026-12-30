@@ -5,6 +5,7 @@ import hashlib
 import json
 import tempfile
 import time
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -75,8 +76,9 @@ def _server(tmp_path, auth_config, *, allow_unauthenticated=False):
         working_dir=tmp_path,
     )
     server.session_manager.get_session = Mock(
-        return_value=SimpleNamespace(session_id="target-session", user_identity="owner@tenant")
+        return_value=SimpleNamespace(session_id="target-session", user_identity="owner@tenant", lifecycle_generation=1)
     )
+    server.session_manager.session_resource_operation = Mock(return_value=nullcontext())
     server.session_manager.execute_code_for_session = AsyncMock(return_value=("", "", True, [], []))
     return server
 
