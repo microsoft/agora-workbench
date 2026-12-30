@@ -434,9 +434,11 @@ initialized before submitted cells, rather than a mutable `re.compile` alias.
 Both the legacy Python 3.6–3.10 module layout and the Python 3.11+ package layout
 use private compiler/parser state; the server's Python version does not need to
 match the configured kernel's version.
-Compatibility CI provisions actual Python 3.7 and 3.10 kernels, covering both
-legacy code-object reconstruction paths, and requires their startup and
-cross-cell dispatch checks to execute without skipping.
+Compatibility CI provisions actual Python 3.6, 3.7 and 3.10 kernels, covering
+the documented minimum and both legacy code-object reconstruction paths. The
+Python 3.6 job uses an isolated, pinned Ubuntu 20.04 userland with compatible
+kernel dependencies; the server still runs on Python 3.11 or newer. Startup and
+cross-cell dispatch checks must execute without skipping.
 This does not harden arbitrary Python introspection or kernel internals into a
 security boundary. Regex evaluation remains subject to normal execution limits.
 

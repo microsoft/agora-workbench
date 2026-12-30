@@ -27,7 +27,8 @@ changes that require action from existing users. Each entry there states who is 
   Configured-interpreter metadata is prepared without blocking validation,
   concurrent initialization waits for metadata and assets to finish and can
   retry interrupted attempts, and startup failures retain their diagnostic details.
-  Attribute updates invalidate shared receiver aliases conservatively
+  Attribute updates invalidate shared receiver aliases conservatively, and
+  compatibility checks exercise the documented minimum kernel
   ([#442](https://github.com/microsoft/agora-workbench/pull/442)).
 
 ## [0.4.5] - 2026-11-10
