@@ -710,11 +710,15 @@ class LocalFileFetcher(AssetFetcher):
         return self._resolve_and_check_with_policy(qualified_name, allow_reserved=True)
 
     def _resolve_and_check_with_policy(self, qualified_name: str, *, allow_reserved: bool) -> Path:
-        """Resolve the path and validate against allowed roots."""
-        path = self._parse_local_path(qualified_name).resolve()
-
+        """Authorize the path and require an existing source for fetching."""
+        path = self._resolve_and_authorize(qualified_name, allow_reserved=allow_reserved)
         if not path.exists():
             raise FileNotFoundError(f"Local file not found: {path}")
+        return path
+
+    def _resolve_and_authorize(self, qualified_name: str, *, allow_reserved: bool = False) -> Path:
+        """Apply path policy without requiring a source on cache hits."""
+        path = self._parse_local_path(qualified_name).resolve()
         reserved_path = next(
             (
                 "/".join(path.parts[index:])
