@@ -10,7 +10,7 @@ import pytest_asyncio
 
 from .. import CodeExecutionServer, ServerConfig
 from .. import batch_exports
-from ..auth import create_noop_auth_config
+from ..auth import create_entra_auth_config
 from ..code_execution_models import CodeExecutionResult
 from ..sessions import (
     MaxSessionsReachedError,
@@ -33,7 +33,7 @@ async def export_server(tmp_path, monkeypatch, request):
             build_dir=tmp_path / "build",
             **getattr(request, "param", {"allow_unsafe_batch_exports": True}),
         ),
-        auth_config=create_noop_auth_config(),
+        auth_config=create_entra_auth_config(client_id="test-client-id", tenant_id="test-tenant"),
         working_dir=tmp_path,
     )
     namespaces = {}

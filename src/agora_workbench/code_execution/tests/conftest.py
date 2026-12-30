@@ -267,7 +267,7 @@ async def test_server(
     server = CodeExecutionServer(
         server_config=config,
         session_manager=session_manager,
-        auth_config=create_noop_auth_config(),
+        auth_config=create_noop_auth_config(default_user_id="test-user-oid", default_tenant_id="test-tenant-id"),
         working_dir=session_work_dir,
     )
 
