@@ -7,6 +7,7 @@ on:
       - "docs/**"
       - ".github/workflows/docs.yml"
       - "mkdocs.yml"
+      - "overrides/**"
       - "src/**"
       - "pyproject.toml"
       - "uv.lock"
