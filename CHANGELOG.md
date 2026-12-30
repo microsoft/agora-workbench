@@ -10,15 +10,6 @@ changes that require action from existing users. Each entry there states who is 
 
 ## [Unreleased]
 
-### Breaking
-
-- Submitted code now requires explicit receiver-result proofs for screened
-  operations and uses the pre-loaded `agora_regex_compile(pattern, flags=0)`
-  helper instead of `re.compile`. Migrate opaque domain operations to trusted
-  tools or explicit server policies; see the
-  [migration guide](docs/guide/server-options.md#submitted-code-screening-and-regex-migration)
-  ([#442](https://github.com/microsoft/agora-workbench/pull/442)).
-
 ### Fixed
 
 - Code validation now applies filesystem and process-call policies more consistently
@@ -29,8 +20,66 @@ changes that require action from existing users. Each entry there states who is 
   retry interrupted attempts, and startup failures retain their diagnostic details.
   Attribute updates invalidate shared receiver aliases conservatively, and
   compatibility checks exercise the documented minimum kernel. Migration
-  guidance explains conservative provenance and unavailable-metadata handling
+  guidance explains conservative provenance, data-derived receiver proofs,
+  and unavailable-metadata handling
   ([#442](https://github.com/microsoft/agora-workbench/pull/442)).
+- Submitted Python is validated against the target interpreter before execution,
+  with consistent syntax diagnostics across foreground, background, and parallel
+  execution modes
+  ([#441](https://github.com/microsoft/agora-workbench/pull/441)).
+- Code validation now handles supported Python workflows more consistently,
+  with bounded provenance tracking and clearer execution trust documentation
+  ([#440](https://github.com/microsoft/agora-workbench/pull/440)).
+- Object-transfer request handling consistently enforces server-to-server use
+  while preserving supported transfer clients
+  ([#445](https://github.com/microsoft/agora-workbench/pull/445)).
+- Development-mode HTTP validation checks browser origins and hosts while
+  preserving native-client workflows and configured trusted-host behavior
+  ([#447](https://github.com/microsoft/agora-workbench/pull/447)).
+
+### Changed
+
+- Documentation deployment validates inputs before building and verifies
+  versioned build and publication behavior
+  ([#457](https://github.com/microsoft/agora-workbench/pull/457)).
+- No-op authentication consistently uses the configured fixed development
+  identity, with single-user semantics for local object transfers
+  ([#449](https://github.com/microsoft/agora-workbench/pull/449)).
+- Documentation deployment separates preparation from publication, including
+  reusable-workflow handoffs, while preserving version history, aliases, and
+  default-page behavior
+  ([#444](https://github.com/microsoft/agora-workbench/pull/444)).
+
+### Breaking
+
+- Submitted code now requires explicit receiver-result proofs for screened
+  operations and uses the pre-loaded `agora_regex_compile(pattern, flags=0)`
+  helper instead of `re.compile`. Migrate opaque domain operations to trusted
+  tools or explicit server policies; see the
+  [migration guide](docs/guide/server-options.md#submitted-code-screening-and-regex-migration)
+  ([#442](https://github.com/microsoft/agora-workbench/pull/442)).
+- Authenticated-proxy Activity UI deployments must explicitly set
+  `ACTIVITY_UI_TRUST_PROXY_IDENTITY=true` to use proxy-provided identities
+  ([#437](https://github.com/microsoft/agora-workbench/pull/437)).
+- Batch Python-object export and collection now require explicit server opt-in;
+  data-only batch summaries remain available
+  ([#438](https://github.com/microsoft/agora-workbench/pull/438)).
+- Development-mode deployments must explicitly enable object receipt;
+  authenticated, owner-only object transfers remain supported
+  ([#439](https://github.com/microsoft/agora-workbench/pull/439)).
+- Server-to-server object transfers now require protocol v2; unversioned v1
+  requests are no longer accepted. Upgrade older sending servers before
+  receivers, and migrate custom senders to the current `ServerPublisher`, which
+  already supplies the required headers and streaming body. Current peer
+  configurations do not require changes. This change belongs in the next minor
+  release, not a backward-compatible patch release
+  ([#450](https://github.com/microsoft/agora-workbench/pull/450)).
+- Browser clients of code-execution and connector servers must explicitly set
+  `AuthConfig.allowed_origins` before using protected endpoints. Existing
+  development-mode and server-to-server restrictions remain in effect.
+  Custom object-transfer senders must supply `Content-Type: application/json`
+  alongside v2 headers; current built-in senders already do so
+  ([#448](https://github.com/microsoft/agora-workbench/pull/448)).
 
 ## [0.4.5] - 2026-11-10
 

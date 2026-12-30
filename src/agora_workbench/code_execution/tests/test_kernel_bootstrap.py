@@ -11,9 +11,12 @@ These tests pin the generation-keyed scheme that makes every teardown path
 correct without the teardown path having to know about the bootstrap state.
 """
 
+import __future__
 import ast
+import asyncio
 import os
 import sys
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -24,6 +27,7 @@ from ..sessions.manager import (
     KERNEL_BOOTSTRAP_TOOL_PROXIES,
     SessionManager,
 )
+from ..sessions import manager as manager_module
 from ..tool_registry import ToolDefinition, ToolParameter, ToolRegistry
 from ..sessions.regex import REGEX_BOOTSTRAP, install_regex_helper
 
@@ -74,7 +78,16 @@ class TestTrustedRegex:
             )
             assert success, stderr
             assert stdout.strip() == version
+            initial_flags = await manager.get_compiler_flags_for_session(session_id)
+            assert isinstance(initial_flags, int)
+            _, stderr, success, _, _ = await manager.execute_code_for_session(
+                session_id, "from __future__ import barry_as_FLUFL", timeout=30
+            )
+            assert success, stderr
+            flags = await manager.get_compiler_flags_for_session(session_id)
+            assert flags & __future__.barry_as_FLUFL.compiler_flag
             source = (
+                "assert 1 <> 2\n"
                 "import re, _sre\n"
                 "original_compile, original_native = re.compile, _sre.compile\n"
                 "def changed(original):\n"
@@ -246,6 +259,73 @@ def manager(tmp_path, monkeypatch) -> SessionManager:
 # ---------------------------------------------------------------------------
 # Generation bookkeeping
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestCompilerFlags:
+    @pytest.fixture
+    async def compiler_kernel(self, manager):
+        session_id = manager.create_session(data={}, user_identity="test", user_token="test", token_claims={})
+        idle = {
+            "msg_type": "status",
+            "parent_header": {"msg_id": "compiler-state"},
+            "content": {"execution_state": "idle"},
+        }
+        reply = {
+            "msg_type": "execute_reply",
+            "parent_header": {"msg_id": "compiler-state"},
+            "content": {
+                "status": "ok",
+                "user_expressions": {"compiler_flags": {"status": "ok", "data": {"text/plain": "0"}}},
+            },
+        }
+        km = SimpleNamespace(is_alive=AsyncMock(return_value=True))
+        kc = SimpleNamespace(
+            execute=MagicMock(return_value="compiler-state"),
+            get_iopub_msg=AsyncMock(return_value=idle),
+            get_shell_msg=AsyncMock(return_value=reply),
+        )
+        manager._kernels[session_id] = (km, kc)
+        try:
+            yield session_id, km, kc
+        finally:
+            manager._kernels.pop(session_id, None)
+            await manager.aclose_session(session_id)
+
+    @pytest.mark.parametrize("text", ["-1", "9" * 11, "unavailable"])
+    async def test_invalid_state_rejected(self, manager, compiler_kernel, text):
+        session_id, _, kc = compiler_kernel
+        kc.get_shell_msg.return_value["content"]["user_expressions"]["compiler_flags"]["data"]["text/plain"] = text
+
+        with pytest.raises(ValueError, match="compiler state"):
+            await manager.get_compiler_flags_for_session(session_id)
+
+    async def test_state_query_timeout(self, manager, compiler_kernel, monkeypatch):
+        session_id, _, kc = compiler_kernel
+
+        async def unresponsive_kernel(**kwargs):
+            await asyncio.Event().wait()
+
+        kc.get_iopub_msg.side_effect = unresponsive_kernel
+        monkeypatch.setattr(manager_module, "_EXECUTE_REPLY_TIMEOUT_S", 0.01)
+
+        with pytest.raises(ValueError, match="compiler state"):
+            await asyncio.wait_for(manager.get_compiler_flags_for_session(session_id), timeout=1)
+
+    async def test_busy_kernel_not_queried(self, manager, compiler_kernel, monkeypatch):
+        session_id, _, kc = compiler_kernel
+        monkeypatch.setattr(manager, "_get_running_job_for_session", lambda _: "running-job")
+
+        with pytest.raises(ValueError, match="Session busy"):
+            await manager.get_compiler_flags_for_session(session_id)
+        kc.execute.assert_not_called()
+
+    async def test_dead_kernel_not_queried(self, manager, compiler_kernel):
+        session_id, km, kc = compiler_kernel
+        km.is_alive.return_value = False
+
+        assert await manager.get_compiler_flags_for_session(session_id) == 0
+        kc.execute.assert_not_called()
 
 
 @pytest.mark.unit

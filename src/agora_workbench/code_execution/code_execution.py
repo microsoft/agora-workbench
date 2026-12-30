@@ -2,6 +2,7 @@
 
 import ast
 import asyncio
+import io
 import json
 import logging
 import os
@@ -9,8 +10,9 @@ import subprocess
 import sys
 from bisect import bisect_left
 from collections import deque
+from contextvars import ContextVar
 from functools import lru_cache
-from typing import Any, Awaitable, Callable, Optional, TYPE_CHECKING
+from typing import Any, Awaitable, Callable, Iterable, Optional, TYPE_CHECKING
 
 from fastapi import HTTPException
 from fastmcp import Context
@@ -23,9 +25,11 @@ from .code_extraction import (
     build_asset_preamble,
     extract_references,
     generate_safe_varname,
+    insert_asset_preamble,
     replace_literals_in_source,
 )
-from .sessions import get_current_user_identity, set_current_session
+from .sessions import get_current_session_id, get_current_user_identity, set_current_session
+from .syntax_validation import parse_code
 
 if TYPE_CHECKING:
     from . import CodeExecutionServer
@@ -33,6 +37,7 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 
 _MAX_AGENT_FAILED_TOOL_CALLS = 8
+_VALIDATION_FUTURE_FLAGS: ContextVar[int] = ContextVar("validation_future_flags", default=0)
 
 
 # Include platform-specific APIs even when they are unavailable on the host.
@@ -163,7 +168,7 @@ print(json.dumps(exports))
         ):
             return {module: set(names) for module, names in exports.items()}
     except (OSError, ValueError, subprocess.TimeoutExpired):
-        pass
+        LOGGER.debug("Unable to read kernel wildcard exports; using conservative screening", exc_info=True)
     return None
 
 
@@ -195,16 +200,65 @@ _FS_DATA_SOURCES = {
     )
 }
 
+_DATA_SOURCES = _FS_DATA_SOURCES | {
+    f"{module}.{member}"
+    for module in set(_FS_MODULE_FAMILIES.values()) | {"builtins", "IPython"}
+    for member in ("__name__", "__package__", "__doc__", "__file__", "__cached__")
+}
+
+_BUILTIN_DATA_TYPES = {
+    f"builtins.{name}"
+    for name in (
+        "bool",
+        "bytearray",
+        "bytes",
+        "complex",
+        "dict",
+        "float",
+        "frozenset",
+        "int",
+        "list",
+        "memoryview",
+        "range",
+        "set",
+        "slice",
+        "str",
+        "tuple",
+    )
+}
+
+_MAX_NAMESPACE_CONTAINER_DEPTH = 8
+_MAX_PROVENANCE_SOURCES = 32
+_MAPPING_ACCESSORS = {
+    "get": ".__lookup__",
+    "__getitem__": ".__lookup__",
+    "keys": ".__keys__",
+    "values": ".__values__",
+    "items": ".__items__",
+}
+_CONTAINER_TAGS = ("[]", "{}", ".__key__", "[0]", "[1]")
+_COMPLEX_SOURCE_SUFFIXES = (".__dict__", *_CONTAINER_TAGS, *_MAPPING_ACCESSORS.values())
+_KERNEL_CONTROL_WILDCARDS = {"builtins.*", "IPython.*", "IPython.core.getipython.*"}
+_IPYTHON_SUBMODULES = {"IPython.core", "IPython.core.getipython", "IPython.core.display", "IPython.display"}
+
 # block calls and modules that can be used to directly circumvent the other blocks
+_BLOCKED_KERNEL_ACCESSORS: set[str] = {"get_ipython"}
+
 _BLOCKED_DANGEROUS_CALLS: set[str] = {
     "__import__",
     "eval",
     "exec",
     "compile",
     "getattr",
-}
+} | _BLOCKED_KERNEL_ACCESSORS
 
 _BLOCKED_MODULES: set[str] = {
+    "importlib",
+    "_frozen_importlib",
+    "_frozen_importlib_external",
+    "_imp",
+    "ctypes",
+    "_ctypes",
     "subprocess",
     "shutil",
     "ftplib",
@@ -217,6 +271,9 @@ _BLOCKED_MODULES: set[str] = {
 # Allowed absolute-path prefixes.  Paths outside these are rejected.
 # /tmp covers the data-lake temp directories
 _ALLOWED_PATH_PREFIXES: tuple[str, ...] = ("/tmp",)
+
+_VALIDATION_DEPTH_ERROR = "Code is too deeply nested to validate. Simplify the expression and try again."
+_VALIDATION_MEMORY_ERROR = "Code exceeds the validation memory budget. Simplify the code and try again."
 
 
 def _saved_files_for_event(server: "CodeExecutionServer", session_id: str, artifacts: list[dict]) -> list[dict]:
@@ -332,21 +389,76 @@ def _absolute_path_error(val: str, allowed_prefixes: "tuple[str, ...]") -> str:
     )
 
 
+async def _run_validation(server: "CodeExecutionServer", validate: Callable, *args):
+    """Snapshot kernel grammar without changing synchronous subclass hooks."""
+    session_id = get_current_session_id()
+    flags = 0
+    if session_id is not None:
+        try:
+            flags = await server.session_manager.get_compiler_flags_for_session(session_id)
+        except ValueError:
+            raise
+        except Exception as exc:
+            LOGGER.warning("Unable to read kernel compiler state", exc_info=True)
+            raise ValueError("Unable to read the execution kernel's compiler state.") from exc
+    token = _VALIDATION_FUTURE_FLAGS.set(flags)
+    try:
+        return await asyncio.to_thread(validate, *args)
+    finally:
+        _VALIDATION_FUTURE_FLAGS.reset(token)
+
+
+async def validate_code_async(server: "CodeExecutionServer", code: str) -> tuple[bool, Optional[str]]:
+    try:
+        return await _run_validation(server, server.validate_code, code)
+    except ValueError as exc:
+        return False, str(exc)
+
+
+def _parse_code_for_validation(server: "CodeExecutionServer", code: str) -> ast.Module:
+    if not code or not code.strip():
+        raise ValueError("Code cannot be empty")
+    try:
+        return parse_code(code, server._python_executable, _VALIDATION_FUTURE_FLAGS.get())
+    except SyntaxError as exc:
+        raise ValueError(
+            f"Code must be valid Python. SyntaxError: {exc}. IPython magics and shell escapes are not supported."
+        ) from exc
+    except RecursionError as exc:
+        raise ValueError(_VALIDATION_DEPTH_ERROR) from exc
+    except MemoryError as exc:
+        raise ValueError(_VALIDATION_MEMORY_ERROR) from exc
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        LOGGER.warning("Code validation failed with the execution interpreter", exc_info=True)
+        raise ValueError(
+            "Unable to validate code with the execution interpreter. Contact the server operator."
+        ) from exc
+
+
 def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optional[str]]:
     """
     Validate code before execution.
 
+        This is best-effort screening of authorized agent-written Python,
+        not a security sandbox for hostile code. Runtime filesystem access
+        is governed by the kernel's OS permissions, not these source checks.
+
+        Only Python that compiles with the configured execution interpreter
+        is accepted. IPython magics and shell escapes are not supported.
+
         This implementation performs three layers of screening:
 
         1. **Blocked modules** – imports of modules listed in
-           ``_BLOCKED_MODULES`` (e.g. ``subprocess``, ``shutil``) are
-           rejected outright.
+           ``_BLOCKED_MODULES`` (including dynamic import and native-code
+           loaders) and calls through known aliases are rejected outright.
         2. **Blocked function calls** – calls to filesystem-exploration,
            destructive, or process-launch functions listed in ``_BLOCKED_FS_CALLS``
            (e.g. ``os.listdir``, ``Path.iterdir``) are rejected.
            Unresolved bare filesystem names remain blocked unless a
            same-cell local helper is established in the relevant scope.
            Helpers defined in earlier cells cannot establish that exception.
+           Namespace dictionary lookups retain callable provenance.
+           Kernel control accessors cannot be passed as callable references.
         3. **Path restriction** – string literals that look like absolute
            paths (starting with ``/``) are checked against
            ``_ALLOWED_PATH_PREFIXES``.  References to paths outside
@@ -359,20 +471,25 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
             ``(True, None)`` when the code is acceptable, or
             ``(False, error_message)`` describing the violation.
     """
-    if not code or not code.strip():
-        return False, "Code cannot be empty"
+    try:
+        return _validate_code(server, code)
+    except RecursionError:
+        return False, _VALIDATION_DEPTH_ERROR
+    except MemoryError:
+        return False, _VALIDATION_MEMORY_ERROR
 
+
+def _validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optional[str]]:
     # --- AST-based analysis ---
     try:
-        tree = ast.parse(code)
-    except SyntaxError:
-        # Let the kernel report the syntax error with a proper traceback;
-        # do not block execution here.
-        return True, None
+        tree = _parse_code_for_validation(server, code)
+    except ValueError as exc:
+        return False, str(exc)
 
     blocked_calls = server._BLOCKED_FS_CALLS
     blocked_dangerous_calls = getattr(server, "_BLOCKED_DANGEROUS_CALLS", set())
     screened_calls = blocked_calls | blocked_dangerous_calls
+    blocked_kernel_accessors = _BLOCKED_KERNEL_ACCESSORS & blocked_dangerous_calls
     blocked_modules = server._BLOCKED_MODULES
     allowed_prefixes = server._ALLOWED_PATH_PREFIXES
     wildcard_exports = _kernel_wildcard_exports(server)
@@ -388,7 +505,8 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
             isinstance(node, ast.ImportFrom)
             and node.level == 0
             and node.module
-            and node.module.split(".")[0] in {*_FS_MODULE_FAMILIES, "re"}
+            and node.module.split(".")[0]
+            in (_FS_MODULE_FAMILIES.keys() | blocked_modules | {"re", "builtins", "IPython"})
         ):
             for alias in node.names:
                 if alias.name == "*":
@@ -399,7 +517,7 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
                     module_aliases.setdefault(alias.asname or alias.name, set()).add(canonical)
 
     # Lightweight taint pass: trace variables back to dangerous sources
-    tainted_vars = _build_taint_set(tree, module_aliases, screened_calls, blocked_dangerous_calls)
+    tainted_vars = _build_taint_set(tree, module_aliases, screened_calls, blocked_dangerous_calls, blocked_modules)
     call_targets = {node: _call_target_leaves(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
     regex_helper_targets = {
         id(target)
@@ -410,6 +528,11 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
     local_helper_targets = _local_helper_target_ids(tree, call_targets, wildcard_exports)
     receiver_source_cache: dict[ast.AST, set[str]] = {}
     safe_receiver_types = _safe_receiver_types(tree, wildcard_exports)
+
+    def resolve_sources(node: ast.AST) -> set[str]:
+        return _resolve_receiver_sources(
+            node, tainted_vars, receiver_source_cache, screened_calls, blocked_dangerous_calls
+        )
 
     # Pre-collect "/" constant node IDs that are safely used as string-method
     # separators (e.g. s.split("/", 1) or "/".join(parts)).  These are not
@@ -448,6 +571,7 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
                 if isinstance(n.func.value, ast.Constant) and n.func.value.value == "/":
                     safe_slash_ids.add(id(n.func.value))
 
+    static_strings: _StaticStringCache = {}
     for node in ast.walk(tree):
         if (
             isinstance(node, ast.Name)
@@ -471,6 +595,15 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
             and node.value.id == "agora_regex_compile"
         ):
             return False, "agora_regex_compile is a callable-only reserved helper."
+        if blocked_kernel_accessors and _references_kernel_control(
+            node, tainted_vars, blocked_kernel_accessors, resolve_sources
+        ):
+            return False, agent_guidance.redirect(
+                "Access to kernel control helpers and their namespaces is not allowed in submitted code. "
+                "Use ordinary Python and the approved tools instead.",
+                intents=[agent_guidance.DISCOVER_DATA, agent_guidance.LOAD_ASSET, agent_guidance.SAVE_OUTPUT],
+            )
+
         # --- 1. Blocked imports ---
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -509,6 +642,20 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
         elif isinstance(node, ast.Call):
             for target in call_targets[node]:
                 local_helper = id(target) in local_helper_targets
+                if not local_helper and any(
+                    source == module or source.startswith(module + ".")
+                    for source in resolve_sources(target)
+                    for module in blocked_modules
+                ):
+                    return False, agent_guidance.redirect(
+                        "Calls through blocked modules are not allowed in the code execution environment. "
+                        "Dynamic import and native-code loaders cannot bypass the execution policy.",
+                        intents=[
+                            agent_guidance.DISCOVER_DATA,
+                            agent_guidance.LOAD_ASSET,
+                            agent_guidance.SAVE_OUTPUT,
+                        ],
+                    )
                 func_names = (
                     {target.id}
                     if local_helper and isinstance(target, ast.Name)
@@ -578,7 +725,7 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
             # controls presentation; it is not a standalone path expression.
             if id(node) in fstring_format_spec_ids:
                 continue
-            for candidate in _extract_dynamic_path_candidates(node, module_aliases):
+            for candidate in _extract_dynamic_path_candidates(node, module_aliases, static_strings):
                 val = candidate.strip()
                 if _contains_parent_traversal(val):
                     return False, agent_guidance.redirect(
@@ -593,6 +740,48 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
     return True, None
 
 
+def _references_kernel_control(
+    node: ast.AST,
+    tainted_vars: dict[str, set[str]],
+    accessors: set[str],
+    resolve_sources: Callable[[ast.AST], set[str]],
+) -> bool:
+    """Reject callable references and namespaces exposing the kernel control accessor."""
+    names: set[str] = set()
+    sources: set[str] = set()
+    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+        names.add(node.id)
+        sources = tainted_vars.get(node.id, set())
+    elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
+        names.add(node.attr)
+        if node.attr == "__dict__":
+            sources = resolve_sources(node)
+    elif isinstance(node, ast.alias):
+        names.add(node.name.rsplit(".", 1)[-1])
+        sources = tainted_vars.get(node.asname or node.name.split(".")[0], set())
+    elif isinstance(node, (ast.Call, ast.Subscript)):
+        sources = resolve_sources(node)
+    return bool(names & accessors) or any(_is_kernel_control_source(source, accessors) for source in sources)
+
+
+def _is_kernel_control_source(source: str, accessors: set[str]) -> bool:
+    """Retain reference restrictions when a restricted source is held in a container."""
+    while marker := next((tag for tag in _CONTAINER_TAGS if source.endswith(tag)), None):
+        source = source[: -len(marker)]
+    return (
+        source.rsplit(".", 1)[-1] in accessors
+        or source in {"builtins.__dict__", "IPython.__dict__"}
+        or source in _KERNEL_CONTROL_WILDCARDS
+    )
+
+
+def _unwrap_callable(func: ast.expr) -> ast.expr:
+    """Treat explicit callable wrappers like the underlying call target."""
+    while isinstance(func, ast.Attribute) and func.attr == "__call__":
+        func = func.value
+    return func
+
+
 def _resolve_call_names(
     func: ast.expr,
     tainted_vars: dict[str, set[str]],
@@ -600,7 +789,8 @@ def _resolve_call_names(
     screened_calls: set[str],
     dangerous_calls: set[str],
 ) -> set[str]:
-    """Collect callable names; apply exemptions separately for each target."""
+    """Resolve callable provenance; apply receiver exemptions separately for each target."""
+    func = _unwrap_callable(func)
     if isinstance(func, ast.Attribute):
         return {func.attr}
     sources = (
@@ -608,9 +798,21 @@ def _resolve_call_names(
         if isinstance(func, ast.Name)
         else _resolve_receiver_sources(func, tainted_vars, receiver_source_cache, screened_calls, dangerous_calls)
     )
-    if sources:
-        return {source.rsplit(".", 1)[-1] for source in sources}
-    return {func.id} if isinstance(func, ast.Name) else set()
+    if not sources:
+        return {func.id} if isinstance(func, ast.Name) else set()
+    names = set()
+    for source in sources:
+        family = source.split(".")[0]
+        name = source.rsplit(".", 1)[-1]
+        if name == "*":
+            names.update(_BLOCKED_FS_CALLS_BY_FAMILY.get(family, set()))
+            if family == "builtins":
+                names.update(dangerous_calls)
+            elif family == "IPython":
+                names.update(_BLOCKED_KERNEL_ACCESSORS & dangerous_calls)
+        else:
+            names.add(name)
+    return names
 
 
 def _call_target_leaves(func: ast.expr) -> list[ast.expr]:
@@ -618,7 +820,7 @@ def _call_target_leaves(func: ast.expr) -> list[ast.expr]:
     pending = [func]
     targets = []
     while pending:
-        target = pending.pop()
+        target = _unwrap_callable(pending.pop())
         if isinstance(target, ast.IfExp):
             pending.extend((target.orelse, target.body))
         elif isinstance(target, ast.BoolOp):
@@ -1273,19 +1475,42 @@ def _is_safe_imported_module_call(
     )
 
 
+class _IterationElement(ast.expr):
+    """Analysis-only expression for an iterable's element rather than an indexed value."""
+
+    _fields = ("value", "index")
+    value: ast.expr
+    index: int | slice | None = None
+
+
 def _build_taint_set(
-    tree: ast.AST, module_aliases: dict[str, set[str]], screened_calls: set[str], dangerous_calls: set[str]
+    tree: ast.AST,
+    module_aliases: dict[str, set[str]],
+    screened_calls: set[str],
+    dangerous_calls: set[str],
+    blocked_modules: set[str],
 ) -> dict[str, set[str]]:
-    """Retain all filesystem module/member sources across imports and local bindings."""
-    _DANGEROUS_FAMILIES = {"os", "glob", "pathlib", "re"}
+    """Retain restricted module/member sources across imports and local bindings."""
+    dangerous_families = {"os", "glob", "pathlib", "re", "builtins", "IPython"} | {
+        module for module in blocked_modules if "." not in module
+    }
     tainted = {
-        local_name: {canonical for canonical in sources if canonical.split(".")[0] in _DANGEROUS_FAMILIES}
+        local_name: {canonical for canonical in sources if canonical.split(".")[0] in dangerous_families}
         for local_name, sources in module_aliases.items()
     }
     # Only exclusively non-system imports suppress implicit module assumptions.
-    for name, family in _FS_MODULE_FAMILIES.items():
+    implicit_modules = _FS_MODULE_FAMILIES | {family: family for family in dangerous_families}
+    for name, family in implicit_modules.items():
         if name not in module_aliases or tainted.get(name):
             tainted.setdefault(name, set()).add(family)
+    for name in _BLOCKED_DANGEROUS_CALLS | {"vars"}:
+        if name not in module_aliases:
+            tainted.setdefault(name, set()).add(f"builtins.{name}")
+    # Python supplies this module/dict namespace without an explicit import.
+    tainted.setdefault("__builtins__", set()).add("builtins.__dict__")
+    coalesced = {name for name, sources in tainted.items() if len(sources) > _MAX_PROVENANCE_SOURCES}
+    for name in coalesced:
+        tainted[name] = _namespace_wildcard_sources({source.split(".")[0] for source in tainted[name]})
     bindings: list[tuple[str, ast.expr]] = []
     # Loop elements and parameter defaults may be string data rather than modules.
     value_bindings: list[tuple[str, ast.expr]] = []
@@ -1296,8 +1521,13 @@ def _build_taint_set(
         elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
             bindings.extend(_assignment_bindings(node.target, node.value))
         elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
-            values = node.iter.elts if isinstance(node.iter, (ast.Tuple, ast.List, ast.Set)) else [node.iter]
-            for value in values:
+            if isinstance(node.iter, (ast.Tuple, ast.List, ast.Set)) and not any(
+                isinstance(item, ast.Starred) for item in node.iter.elts
+            ):
+                for value in node.iter.elts:
+                    value_bindings.extend(_assignment_bindings(node.target, value))
+            else:
+                value = _IterationElement(value=node.iter)
                 value_bindings.extend(_assignment_bindings(node.target, value))
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             args = node.args
@@ -1324,18 +1554,23 @@ def _build_taint_set(
 
     pending = deque(range(len(work_bindings)))
     queued = set(pending)
-    # Sources only accumulate; revisit only bindings whose inputs gained sources.
+    # Revisit only bindings whose input provenance changed.
     while pending:
         index = pending.popleft()
         queued.remove(index)
         name, value, data_value = work_bindings[index]
         sources = _resolve_rhs_sources(value, tainted, None, screened_calls, dangerous_calls)
         if data_value:
-            sources = sources - _FS_DATA_SOURCES
+            sources = sources - _DATA_SOURCES
         previous = tainted.setdefault(name, set())
-        if not sources - previous:
+        updated = previous | sources
+        if name in coalesced or len(updated) > _MAX_PROVENANCE_SOURCES:
+            # Keep saturation absorbing; otherwise mixed container roles regenerate alternatives.
+            coalesced.add(name)
+            updated = _namespace_wildcard_sources({source.split(".")[0] for source in updated})
+        if updated == previous:
             continue
-        previous.update(sources)
+        tainted[name] = updated
         for dependent in dependents.get(name, []):
             if dependent not in queued:
                 pending.append(dependent)
@@ -1345,6 +1580,11 @@ def _build_taint_set(
 
 def _rhs_source_parts(node: ast.expr) -> list[ast.expr]:
     """Distribute source unions through member/constructor lookups into small work items."""
+    if isinstance(node, _IterationElement):
+        parts: list[ast.expr] = []
+        for part in _rhs_source_parts(node.value):
+            parts.append(_IterationElement(value=part, index=node.index))
+        return parts
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
         pending: list[ast.expr] = [node]
         parts = []
@@ -1362,7 +1602,19 @@ def _rhs_source_parts(node: ast.expr) -> list[ast.expr]:
             for part in parts
         ]
     if isinstance(node, (ast.Tuple, ast.List)):
-        return [part for item in node.elts for part in _rhs_source_parts(item)]
+        return [
+            type(node)(
+                elts=[ast.Starred(value=part, ctx=item.ctx) if isinstance(item, ast.Starred) else part], ctx=node.ctx
+            )
+            for item in node.elts
+            for part in _rhs_source_parts(item)
+        ]
+    if isinstance(node, ast.Dict):
+        return [
+            ast.Dict(keys=[key], values=[part])
+            for key, value in zip(node.keys, node.values)
+            for part in _rhs_source_parts(value) or [value]
+        ]
     if isinstance(node, ast.BoolOp):
         return [part for value in node.values for part in _rhs_source_parts(value)]
     if isinstance(node, ast.IfExp):
@@ -1371,8 +1623,10 @@ def _rhs_source_parts(node: ast.expr) -> list[ast.expr]:
         return _rhs_source_parts(node.value)
     if isinstance(node, ast.Attribute):
         return [ast.Attribute(value=part, attr=node.attr, ctx=node.ctx) for part in _rhs_source_parts(node.value)]
+    if isinstance(node, ast.Subscript):
+        return [ast.Subscript(value=part, slice=node.slice, ctx=node.ctx) for part in _rhs_source_parts(node.value)]
     if isinstance(node, ast.Call):
-        return [ast.Call(func=part, args=[], keywords=[]) for part in _rhs_source_parts(node.func)]
+        return [ast.Call(func=part, args=node.args, keywords=node.keywords) for part in _rhs_source_parts(node.func)]
     return [node]
 
 
@@ -1396,7 +1650,22 @@ def _assignment_bindings(target: ast.expr, value: ast.expr) -> list[tuple[str, a
                     for item, source in zip(target.elts, values)
                     for binding in _assignment_bindings(item, source)
                 ]
-    return [(name.id, value) for name in _assignment_target_names(target)]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        bindings = []
+        starred_index = next((index for index, item in enumerate(target.elts) if isinstance(item, ast.Starred)), None)
+        for index, item in enumerate(target.elts):
+            position = (
+                slice(index, index - len(target.elts) + 1 or None)
+                if isinstance(item, ast.Starred)
+                else index
+                if starred_index is None or index < starred_index
+                else index - len(target.elts)
+            )
+            element = _IterationElement(value=value, index=position)
+            item_value = ast.List(elts=[element], ctx=ast.Load()) if isinstance(item, ast.Starred) else element
+            bindings.extend(_assignment_bindings(item, item_value))
+        return bindings
+    return []
 
 
 def _assignment_target_names(target: ast.expr) -> list[ast.Name]:
@@ -1412,6 +1681,8 @@ def _assignment_target_names(target: ast.expr) -> list[ast.Name]:
 
 def _canonical_fs_source(source: str) -> str:
     """Normalize native modules and known re-exports to filesystem policy families."""
+    if source.endswith(".__builtins__"):
+        return "builtins.__dict__"
     source = _STDLIB_MODULE_REEXPORTS.get(source, source)
     module, separator, member = source.partition(".")
     return _FS_MODULE_FAMILIES.get(module, module) + separator + member
@@ -1438,6 +1709,125 @@ def _resolve_receiver_sources(
     return cache[node]
 
 
+def _namespace_wildcard_sources(modules: set[str]) -> set[str]:
+    """Include known module re-exports when a namespace member is unknown."""
+    # Repeated dynamic lookups retain their origin rather than growing wildcard paths.
+    modules = {module.split(".*", 1)[0] for module in modules}
+    return {f"{module}.*" for module in modules} | {
+        f"{target}.*" for export, target in _STDLIB_MODULE_REEXPORTS.items() if export.rsplit(".", 1)[0] in modules
+    }
+
+
+def _member_source(source: str, member: str) -> str:
+    """Preserve known submodule paths without growing arbitrary attribute chains."""
+    qualified = f"{source}.{member}"
+    return _canonical_fs_source(qualified if qualified in _IPYTHON_SUBMODULES else f"{source.split('.')[0]}.{member}")
+
+
+def _resolve_lookup_sources(sources: set[str], key: ast.AST) -> set[str]:
+    """Resolve namespace members without treating an unknown key as a safe callable."""
+    contained = {source for source in sources if source.endswith(("[]", "{}"))}
+    keys = {source for source in sources if source.endswith(".__key__")}
+    pairs = {source for source in sources if source.endswith(("[0]", "[1]"))}
+    namespaces = {source for source in sources if source.endswith(".__dict__")}
+
+    def literal_string(node: ast.AST) -> str | None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            left, right = literal_string(node.left), literal_string(node.right)
+            if left is not None and right is not None:
+                return left + right
+        return None
+
+    member = literal_string(key)
+    members = (
+        {_member_source(source.removesuffix(".__dict__"), member) for source in namespaces}
+        if member is not None
+        else _namespace_wildcard_sources({source.removesuffix(".__dict__") for source in namespaces})
+    )
+    index = None
+    if isinstance(key, ast.Constant) and isinstance(key.value, int):
+        index = key.value
+    elif isinstance(key, ast.UnaryOp) and isinstance(key.op, ast.USub):
+        if isinstance(key.operand, ast.Constant) and isinstance(key.operand.value, int):
+            index = -key.operand.value
+    return (
+        (
+            sources - namespaces - contained - keys - pairs
+            | {source[:-2] for source in contained}
+            | members
+            | _iteration_sources(pairs, index)
+        )
+        - _DATA_SOURCES
+        - _BUILTIN_DATA_TYPES
+    )
+
+
+def _container_sources(sources: set[str], tag: str = "[]") -> set[str]:
+    """Keep sequence elements, mapping values and mapping keys distinct and bounded."""
+    result = set()
+    for source in sources:
+        if tag != "[]" or source.endswith(_COMPLEX_SOURCE_SUFFIXES):
+            if sum(source.count(marker) for marker in _CONTAINER_TAGS) >= _MAX_NAMESPACE_CONTAINER_DEPTH:
+                result.update(_namespace_wildcard_sources({source.split(".")[0]}))
+                continue
+            source = f"{source}{tag}"
+        result.add(source)
+    return result
+
+
+def _iteration_sources(sources: set[str], index: int | slice | None = None) -> set[str]:
+    """Iterate mapping keys and sequence elements without reading mapping values."""
+    positions = (
+        {0, 1}
+        if index is None
+        else set((0, 1)[index])
+        if isinstance(index, slice)
+        else {index + 2 if index < 0 else index}
+    )
+    result = set()
+    for source in sources:
+        if source.endswith(("[0]", "[1]")):
+            if (0 if source.endswith("[0]") else 1) in positions:
+                result.add(source[:-3])
+        elif not source.endswith((".__dict__", "{}")):
+            result.add(source[:-2] if source.endswith("[]") else source.removesuffix(".__key__"))
+    return result
+
+
+def _mapping_view_sources(sources: set[str], view: str) -> set[str]:
+    """Retain mapping view elements and the key/value positions of item pairs."""
+    values = {source for source in sources if source.endswith("{}")}
+    keys = {source for source in sources if source.endswith(".__key__")}
+    namespaces = {source for source in sources if source.endswith(".__dict__")}
+    unknown = sources - values - keys - namespaces
+    value_sources = (
+        {source[:-2] for source in values}
+        | _namespace_wildcard_sources({source.removesuffix(".__dict__") for source in namespaces})
+        | unknown
+    )
+    key_sources = {source.removesuffix(".__key__") for source in keys} | unknown
+    if view == "keys":
+        return _container_sources(key_sources)
+    if view == "values":
+        return _container_sources(value_sources)
+    return _container_sources(_container_sources(key_sources, "[0]") | _container_sources(value_sources, "[1]"))
+
+
+def _namespace_sources(sources: set[str]) -> set[str]:
+    """Retain submodule identity without growing recursive namespace paths."""
+    result = set()
+    for source in sources:
+        if source.endswith(".__dict__"):
+            result.add(source)
+            continue
+        if source.endswith(_COMPLEX_SOURCE_SUFFIXES):
+            source = source.split(".")[0]
+        result.add(f"{source}.__dict__")
+    return result
+
+
 def _resolve_rhs_sources(
     node: ast.AST,
     tainted: dict[str, set[str]],
@@ -1445,7 +1835,7 @@ def _resolve_rhs_sources(
     screened_calls: set[str] | None = None,
     dangerous_calls: set[str] | None = None,
 ) -> set[str]:
-    """Resolve filesystem sources as a family and optional member, without growing paths."""
+    """Resolve bounded module, callable, namespace and container provenance."""
     screened_calls = screened_calls if screened_calls is not None else _BLOCKED_FS_CALLS | _BLOCKED_DANGEROUS_CALLS
     dangerous_calls = dangerous_calls if dangerous_calls is not None else _BLOCKED_DANGEROUS_CALLS
 
@@ -1454,6 +1844,8 @@ def _resolve_rhs_sources(
             return resolved_children[child]
         return _resolve_rhs_sources(child, tainted, None, screened_calls, dangerous_calls)
 
+    if isinstance(node, _IterationElement):
+        return _iteration_sources(resolve(node.value), node.index)
     if isinstance(node, ast.Name):
         if node.id in (screened_calls - _BLOCKED_FS_CALLS) | dangerous_calls:
             return {f"unresolved.{node.id}"}
@@ -1461,20 +1853,50 @@ def _resolve_rhs_sources(
             # Cell-wide bindings cannot prove that a known constructor was shadowed.
             return tainted.get(node.id, set()) | {f"{_DANGEROUS_CONSTRUCTORS[node.id]}.{node.id}"}
         if node.id in tainted:
-            return tainted[node.id]
+            return tainted[node.id] - _DATA_SOURCES - _BUILTIN_DATA_TYPES
         if node.id in _FS_MODULE_FAMILIES:
             return {_FS_MODULE_FAMILIES[node.id]}
     if isinstance(node, ast.Attribute):
-        sources = {f"{source.split('.')[0]}.{node.attr}" for source in resolve(node.value)}
+        value_sources = resolve(node.value)
+        if node.attr == "__call__":
+            return value_sources
+        if node.attr == "__dict__":
+            return _namespace_sources(value_sources)
+        if node.attr in _MAPPING_ACCESSORS:
+            return {
+                source
+                if source.endswith(tuple(_MAPPING_ACCESSORS.values()))
+                else f"{source}{_MAPPING_ACCESSORS[node.attr]}"
+                for source in value_sources
+            }
+        sources = {_member_source(source, node.attr) for source in value_sources} - _DATA_SOURCES - _BUILTIN_DATA_TYPES
         if not sources and node.attr in screened_calls:
             sources.add(f"unresolved.{node.attr}")
-        return {_canonical_fs_source(source) for source in sources}
+        return sources
+    if isinstance(node, ast.Subscript):
+        value_sources = resolve(node.value)
+        sources = _resolve_lookup_sources(value_sources - {"pathlib.parents"}, node.slice)
+        return sources | ({"pathlib.Path"} if "pathlib.parents" in value_sources else set())
     if isinstance(node, (ast.NamedExpr, ast.Starred)):
         return resolve(node.value)
     if isinstance(node, ast.Call):
-        return {
+        func_sources = resolve(node.func)
+        lookup_sources = {
+            source.removesuffix(".__lookup__") for source in func_sources if source.endswith(".__lookup__")
+        }
+        sources = _resolve_lookup_sources(lookup_sources, node.args[0]) if lookup_sources and node.args else set()
+        if lookup_sources and len(node.args) > 1:
+            sources.update(resolve(node.args[1]))
+        for view in ("keys", "values", "items"):
+            suffix = _MAPPING_ACCESSORS[view]
+            receivers = {source.removesuffix(suffix) for source in func_sources if source.endswith(suffix)}
+            if receivers:
+                sources.update(_mapping_view_sources(receivers, view))
+        if "builtins.vars" in func_sources and len(node.args) == 1:
+            sources.update(_namespace_sources(resolve(node.args[0])))
+        return sources | {
             source
-            for source in resolve(node.func)
+            for source in func_sources
             if _DANGEROUS_CONSTRUCTORS.get(source.rsplit(".", 1)[-1]) == source.split(".")[0]
             or (source.startswith("pathlib.") and source.rsplit(".", 1)[-1] in _PATHLIB_PATH_RETURNING_CALLS)
         }
@@ -1482,60 +1904,110 @@ def _resolve_rhs_sources(
         return {
             "pathlib.Path" for source in resolve(node.left) | resolve(node.right) if source.split(".")[0] == "pathlib"
         }
-    if isinstance(node, ast.Subscript) and "pathlib.parents" in resolve(node.value):
-        return {"pathlib.Path"}
     if isinstance(node, ast.IfExp):
         return resolve(node.body) | resolve(node.orelse)
     if isinstance(node, ast.BoolOp):
         return {source for value in node.values for source in resolve(value)}
     if isinstance(node, (ast.Tuple, ast.List)):
-        return {source for item in node.elts for source in resolve(item)}
+        sources = set()
+        for item in node.elts:
+            item_sources = resolve(item)
+            if isinstance(item, ast.Starred):
+                item_sources = _iteration_sources(item_sources)
+            sources.update(_container_sources(item_sources))
+        return sources
+    if isinstance(node, ast.Dict):
+        sources = set()
+        for key, value in zip(node.keys, node.values):
+            value_sources = resolve(value)
+            sources.update(value_sources if key is None else _container_sources(value_sources, "{}"))
+            if key is not None:
+                sources.update(_container_sources(resolve(key), ".__key__"))
+        return sources
     return set()
 
 
-def _resolve_static_string(node: ast.AST) -> Optional[str]:
+class _StringFragments:
+    """Share cached concatenation prefixes without copying their contents."""
+
+    __slots__ = ("parts",)
+
+    def __init__(self, parts: "Iterable[str | _StringFragments]") -> None:
+        self.parts = tuple(parts)
+
+
+_StaticStringCache = dict[ast.AST, str | _StringFragments | None]
+
+
+def _resolve_static_string(node: ast.AST, cache: Optional[_StaticStringCache] = None) -> Optional[str]:
     """Best-effort static resolution for common string-construction patterns."""
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value
-
-    if isinstance(node, ast.JoinedStr):
-        # Keep structure while marking unknown runtime fragments.
-        parts: list[str] = []
-        for value in node.values:
-            if isinstance(value, ast.Constant) and isinstance(value.value, str):
-                parts.append(value.value)
-            elif isinstance(value, ast.FormattedValue):
-                parts.append("{expr}")
+    cache = {} if cache is None else cache
+    pending = [(node, False)]
+    while pending:
+        current, ready = pending.pop()
+        if current in cache:
+            continue
+        resolved: str | _StringFragments | None = None
+        children: list[ast.AST] = []
+        if isinstance(current, ast.Constant) and isinstance(current.value, str):
+            resolved = current.value
+        elif isinstance(current, ast.JoinedStr):
+            # Keep structure while marking unknown runtime fragments.
+            parts: list[str] = []
+            for value in current.values:
+                if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                    parts.append(value.value)
+                elif isinstance(value, ast.FormattedValue):
+                    parts.append("{expr}")
+                else:
+                    break
             else:
-                return None
-        return "".join(parts)
+                resolved = _StringFragments(parts)
+        elif isinstance(current, ast.BinOp):
+            if isinstance(current.op, ast.Add):
+                children = [current.left, current.right]
+            elif isinstance(current.op, ast.Mod):
+                children = [current.left]
+        elif (
+            isinstance(current, ast.Call) and isinstance(current.func, ast.Attribute) and current.func.attr == "format"
+        ):
+            children = [current.func.value]
 
-    if isinstance(node, ast.BinOp):
-        if isinstance(node.op, ast.Add):
-            # Handle literal concatenation like '/etc' + '/passwd'.
-            left = _resolve_static_string(node.left)
-            right = _resolve_static_string(node.right)
-            if left is not None and right is not None:
-                return left + right
-        if isinstance(node.op, ast.Mod):
-            # Treat "'/etc/%s' % name" as a path rooted at '/etc/'.
-            left = _resolve_static_string(node.left)
-            if left is not None:
-                return left
+        if children:
+            if not ready:
+                pending.append((current, True))
+                pending.extend((child, False) for child in children)
+                continue
+            values = [cache[child] for child in children]
+            if all(value is not None for value in values):
+                resolved = (
+                    values[0] if len(values) == 1 else _StringFragments(value for value in values if value is not None)
+                )
+        cache[current] = resolved
 
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format":
-        base = _resolve_static_string(node.func.value)
-        if base is not None:
-            return base
+    resolved = cache[node]
+    if not isinstance(resolved, _StringFragments):
+        return resolved
+    chunks: list[str] = []
+    fragments: list[str | _StringFragments] = [resolved]
+    while fragments:
+        fragment = fragments.pop()
+        if isinstance(fragment, str):
+            chunks.append(fragment)
+        else:
+            fragments.extend(reversed(fragment.parts))
+    return "".join(chunks)
 
-    return None
 
-
-def _extract_dynamic_path_candidates(node: ast.AST, module_aliases: dict[str, set[str]]) -> list[str]:
+def _extract_dynamic_path_candidates(
+    node: ast.AST,
+    module_aliases: dict[str, set[str]],
+    cache: Optional[_StaticStringCache] = None,
+) -> list[str]:
     """Extract path-like string candidates from dynamic expressions."""
     candidates: list[str] = []
 
-    resolved = _resolve_static_string(node)
+    resolved = _resolve_static_string(node, cache)
     if resolved is not None:
         candidates.append(resolved)
 
@@ -1546,7 +2018,7 @@ def _extract_dynamic_path_candidates(node: ast.AST, module_aliases: dict[str, se
             if isinstance(base_obj, ast.Name):
                 canonical = module_aliases.get(base_obj.id, {base_obj.id})
                 if "os" in canonical:
-                    part_values = [_resolve_static_string(arg) for arg in node.args]
+                    part_values = [_resolve_static_string(arg, cache) for arg in node.args]
                     if part_values and part_values[0] is not None:
                         joined = part_values[0]
                         for part in part_values[1:]:
@@ -1782,7 +2254,8 @@ def build_tool(server: "CodeExecutionServer") -> "Callable[..., Awaitable[str]]"
             # Single-pass extraction: refs is the deduplicated list,
             # all_occurrences maps each value to every matching AST node,
             # code_names is the set of all identifiers in user code.
-            refs, all_occurrences, code_names = extract_references(code)
+            tree = await _run_validation(server, _parse_code_for_validation, server, code)
+            refs, all_occurrences, code_names = await asyncio.to_thread(extract_references, tree)
 
             preamble_lines: list[str] = []
             all_replacements: list[tuple[ast.Constant, str]] = []
@@ -1810,7 +2283,7 @@ def build_tool(server: "CodeExecutionServer") -> "Callable[..., Awaitable[str]]"
                     all_replacements.append((occ_node, var_name))
 
             if all_replacements:
-                source_lines = code.splitlines(keepends=True)
+                source_lines = io.StringIO(code, newline="").readlines()
                 source_lines = replace_literals_in_source(source_lines, all_replacements)
                 code = "".join(source_lines)
 
@@ -1819,7 +2292,7 @@ def build_tool(server: "CodeExecutionServer") -> "Callable[..., Awaitable[str]]"
                 if has_assets:
                     preamble_lines.insert(0, ASSET_PATHLIB_IMPORT)
                 preamble = "\n".join(preamble_lines) + "\n\n"
-                code = preamble + code
+                code = insert_asset_preamble(code, preamble, tree)
 
             suspend_request_snapshot = getattr(
                 getattr(catalog_binding, "resolver", None),

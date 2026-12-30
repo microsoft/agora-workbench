@@ -262,12 +262,12 @@ async def test_server(
         )
     )
 
-    from ..auth import create_noop_auth_config
+    from ..auth import create_entra_auth_config
 
     server = CodeExecutionServer(
         server_config=config,
         session_manager=session_manager,
-        auth_config=create_noop_auth_config(),
+        auth_config=create_entra_auth_config(),
         working_dir=session_work_dir,
     )
 

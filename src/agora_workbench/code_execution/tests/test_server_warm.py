@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sys
 import threading
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -198,6 +199,7 @@ class TestServerWarm:
             assert release.wait(5)
             return {"os": {"popen"}}
 
+        monkeypatch.setattr(ServerConfig, "get_python_path", lambda self: Path(sys.executable))
         monkeypatch.setattr(code_execution, "_read_kernel_wildcard_exports", probe)
         initializing = asyncio.create_task(server._ensure_environment())
         try:

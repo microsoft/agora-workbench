@@ -3,7 +3,7 @@
 import pytest
 from unittest.mock import AsyncMock, patch
 
-from ...auth import create_noop_auth_config
+from ...auth import create_entra_auth_config, create_noop_auth_config
 from ...sessions import (
     Session,
     get_current_request_token,
@@ -108,7 +108,7 @@ class TestSessionOwnershipValidation:
         from ...code_execution_models import ServerConfig
 
         config = ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test")
-        server = CodeExecutionServer(server_config=config, auth_config=create_noop_auth_config())
+        server = CodeExecutionServer(server_config=config, auth_config=create_entra_auth_config())
 
         session = Session(
             session_id="test-123",
@@ -139,7 +139,7 @@ class TestSessionOwnershipValidation:
         from ...code_execution_models import ServerConfig
 
         config = ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test")
-        server = CodeExecutionServer(server_config=config, auth_config=create_noop_auth_config())
+        server = CodeExecutionServer(server_config=config, auth_config=create_entra_auth_config())
 
         session = Session(
             session_id="test-123",
@@ -170,7 +170,7 @@ class TestSessionOwnershipValidation:
         from ...code_execution_models import ServerConfig
 
         config = ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test")
-        server = CodeExecutionServer(server_config=config, auth_config=create_noop_auth_config())
+        server = CodeExecutionServer(server_config=config, auth_config=create_entra_auth_config())
 
         session = Session(
             session_id="test-123",
@@ -194,7 +194,7 @@ class TestSessionOwnershipValidation:
         from ...code_execution_models import ServerConfig
 
         config = ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test")
-        server = CodeExecutionServer(server_config=config, auth_config=create_noop_auth_config())
+        server = CodeExecutionServer(server_config=config, auth_config=create_entra_auth_config())
 
         session = Session(
             session_id="test-123",
@@ -220,7 +220,7 @@ class TestSessionOwnershipValidation:
         from ...code_execution_models import ServerConfig
 
         config = ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test")
-        server = CodeExecutionServer(server_config=config, auth_config=create_noop_auth_config())
+        server = CodeExecutionServer(server_config=config, auth_config=create_entra_auth_config())
 
         session = Session(
             session_id="test-123",
