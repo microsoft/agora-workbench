@@ -22,7 +22,8 @@ changes that require action from existing users. Each entry there states who is 
 ### Fixed
 
 - Code validation now applies filesystem and process-call policies more consistently
-  while preserving supported local helpers and non-filesystem operations
+  while preserving supported local helpers, lexical receiver bindings,
+  non-filesystem operations, and legacy kernel startup
   ([#442](https://github.com/microsoft/agora-workbench/pull/442)).
 
 ## [0.4.5] - 2026-11-10

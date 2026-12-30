@@ -5,8 +5,11 @@ import asyncio
 import json
 import logging
 import os
+import subprocess
 import sys
+from bisect import bisect_left
 from collections import deque
+from functools import lru_cache
 from typing import Any, Awaitable, Callable, Optional, TYPE_CHECKING
 
 from fastapi import HTTPException
@@ -130,18 +133,47 @@ _PATHLIB_PATH_RETURNING_CALLS: set[str] = {
     "with_suffix",
 }
 
-# Native wildcard imports do not expose Python-level os wrappers.
-_NATIVE_BLOCKED_FS_CALLS = (
-    _OS_BLOCKED_FS_CALLS - _OS_BLOCKED_PROCESS_CALLS - {"walk", "fwalk", "removedirs", "renames"}
-) | {"execv", "execve", "fork", "forkpty", "posix_spawn", "posix_spawnp", "spawnv", "spawnve", "startfile", "system"}
-_FS_WILDCARD_BINDINGS: dict[str, set[str]] = {
-    # Kernels run locally; only actual exports can shadow same-cell helpers.
-    "os": _OS_BLOCKED_FS_CALLS.intersection(os.__all__),
-    "posix": _NATIVE_BLOCKED_FS_CALLS - {"startfile", "spawnv", "spawnve"},
-    "nt": _NATIVE_BLOCKED_FS_CALLS - {"fchdir", "fork", "forkpty", "posix_spawn", "posix_spawnp"},
-    "glob": _GLOB_BLOCKED_FS_CALLS,
-    "pathlib": set(_DANGEROUS_CONSTRUCTORS),
-}
+
+@lru_cache(maxsize=32)
+def _read_kernel_wildcard_exports(python_executable: str) -> dict[str, set[str]] | None:
+    """Probe trusted stdlib metadata once per configured interpreter, not the host."""
+    source = """
+import importlib, json
+exports = {}
+for name in ('os', 'posix', 'nt', 'glob', 'pathlib', 're'):
+    try:
+        module = importlib.import_module(name)
+    except ImportError:
+        exports[name] = []
+        continue
+    exports[name] = list(getattr(module, '__all__', [key for key in vars(module) if not key.startswith('_')]))
+print(json.dumps(exports))
+"""
+    try:
+        result = subprocess.run(
+            [python_executable, "-I", "-S", "-B", "-c", source],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env={name: os.environ[name] for name in ("PATH", "SYSTEMROOT", "WINDIR") if name in os.environ},
+        )
+        exports = json.loads(result.stdout) if result.returncode == 0 else None
+        if isinstance(exports, dict) and all(
+            isinstance(names, list) and all(isinstance(name, str) for name in names) for names in exports.values()
+        ):
+            return {module: set(names) for module, names in exports.items()}
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def _kernel_wildcard_exports(server: "CodeExecutionServer") -> dict[str, set[str]]:
+    configured = getattr(server, "_kernel_wildcard_exports", None)
+    if isinstance(configured, dict):
+        return configured
+    interpreter = getattr(server, "_python_executable", None)
+    return (_read_kernel_wildcard_exports(str(interpreter)) or {}) if interpreter else {}
+
 
 _STDLIB_MODULE_REEXPORTS: dict[str, str] = {
     "glob.os": "os",
@@ -346,6 +378,7 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
     screened_calls = blocked_calls | blocked_dangerous_calls
     blocked_modules = server._BLOCKED_MODULES
     allowed_prefixes = server._ALLOWED_PATH_PREFIXES
+    wildcard_exports = _kernel_wildcard_exports(server)
 
     module_aliases: dict[str, set[str]] = {}
     for node in ast.walk(tree):
@@ -361,7 +394,7 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
         ):
             for alias in node.names:
                 if alias.name == "*":
-                    for name in _FS_WILDCARD_BINDINGS.get(node.module, set()):
+                    for name in wildcard_exports.get(node.module, screened_calls | set(_DANGEROUS_CONSTRUCTORS)):
                         module_aliases.setdefault(name, set()).add(_canonical_fs_source(f"{node.module}.{name}"))
                 else:
                     canonical = _canonical_fs_source(f"{node.module}.{alias.name}")
@@ -376,9 +409,9 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
         for target in targets
         if isinstance(target, ast.Name) and target.id == "agora_regex_compile"
     }
-    local_helper_targets = _local_helper_target_ids(tree, call_targets)
+    local_helper_targets = _local_helper_target_ids(tree, call_targets, wildcard_exports)
     receiver_source_cache: dict[ast.AST, set[str]] = {}
-    safe_receiver_types = _safe_receiver_types(tree)
+    safe_receiver_types = _safe_receiver_types(tree, wildcard_exports)
 
     # Pre-collect "/" constant node IDs that are safely used as string-method
     # separators (e.g. s.split("/", 1) or "/".join(parts)).  These are not
@@ -495,9 +528,7 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
                     if (
                         func_name in _BLOCKED_FS_CALLS
                         and func_name not in blocked_dangerous_calls
-                        and _is_safe_imported_module_call(
-                            target, func_name, tainted_vars, receiver_source_cache, safe_receiver_types
-                        )
+                        and _is_safe_imported_module_call(target, func_name, safe_receiver_types)
                     ):
                         continue
                     return False, agent_guidance.redirect(
@@ -597,76 +628,199 @@ def _call_target_leaves(func: ast.expr) -> list[ast.expr]:
     return targets
 
 
-def _safe_receiver_types(tree: ast.Module) -> dict[ast.AST, str]:
-    """Prove explicit builtin/data results; absent provenance is never a proof."""
-    imports: dict[str, tuple[int, int]] = {}
-    import_sources: dict[str, str] = {}
-    assignments: dict[str, tuple[ast.Name, ast.expr, ast.stmt]] = {}
-    for statement in tree.body:
-        if isinstance(statement, ast.Import):
-            for alias in statement.names:
-                name = alias.asname or alias.name.split(".")[0]
-                imports.setdefault(name, (statement.lineno, statement.col_offset))
-                import_sources[name] = _canonical_fs_source(alias.name if alias.asname else name)
-        elif isinstance(statement, ast.ImportFrom) and statement.module in _FS_MODULE_FAMILIES:
-            for alias in statement.names:
-                name = alias.asname or alias.name
-                imports.setdefault(name, (statement.lineno, statement.col_offset))
-                import_sources[name] = _canonical_fs_source(f"{statement.module}.{alias.name}")
-        elif isinstance(statement, (ast.Assign, ast.AnnAssign)) and statement.value is not None:
-            targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
-            for target in targets:
-                if isinstance(target, ast.Name):
-                    assignments[target.id] = (target, statement.value, statement)
+def _scope_resolver(tree: ast.Module, nodes: list[ast.AST]):
+    parents = {child: node for node in nodes for child in ast.iter_child_nodes(node)}
+    suites: dict[ast.AST, tuple[ast.AST, str]] = {
+        statement: (node, field)
+        for node in nodes
+        for field, value in ast.iter_fields(node)
+        if isinstance(value, list)
+        for statement in value
+        if isinstance(statement, ast.stmt)
+    }
+    functions = (ast.FunctionDef, ast.AsyncFunctionDef)
+    comprehensions = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+    scopes = (ast.Module, *functions, ast.Lambda, ast.ClassDef, *comprehensions)
+
+    @lru_cache(maxsize=None)
+    def enclosing_scope(node: ast.AST) -> ast.AST:
+        child = node
+        parent = parents.get(child)
+        skipped_comprehension = None
+        walrus_target = isinstance(node, ast.Name) and isinstance(parent, ast.NamedExpr)
+        while parent is not None:
+            if isinstance(parent, ast.comprehension) and child is parent.iter:
+                container = parents[parent]
+                if isinstance(container, comprehensions) and parent is container.generators[0]:
+                    skipped_comprehension = container
+            if isinstance(parent, scopes):
+                if isinstance(parent, (*functions, ast.ClassDef)) and suites.get(child) != (parent, "body"):
+                    pass
+                elif isinstance(parent, ast.Lambda) and child is not parent.body:
+                    pass
+                elif isinstance(parent, comprehensions) and (parent is skipped_comprehension or walrus_target):
+                    pass
+                else:
+                    return parent
+            child, parent = parent, parents.get(parent)
+        return tree
+
+    return parents, suites, enclosing_scope
+
+
+def _safe_receiver_types(tree: ast.Module, wildcard_exports: dict[str, set[str]]) -> dict[ast.AST, frozenset[str]]:
+    """Prove lexical, preceding values without collapsing possible receiver families."""
     nodes = list(ast.walk(tree))
-    safe_names = set(imports) | set(assignments)
+    parents, suites, enclosing_scope = _scope_resolver(tree, nodes)
+    bindings: dict[tuple[ast.AST, str], list[tuple[tuple[int, int], ast.expr | str | None]]] = {}
+    wildcards: dict[ast.AST, dict[str | None, list[tuple[int, int]]]] = {}
+    declared: dict[tuple[ast.AST, str], bool] = {}
+    repeated: dict[tuple[ast.AST, str], set[ast.AST]] = {}
+    known_targets: dict[ast.Name, tuple[ast.expr, ast.stmt]] = {}
     for node in nodes:
+        if isinstance(node, (ast.Global, ast.Nonlocal)):
+            declared.update({(enclosing_scope(node), name): isinstance(node, ast.Global) for name in node.names})
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+            scope = enclosing_scope(node)
+            if suites.get(node) == (scope, "body"):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for target in targets:
+                    if isinstance(target, ast.Name):
+                        known_targets[target] = (node.value, node)
+
+    def position(node: ast.AST, end: bool = False) -> tuple[int, int]:
+        return (
+            (getattr(node, "end_lineno", None) if end else None) or node.lineno,
+            (getattr(node, "end_col_offset", None) if end else None) or node.col_offset,
+        )
+
+    def bind(scope, name, node, value=None, anchor=None):
+        bindings.setdefault((scope, name), []).append((position(anchor or node, end=anchor is not None), value))
+        current = node
+        while current in parents and current is not scope:
+            if isinstance(current, (ast.For, ast.AsyncFor, ast.While, ast.comprehension)):
+                repeated.setdefault((scope, name), set()).add(current)
+            current = parents[current]
+
+    for node in nodes:
+        scope = enclosing_scope(node)
         if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            if node.id not in assignments or node is not assignments[node.id][0]:
-                safe_names.discard(node.id)
+            value, anchor = known_targets.get(node, (None, None))
+            bind(scope, node.id, node, value, anchor)
         elif isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
             if isinstance(node.value, ast.Name):
-                safe_names.discard(node.value.id)
+                bind(scope, node.value.id, node)
         elif isinstance(node, ast.arg):
-            safe_names.discard(node.arg)
+            owner = parents[parents[node]]
+            bindings.setdefault((owner, node.arg), []).append(((0, 0), None))
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            safe_names.discard(node.name)
-        elif isinstance(node, ast.Import):
+            bind(scope, node.name, node)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            unconditional = suites.get(node) == (scope, "body")
             for alias in node.names:
-                name = alias.asname or alias.name.split(".")[0]
-                if name in assignments or import_sources.get(name) != _canonical_fs_source(
-                    alias.name if alias.asname else name
-                ):
-                    safe_names.discard(name)
-        elif isinstance(node, ast.ImportFrom):
-            if any(alias.name == "*" for alias in node.names):
-                safe_names.clear()
-            for alias in node.names:
-                name = alias.asname or alias.name
-                if name in assignments or import_sources.get(name) != _canonical_fs_source(
-                    f"{node.module}.{alias.name}"
-                ):
-                    safe_names.discard(name)
-        elif isinstance(node, (ast.Global, ast.Nonlocal)):
-            safe_names.difference_update(node.names)
+                if alias.name == "*":
+                    module = node.module if unconditional and node.module in wildcard_exports else None
+                    anchor = node
+                    current = node
+                    while current in parents and current is not scope:
+                        if isinstance(current, (ast.For, ast.AsyncFor, ast.While)):
+                            anchor = current
+                        current = parents[current]
+                    wildcards.setdefault(scope, {}).setdefault(module, []).append(position(anchor, end=anchor is node))
+                    continue
+                if isinstance(node, ast.Import):
+                    name = alias.asname or alias.name.split(".")[0]
+                    source = "module:" + _canonical_fs_source(alias.name if alias.asname else name)
+                else:
+                    name = alias.asname or alias.name
+                    source = "from:" + _canonical_fs_source(f"{node.module}.{alias.name}")
+                bind(scope, name, node, source if unconditional else None, node)
         elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
-            safe_names.discard(node.name)
+            bind(scope, node.name, node)
         elif isinstance(node, ast.MatchMapping) and node.rest:
-            safe_names.discard(node.rest)
-    name_values: dict[ast.Name, ast.expr] = {}
-    for node in nodes:
-        if (
-            isinstance(node, ast.Name)
-            and isinstance(node.ctx, ast.Load)
-            and node.id in safe_names
-            and node.id in assignments
+            bind(scope, node.rest, node)
+    for events in bindings.values():
+        events.sort(key=lambda event: event[0])
+    for modules in wildcards.values():
+        for positions in modules.values():
+            positions.sort()
+
+    def declared_owner(scope, name):
+        target_scope = tree if declared[(scope, name)] else enclosing_scope(scope)
+        while target_scope is not tree and (
+            isinstance(target_scope, ast.ClassDef) or (target_scope, name) not in bindings
         ):
-            _, value, statement = assignments[node.id]
-            if (statement.end_lineno or statement.lineno, statement.end_col_offset or 0) < (
-                node.lineno,
-                node.col_offset,
-            ):
-                name_values[node] = value
+            target_scope = enclosing_scope(target_scope)
+        return target_scope
+
+    external_writes = set()
+    for scope, name in declared:
+        if scope is tree or (scope, name) not in bindings:
+            continue
+        external_writes.add((declared_owner(scope, name), name))
+    binding_positions = {key: [event[0] for event in events] for key, events in bindings.items()}
+    name_values: dict[ast.Name, ast.expr] = {}
+    import_sources: dict[ast.Name, str] = {}
+    deferred_scopes = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.GeneratorExp)
+    for node in nodes:
+        if not isinstance(node, ast.Name) or not isinstance(node.ctx, ast.Load):
+            continue
+        scope = enclosing_scope(node)
+        before = position(node)
+        deferred = False
+        ancestors = set()
+        current = node
+        while current in parents:
+            ancestors.add(current)
+            current = parents[current]
+        while True:
+            key = (scope, node.id)
+            if key in declared and scope is not tree:
+                before = min(before, position(scope))
+                deferred = True
+                scope = declared_owner(scope, node.id)
+                continue
+            if key in external_writes:
+                break
+            events = bindings.get(key, [])
+            locations = binding_positions.get(key, [])
+            index = bisect_left(locations, before)
+            candidate = events[index - 1] if index else None
+            changed_later = deferred and index < len(events)
+            latest_wildcard = (0, 0)
+            for module, positions in wildcards.get(scope, {}).items():
+                if module is not None and node.id not in wildcard_exports[module]:
+                    continue
+                count = bisect_left(positions, before)
+                if count:
+                    latest_wildcard = max(latest_wildcard, positions[count - 1])
+                changed_later |= deferred and count < len(positions)
+                if count and (candidate is None or positions[count - 1] > candidate[0]):
+                    candidate = (positions[count - 1], "from:" + module + "." + node.id if module else None)
+            if repeated.get(key, set()) & ancestors or changed_later:
+                break
+            if candidate is not None:
+                value = candidate[1]
+                # Conflicting references keep their conservative provenance;
+                # an explicit builtin value can establish a fresh data proof.
+                references = index - bisect_left(locations, latest_wildcard)
+                if references > 1 and not isinstance(
+                    value, (ast.Constant, ast.List, ast.Tuple, ast.Set, ast.Dict, ast.JoinedStr)
+                ):
+                    break
+                if isinstance(value, ast.expr):
+                    name_values[node] = value
+                elif isinstance(value, str):
+                    import_sources[node] = value
+                break
+            if events or scope is tree:
+                break
+            if isinstance(scope, deferred_scopes):
+                before = position(scope)
+                deferred = True
+            scope = enclosing_scope(scope)
+            while isinstance(scope, ast.ClassDef):
+                scope = enclosing_scope(scope)
     # Include stable earlier bindings in the dependency DAG, resolving every
     # expression once rather than repeatedly rescanning alias chains.
     pending: list[tuple[ast.AST, bool]] = [(tree, False)]
@@ -684,7 +838,7 @@ def _safe_receiver_types(tree: ast.Module) -> dict[ast.AST, str]:
             pending.extend((child, False) for child in ast.iter_child_nodes(node))
             if isinstance(node, ast.Name) and node in name_values:
                 pending.append((name_values[node], False))
-    safe: dict[ast.AST, str] = {}
+    safe: dict[ast.AST, frozenset[str]] = {}
     string_results = {
         "replace",
         "strip",
@@ -707,79 +861,97 @@ def _safe_receiver_types(tree: ast.Module) -> dict[ast.AST, str]:
         "zfill",
     }
     for node in ordered:
+        kinds: set[str] = set()
         if isinstance(node, ast.Constant):
-            safe[node] = type(node.value).__name__
+            kinds.add(type(node.value).__name__)
         elif isinstance(node, (ast.List, ast.ListComp)):
-            safe[node] = "list"
+            kinds.add("list")
         elif isinstance(node, ast.Tuple):
-            safe[node] = "tuple"
+            kinds.add("tuple")
         elif isinstance(node, (ast.Set, ast.SetComp)):
-            safe[node] = "set"
+            kinds.add("set")
         elif isinstance(node, (ast.Dict, ast.DictComp)):
-            safe[node] = "dict"
+            kinds.add("dict")
         elif isinstance(node, ast.JoinedStr):
-            safe[node] = "str"
-        elif isinstance(node, ast.Name) and node.id in safe_names:
+            kinds.add("str")
+        elif isinstance(node, ast.Name):
             if node in name_values and name_values[node] in safe:
-                safe[node] = safe[name_values[node]]
-            elif node.id in imports and imports[node.id] < (node.lineno, node.col_offset):
-                source = import_sources[node.id]
+                kinds.update(safe[name_values[node]])
+            elif node in import_sources:
+                mode, source = import_sources[node].split(":", 1)
                 if source in _FS_DATA_SOURCES:
-                    safe[node] = "str"
+                    kinds.add("str")
                 elif source.startswith("pathlib.") and source.rsplit(".", 1)[-1] in _DANGEROUS_CONSTRUCTORS:
-                    safe[node] = "constructor:pathlib"
+                    kinds.add("constructor:pathlib")
                 elif source in _FS_MODULE_FAMILIES:
-                    safe[node] = "module:" + source
-                elif source.split(".")[0] not in _FS_MODULE_FAMILIES:
-                    safe[node] = "module"
+                    kinds.add("module:" + source)
+                elif mode == "module" and source.split(".")[0] not in _FS_MODULE_FAMILIES:
+                    kinds.add("module")
         elif isinstance(node, ast.NamedExpr) and node.value in safe:
-            safe[node] = safe[node.value]
+            kinds.update(safe[node.value])
         elif isinstance(node, (ast.IfExp, ast.BoolOp)):
             values = [node.body, node.orelse] if isinstance(node, ast.IfExp) else node.values
-            kinds = {safe.get(value) for value in values}
-            if None not in kinds and (
-                len(kinds) == 1
-                or not any(kind.startswith(("method:", "factory:")) for kind in kinds if kind is not None)
-            ):
-                safe[node] = safe[values[0]] if len(kinds) == 1 else "known"
+            if all(value in safe for value in values):
+                kinds.update(kind for value in values for kind in safe[value])
         elif isinstance(node, ast.Attribute):
-            kind = safe.get(node.value)
-            if kind == "module:os" and f"os.{node.attr}" in _FS_DATA_SOURCES:
-                safe[node] = "str"
-            elif kind == "module:pathlib" and node.attr in _DANGEROUS_CONSTRUCTORS:
-                safe[node] = "constructor:pathlib"
-            elif kind == "pathlib" and node.attr in {"parent", "parents"}:
-                safe[node] = "pathlib" if node.attr == "parent" else "pathlib_parents"
-            elif kind in {"pathlib", "constructor:pathlib"} and node.attr in _PATHLIB_PATH_RETURNING_CALLS:
-                safe[node] = "factory:pathlib"
-            elif kind is not None and node.attr in _BLOCKED_FS_CALLS and not kind.startswith("method:"):
-                safe[node] = "method:" + kind
-        elif isinstance(node, ast.Subscript) and safe.get(node.value) == "pathlib_parents":
-            safe[node] = "pathlib"
+            for kind in safe.get(node.value, ()):
+                if kind == "module:os" and f"os.{node.attr}" in _FS_DATA_SOURCES:
+                    kinds.add("str")
+                elif kind == "module:pathlib" and node.attr in _DANGEROUS_CONSTRUCTORS:
+                    kinds.add("constructor:pathlib")
+                elif kind == "pathlib" and node.attr in {"parent", "parents"}:
+                    kinds.add("pathlib" if node.attr == "parent" else "pathlib_parents")
+                elif kind == "pathlib" and node.attr in {"name", "stem", "suffix", "drive", "root", "anchor"}:
+                    kinds.add("str")
+                elif kind == "pathlib" and node.attr in {"parts", "suffixes"}:
+                    kinds.add("tuple" if node.attr == "parts" else "list")
+                elif kind in {"pathlib", "constructor:pathlib"} and node.attr in _PATHLIB_PATH_RETURNING_CALLS:
+                    kinds.add("factory:pathlib")
+                elif node.attr in _BLOCKED_FS_CALLS and not kind.startswith(("method:", "factory:")):
+                    kinds.add("method:" + kind)
+                else:
+                    kinds.clear()
+                    break
+        elif isinstance(node, ast.Subscript) and safe.get(node.value) == {"pathlib_parents"}:
+            kinds.add("pathlib")
         elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
-            kinds = {safe.get(node.left), safe.get(node.right)}
-            if "pathlib" in kinds and kinds <= {"pathlib", "str"}:
-                safe[node] = "pathlib"
-        elif isinstance(node, ast.Call) and safe.get(node.func) in {"constructor:pathlib", "factory:pathlib"}:
-            safe[node] = "pathlib"
+            left, right = safe.get(node.left, frozenset()), safe.get(node.right, frozenset())
+            if (
+                left
+                and right
+                and (left | right) <= {"pathlib", "str"}
+                and (left == {"pathlib"} or right == {"pathlib"})
+            ):
+                kinds.add("pathlib")
+        elif (
+            isinstance(node, ast.Call)
+            and safe.get(node.func)
+            and safe[node.func] <= {"constructor:pathlib", "factory:pathlib"}
+        ):
+            kinds.add("pathlib")
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            receiver = node.func.value
-            kind = safe.get(receiver)
-            if kind in {"str", "bytes"} and node.func.attr in string_results:
-                safe[node] = kind
-            elif kind in {"str", "bytes"} and node.func.attr in {"split", "rsplit", "splitlines"}:
-                safe[node] = "list"
-            elif kind in {"list", "dict", "set"} and node.func.attr == "copy":
-                safe[node] = kind
-            elif node.func.attr in {"read_text", "read_bytes"}:
-                if kind == "pathlib":
-                    safe[node] = "str" if node.func.attr == "read_text" else "bytes"
-            elif kind in {"pathlib", "constructor:pathlib"} and node.func.attr in _PATHLIB_PATH_RETURNING_CALLS:
-                safe[node] = "pathlib"
+            for kind in safe.get(node.func.value, ()):
+                if kind in {"str", "bytes"} and node.func.attr in string_results:
+                    kinds.add(kind)
+                elif kind in {"str", "bytes"} and node.func.attr in {"split", "rsplit", "splitlines"}:
+                    kinds.add("list")
+                elif kind in {"list", "dict", "set"} and node.func.attr == "copy":
+                    kinds.add(kind)
+                elif kind == "pathlib" and node.func.attr in {"read_text", "read_bytes"}:
+                    kinds.add("str" if node.func.attr == "read_text" else "bytes")
+                else:
+                    kinds.clear()
+                    break
+        if kinds:
+            safe[node] = frozenset(kinds)
     return safe
 
 
-def _local_helper_target_ids(tree: ast.Module, call_targets: dict[ast.Call, list[ast.expr]] | None = None) -> set[int]:
+def _local_helper_target_ids(
+    tree: ast.Module,
+    call_targets: dict[ast.Call, list[ast.expr]] | None = None,
+    wildcard_exports: dict[str, set[str]] | None = None,
+) -> set[int]:
     """Prove stable, preceding helpers; wildcard overrides require module-body definitions."""
     nodes = list(ast.walk(tree))
     if call_targets is None:
@@ -787,41 +959,9 @@ def _local_helper_target_ids(tree: ast.Module, call_targets: dict[ast.Call, list
     named_targets = [
         (node, target) for node, targets in call_targets.items() for target in targets if isinstance(target, ast.Name)
     ]
-    parents = {child: node for node in nodes for child in ast.iter_child_nodes(node)}
-    suites: dict[ast.AST, tuple[ast.AST, str]] = {
-        statement: (node, field)
-        for node in nodes
-        for field, value in ast.iter_fields(node)
-        if isinstance(value, list)
-        for statement in value
-        if isinstance(statement, ast.stmt)
-    }
+    parents, suites, enclosing_scope = _scope_resolver(tree, nodes)
     functions = (ast.FunctionDef, ast.AsyncFunctionDef)
-    comprehensions = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
-    scopes = (ast.Module, *functions, ast.Lambda, ast.ClassDef, *comprehensions)
     call_names = {target.id for _, target in named_targets}
-
-    def enclosing_scope(node: ast.AST) -> ast.AST:
-        child = node
-        parent = parents.get(child)
-        skipped_comprehension = None
-        walrus_target = isinstance(node, ast.Name) and isinstance(parent, ast.NamedExpr)
-        while parent is not None:
-            if isinstance(parent, ast.comprehension) and child is parent.iter:
-                container = parents[parent]
-                if isinstance(container, comprehensions) and parent is container.generators[0]:
-                    skipped_comprehension = container
-            if isinstance(parent, scopes):
-                if isinstance(parent, (*functions, ast.ClassDef)) and suites.get(child) != (parent, "body"):
-                    pass
-                elif isinstance(parent, ast.Lambda) and child is not parent.body:
-                    pass
-                elif isinstance(parent, comprehensions) and (parent is skipped_comprehension or walrus_target):
-                    pass
-                else:
-                    return parent
-            child, parent = parent, parents.get(parent)
-        return tree
 
     def local_lambdas(value: ast.expr) -> set[ast.Lambda] | None:
         if isinstance(value, ast.Lambda):
@@ -881,7 +1021,7 @@ def _local_helper_target_ids(tree: ast.Module, call_targets: dict[ast.Call, list
             for alias in node.names:
                 if alias.name == "*":
                     module = node.module if isinstance(node, ast.ImportFrom) else ""
-                    names = _FS_WILDCARD_BINDINGS.get(module or "", call_names)
+                    names = (wildcard_exports or {}).get(module or "", call_names)
                     wildcard_imports.add(node)
                     for name in names:
                         bind(scope, name, node)
@@ -976,36 +1116,25 @@ def _contains_parent_traversal(path_literal: str) -> bool:
 def _is_safe_imported_module_call(
     target: ast.expr,
     func_name: Optional[str],
-    tainted_vars: dict[str, set[str]],
-    receiver_source_cache: dict[ast.AST, set[str]],
-    safe_receiver_types: dict[ast.AST, str],
+    safe_receiver_types: dict[ast.AST, frozenset[str]],
 ) -> bool:
     """Exempt only known unrelated families or explicitly proven safe results."""
     if not func_name:
         return False
     if isinstance(target, ast.Name):
-        kind = safe_receiver_types.get(target, "")
-        if target.id == func_name or not kind.startswith(("method:", "factory:")):
+        kinds = safe_receiver_types.get(target, frozenset())
+        if target.id == func_name or not kinds or not all(kind.startswith(("method:", "factory:")) for kind in kinds):
             return False
-        family = kind.rsplit(":", 1)[-1]
-        return func_name not in _BLOCKED_FS_CALLS_BY_FAMILY.get(family, set())
-    if not isinstance(target, ast.Attribute):
+        kinds = frozenset(kind.split(":", 1)[-1] for kind in kinds)
+    elif isinstance(target, ast.Attribute):
+        kinds = safe_receiver_types.get(target.value, frozenset())
+    else:
         return False
-    # Check taint: does this receiver trace back to a dangerous library?
-    receiver = target.value
-    if safe_receiver_types.get(receiver) in {"str", "bytes", "list", "tuple", "dict", "set"}:
-        return True
-    taint_sources = _resolve_receiver_sources(receiver, tainted_vars, receiver_source_cache)
-    if taint_sources:
-        taint_families = {source.split(".")[0] for source in taint_sources}
-        if "os" in taint_families and func_name in _OS_BLOCKED_FS_CALLS:
-            return False
-        if "glob" in taint_families and func_name in _GLOB_BLOCKED_FS_CALLS:
-            return False
-        if "pathlib" in taint_families and func_name in _PATHLIB_BLOCKED_FS_CALLS:
-            return False
-    kind = safe_receiver_types.get(receiver)
-    return kind is not None and not kind.startswith(("method:", "factory:"))
+    return bool(kinds) and all(
+        not kind.startswith(("method:", "factory:"))
+        and func_name not in _BLOCKED_FS_CALLS_BY_FAMILY.get(kind.rsplit(":", 1)[-1], set())
+        for kind in kinds
+    )
 
 
 def _build_taint_set(tree: ast.AST, module_aliases: dict[str, set[str]]) -> dict[str, set[str]]:

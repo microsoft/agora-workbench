@@ -6,8 +6,10 @@ import inspect
 
 def _bootstrap_regex_helper():
     import ast
+    import builtins
     import copyreg
     import importlib.util
+    import inspect
     import re
     import sys
     import types
@@ -18,23 +20,58 @@ def _bootstrap_regex_helper():
 
     shell = get_ipython()
     name = "_agora_regex_" + uuid.uuid4().hex
-    spec = importlib.util.spec_from_file_location(name, re.__file__, submodule_search_locations=list(re.__path__))
-    if spec is None or spec.loader is None:
-        raise RuntimeError("Cannot load the trusted regex compiler")
-    package = importlib.util.module_from_spec(spec)
-    pattern_reducer = copyreg.dispatch_table.get(re.Pattern)
-    sys.modules[name] = package
+    pattern_type = type(re.compile(""))
+    pattern_reducer = copyreg.dispatch_table.get(pattern_type)
     try:
-        spec.loader.exec_module(package)
-        # Native entry points must not follow later mutations of shared _sre.
-        package._compiler._sre = types.SimpleNamespace(**vars(package._compiler._sre))
+        if hasattr(re, "__path__"):
+            spec = importlib.util.spec_from_file_location(
+                name, re.__file__, submodule_search_locations=list(re.__path__)
+            )
+            if spec is None or spec.loader is None:
+                raise RuntimeError("Cannot load the trusted regex compiler")
+            package = importlib.util.module_from_spec(spec)
+            sys.modules[name] = package
+            spec.loader.exec_module(package)
+            package._compiler._sre = types.SimpleNamespace(**vars(package._compiler._sre))
+        else:
+            # Before 3.11 the compiler/parser are separate, absolute imports.
+            # Give their fresh module graph its own import table and native API.
+            private_modules = {}
+            original_import = builtins.__import__
+            native = original_import("_sre")
+            native_copy = types.ModuleType("_sre")
+            native_copy.__dict__.update(vars(native))
+            private_modules["_sre"] = native_copy
+
+            def private_import(module, globals=None, locals=None, fromlist=(), level=0):
+                if level == 0 and module in {"re", "sre_compile", "sre_parse", "sre_constants", "_sre"}:
+                    return load_private(module)
+                return original_import(module, globals, locals, fromlist, level)
+
+            def load_private(module):
+                if module not in private_modules:
+                    spec = importlib.util.find_spec(module)
+                    if spec is None or spec.loader is None:
+                        raise RuntimeError("Cannot load the trusted regex compiler")
+                    source = spec.loader.get_source(module)
+                    if source is None or spec.origin is None:
+                        raise RuntimeError("Cannot read the trusted regex compiler")
+                    fresh = types.ModuleType(name + "_" + module)
+                    fresh.__file__ = spec.origin
+                    fresh.__builtins__ = dict(vars(builtins), __import__=private_import)
+                    private_modules[module] = fresh
+                    sys.modules[fresh.__name__] = fresh
+                    exec(compile(source, spec.origin, "exec"), fresh.__dict__)
+                return private_modules[module]
+
+            package = load_private("re")
     finally:
         if pattern_reducer is None:
-            copyreg.dispatch_table.pop(re.Pattern, None)
+            copyreg.dispatch_table.pop(pattern_type, None)
         else:
-            copyreg.dispatch_table[re.Pattern] = pattern_reducer
+            copyreg.dispatch_table[pattern_type] = pattern_reducer
         for module_name in tuple(sys.modules):
-            if module_name == name or module_name.startswith(name + "."):
+            if module_name == name or module_name.startswith((name + ".", name + "_")):
                 del sys.modules[module_name]
 
     private_compile = package.compile
@@ -43,6 +80,8 @@ def _bootstrap_regex_helper():
     string_type, bytes_type, integer_type = str, bytes, int
     type_error, value_error, input_rejected = TypeError, ValueError, InputRejected
     code_type = types.CodeType
+    can_replace_code = hasattr(code_type, "replace")
+    named_expr_type = getattr(ast, "NamedExpr", ())
     marker = "agora-regex-dispatch-" + uuid.uuid4().hex
     token_marker = "agora-regex-token-" + uuid.uuid4().hex
     token = object()
@@ -63,11 +102,14 @@ def _bootstrap_regex_helper():
         return compile_pattern if target is token else target
 
     def constant(value, node):
+        index = ast.Constant(value=0)
+        if sys.version_info < (3, 9):
+            index = ast.Index(value=index)
         return copy_location(
             ast.Subscript(
                 # Avoid constant folding into a string call before binding.
                 value=ast.List(elts=[ast.Constant(value=value)], ctx=ast.Load()),
-                slice=ast.Constant(value=0),
+                slice=index,
                 ctx=ast.Load(),
             ),
             node,
@@ -97,7 +139,7 @@ def _bootstrap_regex_helper():
                     pending.extend((target.body, target.orelse))
                 elif is_instance(target, ast.BoolOp):
                     pending.extend(target.values)
-                elif is_instance(target, ast.NamedExpr):
+                elif is_instance(target, named_expr_type):
                     pending.append(target.value)
             node = base_generic_visit(self, node)
             if selected:
@@ -119,7 +161,26 @@ def _bootstrap_regex_helper():
 
     def bind(value):
         if is_instance(value, code_type):
-            return value.replace(co_consts=tuple_type(bind(item) for item in value.co_consts))
+            constants = tuple_type(bind(item) for item in value.co_consts)
+            if can_replace_code:
+                return value.replace(co_consts=constants)
+            return code_type(
+                value.co_argcount,
+                value.co_kwonlyargcount,
+                value.co_nlocals,
+                value.co_stacksize,
+                value.co_flags,
+                value.co_code,
+                constants,
+                value.co_names,
+                value.co_varnames,
+                value.co_filename,
+                value.co_name,
+                value.co_firstlineno,
+                value.co_lnotab,
+                value.co_freevars,
+                value.co_cellvars,
+            )
         if is_instance(value, tuple_type):
             return tuple_type(bind(item) for item in value)
         if type_of(value) is string_type and value == marker:
@@ -130,8 +191,18 @@ def _bootstrap_regex_helper():
 
     original_run_code = shell.run_code
 
-    async def run_code(code_obj, *args, **kwargs):
-        return await original_run_code(bind(code_obj), *args, **kwargs)
+    if inspect.iscoroutinefunction(original_run_code):
+
+        async def async_run_code(code_obj, *args, **kwargs):
+            return await original_run_code(bind(code_obj), *args, **kwargs)
+
+        run_code = async_run_code
+    else:
+
+        def sync_run_code(code_obj, *args, **kwargs):
+            return original_run_code(bind(code_obj), *args, **kwargs)
+
+        run_code = sync_run_code
 
     shell.ast_transformers.append(RegexBinding())
     shell.run_code = run_code

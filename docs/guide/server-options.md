@@ -385,9 +385,14 @@ Unknown variables, factory results, unresolved attributes, mixed known/unknown
 branches, overridable parameter defaults, and values inherited from earlier
 cells no longer receive an exemption merely because no restricted source was
 found. Known restricted families retain their method-specific restrictions.
-Supported proofs include builtin literals, stable preceding module-body
+Supported proofs include builtin literals, preceding unconditional lexical
 bindings, unambiguous module imports, and a small catalog of known string and
-Path results. Conflicting writes or bindings invalidate a proof. Same-cell
+Path results (including string-valued `name`, `stem`, `suffix`, `drive`, `root`,
+and `anchor` properties). Unrelated scopes do not shadow these bindings.
+Conflicting reference writes or bindings invalidate a proof; a later explicit
+builtin value can establish a fresh data proof after a wildcard import. Wildcard
+exports come from the configured kernel interpreter, not the server's Python;
+when unavailable, screening remains conservative. Same-cell
 scope-proven local functions and lambdas retain their bare-call compatibility.
 
 For domain operations such as `frame.rename(...)` whose receiver cannot be
@@ -416,6 +421,9 @@ are supported, but their helper-valued results are not reusable callable aliases
 Kernel dispatch binds it independently of the mutable user namespace, including
 inside persisted function bodies. Its compiler uses private stdlib module state
 initialized before submitted cells, rather than a mutable `re.compile` alias.
+Both the legacy Python 3.6–3.10 module layout and the Python 3.11+ package layout
+use private compiler/parser state; the server's Python version does not need to
+match the configured kernel's version.
 This does not harden arbitrary Python introspection or kernel internals into a
 security boundary. Regex evaluation remains subject to normal execution limits.
 

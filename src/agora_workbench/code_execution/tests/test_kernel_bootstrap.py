@@ -11,9 +11,11 @@ These tests pin the generation-keyed scheme that makes every teardown path
 correct without the teardown path having to know about the bootstrap state.
 """
 
-import pytest
+import ast
 import sys
 from unittest.mock import AsyncMock, MagicMock
+
+import pytest
 
 from ..code_execution_models import CodeExecutionResult
 from ..server import CodeExecutionServer
@@ -22,7 +24,7 @@ from ..sessions.manager import (
     SessionManager,
 )
 from ..tool_registry import ToolDefinition, ToolParameter, ToolRegistry
-from ..sessions.regex import install_regex_helper
+from ..sessions.regex import REGEX_BOOTSTRAP, install_regex_helper
 
 
 @pytest.fixture
@@ -51,6 +53,57 @@ async def regex_kernel(manager, monkeypatch):
 
 
 class TestTrustedRegex:
+    def test_bootstrap_source_accepts_legacy_python_grammar(self):
+        ast.parse(REGEX_BOOTSTRAP, feature_version=(3, 6))
+
+    @pytest.mark.parametrize("version", ["3.6", "3.7", "3.8", "3.9", "3.10"])
+    async def test_legacy_kernelspec_startup(self, manager, version):
+        from jupyter_client.kernelspec import KernelSpecManager
+
+        kernel_name = "agora-legacy-" + version.replace(".", "")
+        if kernel_name not in KernelSpecManager().find_kernel_specs():
+            pytest.skip(f"No Python {version} legacy kernelspec configured")
+        manager.kernel_name = kernel_name
+        session_id = manager.create_session({}, "legacy-test", "test", {})
+        try:
+            stdout, stderr, success, _, _ = await manager.execute_code_for_session(
+                session_id, "import sys\nprint('%d.%d' % sys.version_info[:2])", timeout=30
+            )
+            assert success, stderr
+            assert stdout.strip() == version
+            source = (
+                "import re, _sre\n"
+                "original_compile, original_native = re.compile, _sre.compile\n"
+                "def changed(original):\n"
+                "    def wrapper(pattern, *args, **kwargs):\n"
+                "        if pattern == 'legacy-regex+': return 'mutated'\n"
+                "        return original(pattern, *args, **kwargs)\n"
+                "    return wrapper\n"
+                "re.compile = changed(original_compile)\n"
+                "_sre.compile = changed(original_native)\n"
+                "if sys.version_info < (3, 11):\n"
+                "    import sre_parse, sre_compile\n"
+                "    sre_parse.parse = changed(sre_parse.parse)\n"
+                "    sre_compile.compile = changed(sre_compile.compile)\n"
+                "globals()['agora_regex_compile'] = lambda *args: 'rebound'\n"
+                "def persisted():\n"
+                "    return agora_regex_compile('legacy-regex+')\n"
+                "print(persisted().pattern)"
+            )
+            stdout, stderr, success, _, _ = await manager.execute_code_for_session(session_id, source, timeout=30)
+            assert success, stderr
+            assert stdout.strip() == "legacy-regex+"
+            stdout, stderr, success, _, _ = await manager.execute_code_for_session(
+                session_id,
+                "print(persisted().fullmatch('legacy-regexxx').group())\n"
+                "print(agora_regex_compile(b'[A-Z]+', flags=2).fullmatch(b'abc').group())",
+                timeout=30,
+            )
+            assert success, stderr
+            assert stdout.splitlines() == ["legacy-regexxx", "b'abc'"]
+        finally:
+            await manager.aclose_session(session_id)
+
     async def test_selector_preserves_callers_frame_without_compiler_warnings(self, regex_kernel):
         _, stderr, success = await regex_kernel("import warnings\nwarnings.simplefilter('error', SyntaxWarning)")
         assert success, stderr

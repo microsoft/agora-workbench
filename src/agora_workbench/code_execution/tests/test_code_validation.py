@@ -1,8 +1,11 @@
 """Tests for code validation / filesystem screening in CodeExecutionServer."""
 
 import ast
+import importlib
 import os
-from unittest.mock import AsyncMock
+import sys
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -20,7 +23,18 @@ def server():
         description="Test environment",
         dependency_file="# empty",
     )
-    return CodeExecutionServer(server_config=config, auth_config=create_noop_auth_config())
+    instance = CodeExecutionServer(server_config=config, auth_config=create_noop_auth_config())
+    instance._kernel_wildcard_exports = {}
+    for name in ("os", "posix", "nt", "glob", "pathlib", "re"):
+        try:
+            module = importlib.import_module(name)
+        except ImportError:
+            instance._kernel_wildcard_exports[name] = set()
+            continue
+        instance._kernel_wildcard_exports[name] = set(
+            getattr(module, "__all__", [name for name in vars(module) if not name.startswith("_")])
+        )
+    return instance
 
 
 # =====================================================================
@@ -124,6 +138,82 @@ class TestBlockedModules:
 
 
 class TestReceiverAndRegexPolicy:
+    @pytest.mark.parametrize("receiver", ["os if enabled else Path('tmp')", "Path('tmp') if enabled else os"])
+    @pytest.mark.parametrize("member", ["replace", "remove", "iterdir", "rglob"])
+    def test_mixed_family_method_alias_matches_direct_call(self, server, receiver, member):
+        setup = "import os\nfrom pathlib import Path\n"
+        direct = server.validate_code(f"{setup}({receiver}).{member}('example')")[0]
+        alias = server.validate_code(f"{setup}f = ({receiver}).{member}\nf('example')")[0]
+        assert direct is False
+        assert alias is direct
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import workflow as os\ndef unrelated(os=None):\n    pass\nos.replace('a', 'b')",
+            "import workflow as os\ndef unrelated():\n    os = unknown\nx = os\nx.replace('a', 'b')",
+            "text = 'abc'\ndef unrelated():\n    text = unknown\ntext.replace('a', 'b')",
+            "def run(text):\n    text = 'abc'\n    return text.replace('a', 'b')",
+            "def run():\n    text = 'abc'\n    def nested():\n        return text.replace('a', 'b')\n    return nested()",
+            "from math import *\ntext = 'abc'\ntext.replace('a', 'b')",
+            "text = unknown\ntext = 'abc'\ntext.replace('a', 'b')",
+            "import workflow as os\ndef run():\n    global os\n    return os.replace('a', 'b')",
+            "text = 'abc'\nglobal text\ntext.replace('a', 'b')",
+            "def run():\n    text = 'abc'\n    def nested():\n        nonlocal text\n        return text.replace('a', 'b')",
+            "Path = unknown\nfrom math import *\nfrom pathlib import Path\nPath('report.csv').stem.replace('a', 'b')",
+        ],
+    )
+    def test_lexical_and_preceding_receiver_bindings(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "text = 'abc'\ndef run(text):\n    return text.replace('a', 'b')",
+            "text = 'abc'\ndef run():\n    return text.replace('a', 'b')\n    text = unknown",
+            "text = 'abc'\nfrom math import *\ntext.replace('a', 'b')",
+            "text = 'abc'\ndef run():\n    return text.replace('a', 'b')\ntext = unknown",
+            "text = 'abc'\nfor item in items:\n    text.replace('a', 'b')\n    text = unknown",
+            "text = 'abc'\nif enabled:\n    text = unknown\ntext.replace('a', 'b')",
+            "text = 'abc'\nfor item in items:\n    text.replace('a', 'b')\n    from math import *",
+            "text = 'abc'\ndef run():\n    global text\n    text = unknown\nrun()\ntext.replace('a', 'b')",
+        ],
+    )
+    def test_unproven_lexical_or_repeated_bindings_remain_screened(self, server, code):
+        assert server.validate_code(code)[0] is False
+
+    @pytest.mark.parametrize("member", ["name", "stem", "suffix", "drive", "root", "anchor"])
+    def test_proven_path_string_properties(self, server, member):
+        assert server.validate_code(
+            f"from pathlib import Path\nPath('report.csv').{member}.replace('report', 'summary')"
+        ) == (True, None)
+        assert server.validate_code(f"factory().{member}.replace('report', 'summary')")[0] is False
+
+    def test_configured_kernel_wildcard_exports_not_server_exports(self, server):
+        code = "def posix_spawn(value):\n    return value\nfrom os import *\nposix_spawn(1)"
+        server._kernel_wildcard_exports = {"os": {"popen"}}
+        assert server.validate_code(code) == (True, None)
+        server._kernel_wildcard_exports = {"os": {"popen", "posix_spawn"}}
+        assert server.validate_code(code)[0] is False
+        server._kernel_wildcard_exports = {}
+        assert server.validate_code(code)[0] is False
+
+    def test_configured_interpreter_export_probe(self):
+        exports = code_execution._read_kernel_wildcard_exports(sys.executable)
+        assert exports is not None
+        assert set(exports["os"]) == set(os.__all__)
+
+    def test_validation_uses_configured_interpreter(self, server, monkeypatch):
+        del server._kernel_wildcard_exports
+        server._python_executable = Path("/configured/kernel/python")
+        probe = MagicMock(return_value={"os": {"popen"}})
+        monkeypatch.setattr(code_execution, "_read_kernel_wildcard_exports", probe)
+        code = "def posix_spawn(value):\n    return value\nfrom os import *\nposix_spawn(1)"
+        assert server.validate_code(code) == (True, None)
+        probe.assert_called_once_with("/configured/kernel/python")
+        probe.return_value = None
+        assert server.validate_code(code)[0] is False
+
     @pytest.mark.parametrize("selector", ["{}", "{} if enabled else print", "{} or print", "chosen := {}"])
     @pytest.mark.parametrize(
         "target",
@@ -1130,12 +1220,9 @@ collect({'cost': 1})
 
     @pytest.mark.parametrize("receiver", ["os", "x"])
     def test_explicit_non_system_import_overrides_implicit_module(self, server, receiver):
-        assert (
-            server.validate_code(
-                f"import some_library as os\ndef unrelated(os=None):\n    pass\nx = os\n{receiver}.replace('a', 'b')"
-            )[0]
-            is False
-        )
+        assert server.validate_code(
+            f"import some_library as os\ndef unrelated(os=None):\n    pass\nx = os\n{receiver}.replace('a', 'b')"
+        ) == (True, None)
 
     @pytest.mark.parametrize(
         "code",
