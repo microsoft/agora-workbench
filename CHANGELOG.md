@@ -47,7 +47,12 @@ changes that require action from existing users. Each entry there states who is 
   configurations do not require changes. This change belongs in the next minor
   release, not a backward-compatible patch release
   ([#450](https://github.com/microsoft/agora-workbench/pull/450)).
-
+- Browser clients of code-execution and connector servers must explicitly set
+  `AuthConfig.allowed_origins` before using protected endpoints. Existing
+  development-mode and server-to-server restrictions remain in effect.
+  Custom object-transfer senders must supply `Content-Type: application/json`
+  alongside v2 headers; current built-in senders already do so
+  ([#448](https://github.com/microsoft/agora-workbench/pull/448)).
 
 ## [0.4.5] - 2026-11-10
 

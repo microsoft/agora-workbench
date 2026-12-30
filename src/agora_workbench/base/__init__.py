@@ -421,7 +421,7 @@ class BaseMCPServer(ABC):
 
         The base implementation provides:
         - MCP session ID extraction middleware
-        - Auth middleware (Bearer token validation with WWW-Authenticate)
+        - Auth middleware (browser-origin checks and Bearer token validation)
 
         Subclasses can override to add additional middleware or change behavior.
         """
@@ -454,13 +454,14 @@ class BaseMCPServer(ABC):
                 await self.app(scope, receive, send)
 
         class AuthMiddleware:
-            """Bearer token auth middleware with RFC 9728 WWW-Authenticate."""
+            """Browser-origin protection and auth with RFC 9728 WWW-Authenticate."""
 
             def __init__(self, app, server_instance, www_authenticate, require_authorization_header):
                 self.app = app
                 self.server_instance = server_instance
                 self.www_authenticate = www_authenticate.encode("utf-8") if www_authenticate else b""
                 self.require_authorization_header = require_authorization_header
+                self.allowed_origins = server_instance.auth_config.get_allowed_origins()
 
             async def __call__(self, scope, receive, send):
                 if scope["type"] != "http":
@@ -483,16 +484,26 @@ class BaseMCPServer(ABC):
                     await self.app(scope, receive, send)
                     return
 
+                request = Request(scope)
+                unauthenticated_access = self.server_instance._allows_unauthenticated_access()
+                if unauthenticated_access and not _is_trusted_host(request, self.server_instance._bind_host):
+                    await JSONResponse(
+                        {"error": "Untrusted Host header with unauthenticated access."},
+                        status_code=421,
+                    )(scope, receive, send)
+                    return
+
+                origins = [value for name, value in scope.get("headers", []) if name.lower() == b"origin"]
+                if origins and (len(origins) != 1 or origins[0].decode("latin-1") not in self.allowed_origins):
+                    await send(
+                        {"type": "http.response.start", "status": 403, "headers": [(b"content-type", b"text/plain")]}
+                    )
+                    await send({"type": "http.response.body", "body": b"Browser origin is not allowed."})
+                    return
+
                 # No-op identities cannot distinguish a trusted client from a
                 # browser submitting a request on behalf of an unrelated site.
-                if self.server_instance._allows_unauthenticated_access():
-                    request = Request(scope)
-                    if not _is_trusted_host(request, self.server_instance._bind_host):
-                        await JSONResponse(
-                            {"error": "Untrusted Host header with unauthenticated access."},
-                            status_code=421,
-                        )(scope, receive, send)
-                        return
+                if unauthenticated_access:
                     browser_headers = request.headers
                     fetch_sites = browser_headers.getlist("sec-fetch-site")
                     if (
