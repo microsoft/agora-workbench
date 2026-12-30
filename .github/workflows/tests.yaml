@@ -105,6 +105,7 @@ jobs:
           LEGACY_PIP: ${{ matrix.pip }}
         run: |
           uv run --locked --python 3.11 python - <<'PY'
+          import json
           import os
           import subprocess
           from pathlib import Path
@@ -127,6 +128,11 @@ jobs:
               python, '-m', 'ipykernel', 'install', '--prefix', str(Path('.compat/jupyter').resolve()),
               '--name', 'agora-legacy-' + os.environ['LEGACY_VERSION'].replace('.', ''),
           ], check=True)
+          if os.environ['LEGACY_VERSION'] == '3.6':
+              path = Path('.compat/jupyter/share/jupyter/kernels/agora-legacy-36/kernel.json')
+              spec = json.loads(path.read_text())
+              spec['env'] = {'LD_LIBRARY_PATH': str(Path(os.environ['LEGACY_PYTHON']).parent.parent / 'lib')}
+              path.write_text(json.dumps(spec))
           PY
 
       - name: Exercise actual legacy kernel and require a non-skipped result
