@@ -20,8 +20,9 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Lock
 from typing import Any, TYPE_CHECKING
 from urllib.parse import unquote, urlsplit
 
@@ -62,18 +63,122 @@ _LOCAL_READ_POLICIES: ContextVar[tuple[tuple["LocalFileFetcher", bool], ...]] = 
 )
 
 
+class _RetainedDirectoryHandles:
+    """Shared inode pins, initially owned by the snapshot's caller."""
+
+    def __init__(self, descriptors: list[int]):
+        self._descriptors = descriptors
+        self._owners = 1
+        self._lock = Lock()
+
+    def acquire(self) -> None:
+        with self._lock:
+            if not self._owners:
+                raise PermissionError("Local source provenance is no longer retained.")
+            self._owners += 1
+
+    def require_retained(self) -> None:
+        with self._lock:
+            if not self._owners:
+                raise PermissionError("Local source provenance is no longer retained.")
+
+    def release(self) -> None:
+        with self._lock:
+            if not self._owners:
+                return
+            self._owners -= 1
+            if self._owners:
+                return
+            descriptors, self._descriptors = self._descriptors, []
+        for descriptor in descriptors:
+            with suppress(OSError):
+                os.close(descriptor)
+
+    def __del__(self) -> None:
+        for descriptor in getattr(self, "_descriptors", ()):
+            with suppress(OSError):
+                os.close(descriptor)
+
+
 @dataclass(frozen=True)
 class _LocalReadSource:
     path: Path
     directories: frozenset[tuple[Path, int, int]]
+    handles: _RetainedDirectoryHandles = field(compare=False, repr=False)
 
 
-@dataclass
+class _LocalReadProvenance:
+    """One ownership share of possibly nested source snapshots."""
+
+    def __init__(self):
+        self._sources: set[_LocalReadSource] = set()
+
+    def __iter__(self) -> Iterator[_LocalReadSource]:
+        return iter(self._sources)
+
+    def __bool__(self) -> bool:
+        return bool(self._sources)
+
+    def add(self, source: _LocalReadSource) -> None:
+        if source not in self._sources:
+            source.handles.acquire()
+            try:
+                self._sources.add(source)
+            except BaseException:
+                source.handles.release()
+                raise
+
+    def copy(self) -> "_LocalReadProvenance":
+        copied = _LocalReadProvenance()
+        try:
+            for source in self:
+                copied.add(source)
+        except BaseException:
+            copied.close()
+            raise
+        return copied
+
+    def close(self) -> None:
+        sources, self._sources = self._sources, set()
+        for source in sources:
+            source.handles.release()
+
+    def __enter__(self) -> "_LocalReadProvenance":
+        return self
+
+    def __exit__(self, *_args: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        with suppress(Exception):
+            self.close()
+
+
 class _LocalReadCapture:
-    primary_locator: str
-    sources: set[_LocalReadSource]
-    primary_opened: bool = False
-    active: bool = True
+    def __init__(self, primary_locator: str):
+        self.primary_locator = primary_locator
+        self.sources = _LocalReadProvenance()
+        self.primary_opened = False
+        self.active = True
+        self._lock = Lock()
+
+    def record(self, source: _LocalReadSource, qualified_name: str | None) -> None:
+        with self._lock:
+            if self.active:
+                self.sources.add(source)
+                if qualified_name == self.primary_locator:
+                    self.primary_opened = True
+
+    def take_sources(self) -> _LocalReadProvenance:
+        with self._lock:
+            self.active = False
+            sources, self.sources = self.sources, _LocalReadProvenance()
+            return sources
+
+    def close(self) -> None:
+        with self._lock:
+            self.active = False
+            self.sources.close()
 
 
 _LOCAL_READ_CAPTURES: ContextVar[tuple[_LocalReadCapture, ...]] = ContextVar("agora_local_read_captures", default=())
@@ -632,27 +737,24 @@ class LocalFileFetcher(AssetFetcher):
     @staticmethod
     @contextmanager
     def _capture_read_provenance(primary_locator: str) -> Iterator[_LocalReadCapture]:
-        capture = _LocalReadCapture(primary_locator, set())
+        capture = _LocalReadCapture(primary_locator)
         token = _LOCAL_READ_CAPTURES.set((*_LOCAL_READ_CAPTURES.get(), capture))
         try:
             yield capture
         finally:
-            capture.active = False
+            capture.close()
             _LOCAL_READ_CAPTURES.reset(token)
 
     @staticmethod
     def _record_read_provenance(source: _LocalReadSource, *, qualified_name: str | None = None) -> None:
         for capture in _LOCAL_READ_CAPTURES.get():
-            if capture.active:
-                capture.sources.add(source)
-                if qualified_name == capture.primary_locator:
-                    capture.primary_opened = True
+            capture.record(source, qualified_name)
 
     @staticmethod
     def _snapshot_read_source(path: Path, *, parent_fd: int | None = None) -> _LocalReadSource:
-        """Capture directory ancestry from the opened parent when available."""
+        """Retain directory ancestry; the caller must release the initial handle ownership."""
         if os.name != "posix":
-            return _LocalReadSource(path, frozenset())
+            return _LocalReadSource(path, frozenset(), _RetainedDirectoryHandles([]))
         flags = (
             getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY))
             | getattr(os, "O_DIRECTORY", 0)
@@ -667,23 +769,27 @@ class LocalFileFetcher(AssetFetcher):
                     continue
                 break
             else:
-                return _LocalReadSource(path, frozenset())
+                return _LocalReadSource(path, frozenset(), _RetainedDirectoryHandles([]))
         else:
             current = os.dup(parent_fd)
         identities = set()
+        descriptors = []
         try:
             while True:
+                descriptors.append(current)
                 directory_stat = os.fstat(current)
                 identities.add((directory, directory_stat.st_dev, directory_stat.st_ino))
                 if directory == directory.parent:
                     break
                 next_fd = os.open("..", flags, dir_fd=current)
-                os.close(current)
                 current = next_fd
                 directory = directory.parent
-        finally:
-            os.close(current)
-        return _LocalReadSource(path, frozenset(identities))
+        except BaseException:
+            for descriptor in descriptors:
+                with suppress(OSError):
+                    os.close(descriptor)
+            raise
+        return _LocalReadSource(path, frozenset(identities), _RetainedDirectoryHandles(descriptors))
 
     async def fetch(self, qualified_name: str) -> bytes:
         """
@@ -852,6 +958,7 @@ class LocalFileFetcher(AssetFetcher):
             fetcher._validate_source_provenance(source, allow_reserved=allow_reserved)
 
     def _validate_source_provenance(self, source: _LocalReadSource, *, allow_reserved: bool) -> None:
+        source.handles.require_retained()
         self._validate_resolved_path(source.path, allow_reserved=allow_reserved)
         if os.name == "posix":
             root_index = next(
@@ -968,6 +1075,8 @@ class LocalFileFetcher(AssetFetcher):
         except BaseException:
             os.close(descriptor)
             raise
+        finally:
+            source.handles.release()
         return path, descriptor
 
     def _check_read_policies(self, path: Path, descriptor: int) -> None:

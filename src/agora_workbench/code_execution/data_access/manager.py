@@ -49,7 +49,7 @@ from .. import agent_guidance
 from ..types import AssetId
 from .artifact_resolvers import ArtifactResolver, SearchIndexArtifactResolver
 from .credentials import create_storage_credential
-from .fetchers import AssetFetcher, BlobFetcher, LocalFileFetcher, _LocalReadSource
+from .fetchers import AssetFetcher, BlobFetcher, LocalFileFetcher, _LocalReadProvenance
 
 LOGGER = logging.getLogger(__name__)
 _CATALOG_INTEGRATION_MANAGER_TOKEN = object()
@@ -281,7 +281,7 @@ class DataLakeDataManager:
 
         self._cache_dir = Path(tempfile.mkdtemp(prefix="data_lake_cache_"))
         self._cache_index: dict[tuple[str, str], Path] = {}
-        self._local_cache_sources: dict[Path, frozenset[_LocalReadSource]] = {}
+        self._local_cache_sources: dict[Path, _LocalReadProvenance] = {}
         self._cache_generation = 0
         self._full_cache_generation = 0
         self._transfer_options = transfer_options or TransferOptions()
@@ -456,97 +456,99 @@ class DataLakeDataManager:
         # the new generation, then fall through to a fresh resolution.
         for _ in range(2):
             cache_path = self._cache_index.get(cache_key)
-            if cache_path is None or not cache_path.exists():
+            if cache_path is None:
+                break
+            if not cache_path.exists():
+                self._remove_validated_cache_entry(cache_key, cache_path)
                 break
             validated_cache_path = cache_path
             options = transfer_options or self._transfer_options
-            local_sources = self._local_cache_sources.get(validated_cache_path, frozenset())
+            with self._lease_local_provenance(validated_cache_path) as local_sources:
 
-            def validate_local_sources() -> None:
-                if artifact_type == "local" and not local_sources:
-                    self._local_fetcher.validate_reference(artifact_id)
-                    raise PermissionError("Cached local source provenance is unavailable.")
-                for local_source in local_sources:
-                    if artifact_type == "local":
-                        self._local_fetcher._validate_source_provenance(local_source, allow_reserved=False)
-                    LocalFileFetcher._validate_read_policy_provenance(local_source)
+                def validate_local_sources() -> None:
+                    if artifact_type == "local" and not local_sources:
+                        self._local_fetcher.validate_reference(artifact_id)
+                        raise PermissionError("Cached local source provenance is unavailable.")
+                    for local_source in local_sources:
+                        if artifact_type == "local":
+                            self._local_fetcher._validate_source_provenance(local_source, allow_reserved=False)
+                        LocalFileFetcher._validate_read_policy_provenance(local_source)
 
-            if generation_scoped:
-                try:
-                    await self._get_blob_url_from_artifact_id(artifact_id)
-                except Exception as exc:
-                    if cache_was_invalidated():
-                        cache_generation = self._cache_generation
-                        full_cache_generation = self._full_cache_generation
-                        continue
-                    if not isinstance(exc, (ArtifactNotFoundError, PermissionDeniedError, PermissionError)):
-                        raise
-                    if self._cache_index.get(cache_key) == validated_cache_path:
-                        self._cache_index.pop(cache_key, None)
+                if generation_scoped:
                     try:
-                        validated_cache_path.unlink(missing_ok=True)
-                    except OSError:
-                        LOGGER.debug(
-                            "Failed to remove unauthorized catalog cache entry %s",
-                            validated_cache_path,
-                            exc_info=True,
-                        )
-                    raise
+                        await self._get_blob_url_from_artifact_id(artifact_id)
+                    except Exception as exc:
+                        if cache_was_invalidated():
+                            cache_generation = self._cache_generation
+                            full_cache_generation = self._full_cache_generation
+                            continue
+                        if not isinstance(exc, (ArtifactNotFoundError, PermissionDeniedError, PermissionError)):
+                            raise
+                        self._remove_validated_cache_entry(cache_key, validated_cache_path)
+                        try:
+                            validated_cache_path.unlink(missing_ok=True)
+                        except OSError:
+                            LOGGER.debug(
+                                "Failed to remove unauthorized catalog cache entry %s",
+                                validated_cache_path,
+                                exc_info=True,
+                            )
+                        raise
 
-            if not cache_was_invalidated():
-                validate_local_sources()
+                if not cache_was_invalidated():
+                    validate_local_sources()
 
-            async def validate_cached_file() -> tuple[int, int]:
-                check_transfer_cancelled(options, operation="download", resource=str(validated_cache_path))
-                cache_file = await _run_blocking_io(
-                    lambda: _open_cached_file_no_follow(validated_cache_path),
-                    options=options,
-                    operation="download",
-                    resource=str(validated_cache_path),
-                )
-                try:
-                    file_stat = await _run_blocking_io(
-                        lambda: os.fstat(cache_file.fileno()),
+                async def validate_cached_file() -> tuple[int, int]:
+                    check_transfer_cancelled(options, operation="download", resource=str(validated_cache_path))
+                    cache_file = await _run_blocking_io(
+                        lambda: _open_cached_file_no_follow(validated_cache_path),
                         options=options,
                         operation="download",
                         resource=str(validated_cache_path),
                     )
-                    check_transfer_size(
-                        file_stat.st_size,
+                    try:
+                        file_stat = await _run_blocking_io(
+                            lambda: os.fstat(cache_file.fileno()),
+                            options=options,
+                            operation="download",
+                            resource=str(validated_cache_path),
+                        )
+                        check_transfer_size(
+                            file_stat.st_size,
+                            options,
+                            operation="download",
+                            resource=str(validated_cache_path),
+                        )
+                        if options.expected_sha256 is not None:
+                            await hash_file(
+                                cache_file,
+                                options=options,
+                                context=context or RequestContext(),
+                                operation="download",
+                                resource=str(validated_cache_path),
+                            )
+                        return file_stat.st_dev, file_stat.st_ino
+                    finally:
+                        await _run_blocking_io(cache_file.close)
+
+                try:
+                    await await_transfer(
+                        validate_cached_file(),
                         options,
                         operation="download",
                         resource=str(validated_cache_path),
                     )
-                    if options.expected_sha256 is not None:
-                        await hash_file(
-                            cache_file,
-                            options=options,
-                            context=context or RequestContext(),
-                            operation="download",
-                            resource=str(validated_cache_path),
-                        )
-                    return file_stat.st_dev, file_stat.st_ino
-                finally:
-                    await _run_blocking_io(cache_file.close)
-
-            try:
-                await await_transfer(
-                    validate_cached_file(),
-                    options,
-                    operation="download",
-                    resource=str(validated_cache_path),
-                )
-            except Exception:
-                if not cache_was_invalidated():
-                    raise
-            else:
-                if not cache_was_invalidated():
-                    validate_local_sources()
-                    for local_source in local_sources:
-                        LocalFileFetcher._record_read_provenance(local_source)
-                    LOGGER.debug(f"Asset already cached: {cache_path}")
-                    return cache_path
-            self._remove_validated_cache_entry(cache_key, validated_cache_path)
+                except Exception:
+                    if not cache_was_invalidated():
+                        raise
+                else:
+                    if not cache_was_invalidated():
+                        validate_local_sources()
+                        for local_source in local_sources:
+                            LocalFileFetcher._record_read_provenance(local_source)
+                        LOGGER.debug(f"Asset already cached: {cache_path}")
+                        return cache_path
+                self._remove_validated_cache_entry(cache_key, validated_cache_path)
             cache_generation = self._cache_generation
             full_cache_generation = self._full_cache_generation
 
@@ -569,73 +571,78 @@ class DataLakeDataManager:
                 cache_salt=f"{full_cache_generation}:{cache_generation if generation_scoped else ''}:{secrets.token_hex(8)}",
             )
 
-            trusted_catalog_reference = self._catalog_managed_revision_access and generation_scoped
-            fallback_source = None
-            if LocalFileFetcher.is_local_reference(resource_url):
-                fallback_path = (
-                    LocalFileFetcher._parse_local_path(resource_url).resolve()
-                    if trusted_catalog_reference and self._catalog_resolved_local_paths
-                    else self._local_fetcher._validate_reference(resource_url, allow_reserved=trusted_catalog_reference)
-                )
-                LocalFileFetcher._validate_read_policy_references(str(fallback_path))
-                fallback_source = LocalFileFetcher._snapshot_read_source(fallback_path)
-
-            # Only a captured primary open supersedes the custom-I/O fallback.
-            try:
-                with LocalFileFetcher._capture_read_provenance(resource_url) as read_capture:
-                    bytes_written = await self._fetch_asset_to_file(
-                        resource_url,
-                        cache_path,
-                        context=context,
-                        transfer_options=transfer_options,
-                        trusted_catalog_reference=trusted_catalog_reference,
-                    )
-            except BaseException:
-                # This attempt owns only its unique, not-yet-published destination.
-                with suppress(OSError):
-                    cache_path.unlink(missing_ok=True)
-                raise
-            local_sources = read_capture.sources
-            if not read_capture.primary_opened and fallback_source is not None:
-                local_sources.add(fallback_source)
-
-            if cache_was_invalidated():
-                cache_path.unlink(missing_ok=True)
-                if fetch_attempt == 1:
-                    raise BackendUnavailableError(
-                        "Catalog authorization changed repeatedly during download.",
-                        resource_id=safe_artifact_reference(artifact_id),
-                        operation="download",
-                    )
-                cache_generation = self._cache_generation
-                full_cache_generation = self._full_cache_generation
-                continue
-
-            try:
-                for local_source in local_sources:
-                    if LocalFileFetcher.is_local_reference(resource_url) and not (
-                        trusted_catalog_reference and self._catalog_resolved_local_paths
-                    ):
-                        self._local_fetcher._validate_source_provenance(
-                            local_source, allow_reserved=trusted_catalog_reference
+            with ExitStack() as provenance_owners:
+                trusted_catalog_reference = self._catalog_managed_revision_access and generation_scoped
+                fallback_source = None
+                if LocalFileFetcher.is_local_reference(resource_url):
+                    fallback_path = (
+                        LocalFileFetcher._parse_local_path(resource_url).resolve()
+                        if trusted_catalog_reference and self._catalog_resolved_local_paths
+                        else self._local_fetcher._validate_reference(
+                            resource_url, allow_reserved=trusted_catalog_reference
                         )
-                    LocalFileFetcher._validate_read_policy_provenance(local_source)
-            except BaseException:
-                with suppress(OSError):
+                    )
+                    LocalFileFetcher._validate_read_policy_references(str(fallback_path))
+                    fallback_source = LocalFileFetcher._snapshot_read_source(fallback_path)
+                    provenance_owners.callback(fallback_source.handles.release)
+
+                # Only a captured primary open supersedes the custom-I/O fallback.
+                try:
+                    with LocalFileFetcher._capture_read_provenance(resource_url) as read_capture:
+                        bytes_written = await self._fetch_asset_to_file(
+                            resource_url,
+                            cache_path,
+                            context=context,
+                            transfer_options=transfer_options,
+                            trusted_catalog_reference=trusted_catalog_reference,
+                        )
+                        local_sources = provenance_owners.enter_context(read_capture.take_sources())
+                except BaseException:
+                    # This attempt owns only its unique, not-yet-published destination.
+                    with suppress(OSError):
+                        cache_path.unlink(missing_ok=True)
+                    raise
+                if not read_capture.primary_opened and fallback_source is not None:
+                    local_sources.add(fallback_source)
+
+                if cache_was_invalidated():
                     cache_path.unlink(missing_ok=True)
-                raise
+                    if fetch_attempt == 1:
+                        raise BackendUnavailableError(
+                            "Catalog authorization changed repeatedly during download.",
+                            resource_id=safe_artifact_reference(artifact_id),
+                            operation="download",
+                        )
+                    cache_generation = self._cache_generation
+                    full_cache_generation = self._full_cache_generation
+                    continue
 
-            # Publish immutable provenance and bytes in the matching tag namespace.
-            if local_sources:
-                self._local_cache_sources[cache_path] = frozenset(local_sources)
-            else:
-                self._local_cache_sources.pop(cache_path, None)
-            self._cache_index[cache_key] = cache_path
-            for local_source in local_sources:
-                LocalFileFetcher._record_read_provenance(local_source)
+                try:
+                    for local_source in local_sources:
+                        if LocalFileFetcher.is_local_reference(resource_url) and not (
+                            trusted_catalog_reference and self._catalog_resolved_local_paths
+                        ):
+                            self._local_fetcher._validate_source_provenance(
+                                local_source, allow_reserved=trusted_catalog_reference
+                            )
+                        LocalFileFetcher._validate_read_policy_provenance(local_source)
+                except BaseException:
+                    with suppress(OSError):
+                        cache_path.unlink(missing_ok=True)
+                    raise
 
-            LOGGER.debug(f"Cached asset to disk ({bytes_written} bytes)")
-            return cache_path
+                # Publish immutable provenance and bytes in the matching tag namespace.
+                old_path = self._cache_index.get(cache_key)
+                if local_sources:
+                    self._local_cache_sources[cache_path] = local_sources.copy()
+                self._cache_index[cache_key] = cache_path
+                if old_path is not None and old_path != cache_path:
+                    self._discard_local_provenance(old_path)
+                for local_source in local_sources:
+                    LocalFileFetcher._record_read_provenance(local_source)
+
+                LOGGER.debug(f"Cached asset to disk ({bytes_written} bytes)")
+                return cache_path
 
         raise AssertionError("bounded cache fetch loop exited unexpectedly")
 
@@ -647,6 +654,22 @@ class DataLakeDataManager:
         """Forget an invalidated cache entry without deleting a path in use."""
         if self._cache_index.get(cache_key) == path:
             self._cache_index.pop(cache_key, None)
+        self._discard_local_provenance(path)
+
+    def _lease_local_provenance(self, path: Path) -> _LocalReadProvenance:
+        provenance = self._local_cache_sources.get(path)
+        return provenance.copy() if provenance is not None else _LocalReadProvenance()
+
+    def _discard_local_provenance(self, path: Path) -> None:
+        if path not in self._cache_index.values():
+            provenance = self._local_cache_sources.pop(path, None)
+            if provenance is not None:
+                provenance.close()
+
+    def _clear_local_provenance(self) -> None:
+        for provenance in self._local_cache_sources.values():
+            provenance.close()
+        self._local_cache_sources.clear()
 
     async def _fetch_asset_to_file(
         self,
@@ -913,7 +936,8 @@ class DataLakeDataManager:
             if artifact_id_prefix is None or (cache_key[0] == "blob" and cache_key[1].startswith(artifact_id_prefix))
         ]
         for cache_key in keys:
-            self._cache_index.pop(cache_key, None)
+            path = self._cache_index.pop(cache_key)
+            self._discard_local_provenance(path)
 
     def cleanup(self) -> asyncio.Task[None] | None:
         """
@@ -931,7 +955,7 @@ class DataLakeDataManager:
         leaks the on-disk cache directory.
         """
         self._cache_index.clear()
-        self._local_cache_sources.clear()
+        self._clear_local_provenance()
 
         try:
             loop = asyncio.get_running_loop()
@@ -951,7 +975,7 @@ class DataLakeDataManager:
     async def aclose(self) -> None:
         """Async cleanup — preferred over sync cleanup() when inside an event loop."""
         self._cache_index.clear()
-        self._local_cache_sources.clear()
+        self._clear_local_provenance()
         try:
             await self._aclose_async_resources()
         finally:

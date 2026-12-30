@@ -7,6 +7,7 @@ streams assets directly to disk to avoid high memory usage.
 """
 
 import asyncio
+import os
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Awaitable, cast
@@ -39,6 +40,36 @@ def mock_storage_credential():
         mock_credential.close = AsyncMock()
         mock_factory.return_value = mock_credential
         yield mock_credential
+
+
+@pytest.fixture
+def directory_handles(monkeypatch):
+    watched = {}
+    original_open, original_dup, original_close = os.open, os.dup, os.close
+
+    def record(descriptor):
+        info = os.fstat(descriptor)
+        identity = (info.st_dev, info.st_ino)
+        if identity in watched:
+            watched[identity].add(descriptor)
+        return descriptor
+
+    def close(descriptor):
+        for handles in watched.values():
+            handles.discard(descriptor)
+        original_close(descriptor)
+
+    monkeypatch.setattr(os, "open", lambda *args, **kwargs: record(original_open(*args, **kwargs)))
+    monkeypatch.setattr(os, "dup", lambda descriptor: record(original_dup(descriptor)))
+    monkeypatch.setattr(os, "close", close)
+
+    def watch(path):
+        info = path.stat()
+        handles = set()
+        watched[(info.st_dev, info.st_ino)] = handles
+        return handles
+
+    return watch
 
 
 def create_mock_fetch_to_file(data: bytes):
@@ -176,6 +207,283 @@ class TestDataLakeDataManagerInit:
 
 
 class TestLocalAssetPolicy:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("end", ["invalidate", "cleanup", "aclose"])
+    async def test_cached_directory_handles_pin_deleted_origins(self, tmp_path, directory_handles, end):
+        directory = tmp_path / "origin"
+        directory.mkdir()
+        source = directory / "source.bin"
+        source.write_bytes(b"original")
+        identity = (directory.stat().st_dev, directory.stat().st_ino)
+        handles = directory_handles(directory)
+        manager = DataLakeDataManager(allowed_local_roots=[str(tmp_path)])
+        replacement_owner = None
+        try:
+            reference = f"<local>{source.as_uri()}</local>"
+            cached = await manager.get_cache_path(reference)
+            assert handles
+            source.unlink()
+            directory.rmdir()
+            assert await manager.get_cache_path(reference) == cached
+            directory.mkdir()
+            assert (directory.stat().st_dev, directory.stat().st_ino) != identity
+            replacement_owner = LocalFileFetcher(allowed_roots=[str(directory)])
+            with replacement_owner._read_policy(allow_reserved=False), pytest.raises(PermissionError, match="root"):
+                await manager.get_cache_path(reference)
+            if end == "invalidate":
+                manager.invalidate_cache_entries()
+            elif end == "cleanup":
+                cleanup = manager.cleanup()
+                if cleanup is not None:
+                    await cleanup
+            else:
+                await manager.aclose()
+            assert not handles
+        finally:
+            if replacement_owner is not None:
+                await replacement_owner.close()
+            await manager.aclose()
+
+    @pytest.mark.asyncio
+    async def test_overlapping_downloads_release_superseded_provenance(self, tmp_path, directory_handles):
+        directory = tmp_path / "origin"
+        directory.mkdir()
+        source = directory / "source.bin"
+        source.write_bytes(b"original")
+        handles = directory_handles(directory)
+        ready = [asyncio.Event(), asyncio.Event()]
+        publish = [asyncio.Event(), asyncio.Event()]
+        calls = []
+
+        class PausedFetcher(LocalFileFetcher):
+            async def fetch_to_file_result(self, *args, **kwargs):
+                index = len(calls)
+                calls.append(index)
+                result = await super().fetch_to_file_result(*args, **kwargs)
+                ready[index].set()
+                await publish[index].wait()
+                return result
+
+        manager = DataLakeDataManager(
+            allowed_local_roots=[str(tmp_path)],
+            extra_fetchers=[PausedFetcher(allowed_roots=[str(tmp_path)])],
+        )
+        reference = f"<local>{source.as_uri()}</local>"
+        tasks = [asyncio.create_task(manager.get_cache_path(reference)) for _ in range(2)]
+        try:
+            await asyncio.wait_for(asyncio.gather(*(event.wait() for event in ready)), 5)
+            # Each unfinished fetch still owns its fallback and actual-open snapshots.
+            assert len(handles) == 4
+            publish[0].set()
+            first = await asyncio.wait_for(tasks[0], 5)
+            assert len(handles) == 3
+            publish[1].set()
+            second = await asyncio.wait_for(tasks[1], 5)
+            assert first != second
+            assert first.read_bytes() == second.read_bytes() == b"original"
+            assert len(handles) == 1
+        finally:
+            for event in publish:
+                event.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await manager.aclose()
+        assert not handles
+
+    @pytest.mark.asyncio
+    async def test_missing_cache_file_releases_provenance_before_failed_refetch(self, tmp_path, directory_handles):
+        directory = tmp_path / "origin"
+        directory.mkdir()
+        source = directory / "source.bin"
+        source.write_bytes(b"original")
+        handles = directory_handles(directory)
+        manager = DataLakeDataManager(allowed_local_roots=[str(tmp_path)])
+        try:
+            reference = f"<local>{source.as_uri()}</local>"
+            cached = await manager.get_cache_path(reference)
+            assert handles
+            cached.unlink()
+            source.unlink()
+            directory.rmdir()
+            with pytest.raises(FileNotFoundError):
+                await manager.get_cache_path(reference)
+            assert not handles
+            assert not manager._local_cache_sources
+        finally:
+            await manager.aclose()
+
+    @pytest.mark.asyncio
+    async def test_inactive_child_capture_does_not_retain_directory_handles(self, tmp_path, directory_handles):
+        directory = tmp_path / "origin"
+        directory.mkdir()
+        source = directory / "source.bin"
+        source.write_bytes(b"original")
+        handles = directory_handles(directory)
+        finish = asyncio.Event()
+        children = []
+
+        class CopyingFetcher(LocalFileFetcher):
+            async def fetch_to_file_result(self, *args, **kwargs):
+                result = await super().fetch_to_file_result(*args, **kwargs)
+                children.append(asyncio.create_task(finish.wait()))
+                return result
+
+        manager = DataLakeDataManager(
+            allowed_local_roots=[str(tmp_path)],
+            extra_fetchers=[CopyingFetcher(allowed_roots=[str(tmp_path)])],
+        )
+        try:
+            await manager.get_cache_path(f"<local>{source.as_uri()}</local>")
+            assert handles
+            assert len(children) == 1 and not children[0].done()
+            manager.invalidate_cache_entries()
+            assert not handles
+        finally:
+            finish.set()
+            await asyncio.gather(*children, return_exceptions=True)
+            await manager.aclose()
+
+    @pytest.mark.asyncio
+    async def test_prefix_invalidation_releases_only_blob_directory_handles(self, tmp_path, directory_handles):
+        directory = tmp_path / "origin"
+        directory.mkdir()
+        source = directory / "source.bin"
+        source.write_bytes(b"original")
+        handles = directory_handles(directory)
+        manager = DataLakeDataManager(
+            allowed_local_roots=[str(tmp_path)],
+            artifact_resolver=_StubResolver({"catalog-v1:item": source.as_uri()}),
+        )
+        try:
+            reference = f"<local>{source.as_uri()}</local>"
+            cached = await manager.get_cache_path(reference)
+            await manager.get_cache_path("<blob>catalog-v1:item</blob>")
+            assert len(handles) == 2
+            manager.invalidate_cache_entries(artifact_id_prefix="catalog-v1:")
+            assert len(handles) == 1
+            source.unlink()
+            directory.rmdir()
+            assert await manager.get_cache_path(reference) == cached
+            manager.invalidate_cache_entries()
+            assert not handles
+        finally:
+            await manager.aclose()
+
+    def test_partial_directory_snapshot_failure_releases_handles(self, tmp_path, directory_handles, monkeypatch):
+        directory = tmp_path / "origin"
+        directory.mkdir()
+        handles = directory_handles(directory)
+        original_open = os.open
+
+        def fail_ancestor(path, *args, **kwargs):
+            if path == "..":
+                raise OSError("ancestor unavailable")
+            return original_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", fail_ancestor)
+        with pytest.raises(OSError, match="ancestor unavailable"):
+            LocalFileFetcher._snapshot_read_source(directory / "source.bin")
+        assert not handles
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["fetch", "fetch_to_file_result"])
+    async def test_uncached_local_reads_release_directory_handles(self, tmp_path, directory_handles, method):
+        directory = tmp_path / "origin"
+        directory.mkdir()
+        source = directory / "source.bin"
+        source.write_bytes(b"original")
+        handles = directory_handles(directory)
+        fetcher = LocalFileFetcher(allowed_roots=[str(tmp_path)])
+        try:
+            if method == "fetch":
+                assert await fetcher.fetch(source.as_uri()) == b"original"
+            else:
+                await fetcher.fetch_to_file_result(source.as_uri(), tmp_path / "copied.bin")
+            assert not handles
+        finally:
+            await fetcher.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("warm_inner", [False, True])
+    @pytest.mark.parametrize("end_inner", ["invalidate", "aclose"])
+    async def test_nested_provenance_shares_directory_handle_ownership(
+        self, tmp_path, directory_handles, warm_inner, end_inner
+    ):
+        directory = tmp_path / "dependency"
+        directory.mkdir()
+        dependency = directory / "source.bin"
+        dependency.write_bytes(b"dependency")
+        primary = tmp_path / "primary.bin"
+        primary.write_bytes(b"primary")
+        handles = directory_handles(directory)
+        inner = DataLakeDataManager(allowed_local_roots=[str(tmp_path)])
+        outer = DataLakeDataManager(allowed_local_roots=[str(tmp_path)])
+        dependency_reference = f"<local>{dependency.as_uri()}</local>"
+
+        async def nested_fetch(_qualified_name, dest_path):
+            cached_dependency = await inner.get_cache_path(dependency_reference)
+            dest_path.write_bytes(cached_dependency.read_bytes())
+            return dest_path.stat().st_size
+
+        try:
+            if warm_inner:
+                await inner.get_cache_path(dependency_reference)
+            reference = f"<local>{primary.as_uri()}</local>"
+            with patch.object(outer._local_fetcher, "fetch_to_file", new=nested_fetch):
+                cached = await outer.get_cache_path(reference)
+            assert len(handles) == 1
+            if end_inner == "invalidate":
+                inner.invalidate_cache_entries()
+            else:
+                await inner.aclose()
+            assert len(handles) == 1
+            dependency.unlink()
+            directory.rmdir()
+            assert await outer.get_cache_path(reference) == cached
+            assert cached.read_bytes() == b"dependency"
+            outer.invalidate_cache_entries()
+            assert not handles
+        finally:
+            await inner.aclose()
+            await outer.aclose()
+
+    @pytest.mark.asyncio
+    async def test_inflight_cache_validation_keeps_its_provenance_lease(self, tmp_path, directory_handles):
+        directory = tmp_path / "origin"
+        directory.mkdir()
+        source = directory / "source.bin"
+        source.write_bytes(b"original")
+        handles = directory_handles(directory)
+        manager = DataLakeDataManager(allowed_local_roots=[str(tmp_path)])
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        task = None
+
+        async def pause_validation(*args, **kwargs):
+            result = await await_transfer(*args, **kwargs)
+            entered.set()
+            await release.wait()
+            return result
+
+        try:
+            reference = f"<local>{source.as_uri()}</local>"
+            await manager.get_cache_path(reference)
+            with patch("agora_workbench.code_execution.data_access.manager.await_transfer", new=pause_validation):
+                task = asyncio.create_task(manager.get_cache_path(reference))
+                await asyncio.wait_for(entered.wait(), timeout=5)
+                manager.invalidate_cache_entries()
+                assert handles
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=5)
+                assert not handles
+        finally:
+            release.set()
+            if task is not None:
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            await manager.aclose()
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("artifact_id", ["catalog-v1:shared", "legacy-shared"])
     @pytest.mark.parametrize("local_first", [False, True])
@@ -1236,9 +1544,12 @@ class TestGetCachePath:
     """Test get_cache_path functionality."""
 
     @pytest.mark.asyncio
-    async def test_cancelled_completion_hook_discards_unpublished_destination(self, tmp_path):
-        source = tmp_path / "source.bin"
+    async def test_cancelled_completion_hook_discards_unpublished_destination(self, tmp_path, directory_handles):
+        directory = tmp_path / "origin"
+        directory.mkdir()
+        source = directory / "source.bin"
         source.write_bytes(b"payload")
+        handles = directory_handles(directory)
         committed = asyncio.Event()
         release = asyncio.Event()
 
@@ -1264,6 +1575,7 @@ class TestGetCachePath:
                 await asyncio.wait_for(task, timeout=5)
             assert not destinations[0].exists()
             assert manager._local_cache_sources == {}
+            assert not handles
         finally:
             release.set()
             if not task.done():
@@ -1274,9 +1586,14 @@ class TestGetCachePath:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("stop_kind", ["failure", "cancel"])
     @pytest.mark.parametrize("peer_state", ["in-flight", "published"])
-    async def test_post_commit_failure_preserves_other_downloads(self, tmp_path, stop_kind, peer_state):
-        source = tmp_path / "source.bin"
+    async def test_post_commit_failure_preserves_other_downloads(
+        self, tmp_path, directory_handles, stop_kind, peer_state
+    ):
+        directory = tmp_path / "origin"
+        directory.mkdir()
+        source = directory / "source.bin"
         source.write_bytes(b"payload")
+        handles = directory_handles(directory)
         failed_committed = asyncio.Event()
         pending_committed = asyncio.Event()
         release_failed = asyncio.Event()
@@ -1335,6 +1652,7 @@ class TestGetCachePath:
             assert await manager.get_cache_path("<blob>shared</blob>") == completed
             assert await manager.get_cache_path("<blob>kept</blob>") == kept
             assert set(manager._cache_dir.iterdir()) == {kept, completed}
+            assert len(handles) == 2
         finally:
             release_failed.set()
             release_pending.set()
@@ -1343,6 +1661,7 @@ class TestGetCachePath:
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             await manager.aclose()
+        assert not handles
 
     @pytest.mark.asyncio
     async def test_fetch_and_cache_blob(self):

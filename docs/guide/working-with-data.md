@@ -152,9 +152,13 @@ immutable canonical source paths captured during authorized inherited local
 opens, including local sources resolved through blob tags. Provenance also
 captures ancestor-directory identities and compares them with retained roots,
 so replacing a directory cannot authorize bytes from a different directory
-that later occupies its pathname. Cache authorization does not re-resolve those
-paths or reopen source directories after rename, symlink, or working-directory
-changes.
+that later occupies its pathname. Directory handles pin these identities while
+an indexed cache entry, enclosing download, or in-flight cache read owns the
+provenance, including after a source directory is deleted. Handles are released
+when the last provenance owner finishes; invalidating or closing one manager does not
+revoke another manager's shared provenance. Cache authorization does not
+re-resolve those paths or reopen source directories after rename, symlink, or
+working-directory changes.
 Each fetch commits a distinct cache file so concurrent downloads cannot replace
 the bytes associated with an earlier source snapshot.
 Failed or cancelled fetches discard only their assigned unpublished destination,
