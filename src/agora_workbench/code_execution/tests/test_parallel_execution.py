@@ -344,7 +344,8 @@ async def test_parallel_inputs_preserve_blank_templates(test_server, code):
         ("from __future__ import annotations\ncandidate = value", {"value": "/etc/private.csv"}, "outside the allowed"),
     ],
 )
-async def test_parallel_future_bindings_preserve_validation(test_server, code, input_values, error):
+async def test_parallel_future_bindings_preserve_validation(test_server, monkeypatch, code, input_values, error):
+    monkeypatch.setattr(test_server.server_config, "allow_unsafe_batch_exports", True)
     parent_id = test_server.session_manager.create_session(
         data={}, user_identity="test_user", user_token="test-token", token_claims={}
     )

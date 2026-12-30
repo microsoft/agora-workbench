@@ -155,8 +155,10 @@ class TestBasicValidation:
         "code",
         [
             '"λ docs"; from __future__ import annotations; π = "<blob>example</blob>"',
-            '"""module\ndocs"""\r\nfrom __future__ import (\r\n annotations,\r\n)\r\n'
-            'path = ("<blob>" # comment\r\n "example</blob>")',
+            (
+                '"""module\ndocs"""\r\nfrom __future__ import (\r\n annotations,\r\n)\r\n'
+                'path = ("<blob>" # comment\r\n "example</blob>")'
+            ),
             "path = f\"{'<blob>example</blob>'}\"",
             "π = f\"λ {str('<blob>example</blob>')}\"",
             'path = f"""{(\n\'<blob>\'\n\'example</blob>\'\n)}"""',

@@ -256,17 +256,21 @@ async def test_public_execution_recovers_shadowed_import(test_server, monkeypatc
             "from __future__ import barry_as_FLUFL\ncalls = 0\nget_ipython = None\nIPython = 'sentinel'\n" + shadow
         )
         assert initial["success"] is True, initial.get("error")
-        normal = await submit("print(1 <> 2, calls, get_ipython is None, IPython == 'sentinel')")
+        normal = await submit("print(1 <> 2, calls, IPython == 'sentinel')")
         assert normal["success"] is True, normal.get("error")
-        assert normal["stdout"].strip() == "True 0 True True"
-        hygiene = await submit(
+        assert normal["stdout"].strip() == "True 0 True"
+        # Inspect restricted kernel state through the trusted test harness.
+        stdout, stderr, success, _, _ = await test_server.session_manager.execute_code_for_session(
+            session_id,
+            "assert get_ipython is None\n"
             "probe_prefix = '__agora_' + 'compiler_flags_'\n"
             "assert not any(name.startswith(probe_prefix) for name in globals())\n"
             "assert not any(probe_prefix in line for line in In)\n"
-            "print(calls)"
+            "print(calls)",
+            timeout=10,
         )
-        assert hygiene["success"] is True, hygiene.get("error")
-        assert hygiene["stdout"].strip() == "0"
+        assert success is True, stderr
+        assert stdout.strip() == "0"
         blocked = await submit("assert 1 <> 2\nimport os\nos.listdir('.')")
         assert blocked["success"] is False
         assert "not allowed" in blocked["error"]

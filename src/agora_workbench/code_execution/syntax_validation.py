@@ -91,7 +91,7 @@ def _add_legacy_end_locations(tree, code):
     statement_end = None
     for token in tokenize.generate_tokens(reader.readline):
         start, end = byte_position(token.start), byte_position(token.end)
-        if token.type == tokenize.STRING:
+        if token.type in (tokenize.STRING, getattr(tokenize, "FSTRING_MIDDLE", None)):
             if string_start is None:
                 string_start = start
             string_end = end
