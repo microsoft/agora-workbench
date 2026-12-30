@@ -98,6 +98,200 @@ async def test_execute_code_resumes_explicit_execution_session(test_server):
 
 
 @pytest.mark.asyncio
+async def test_public_asset_resolution_preserves_future_annotations(test_server, tmp_path, monkeypatch):
+    session_id = test_server.session_manager.create_session(
+        data={},
+        user_identity="test-user-oid@test-tenant-id",
+        user_token="fresh-token",
+        token_claims={"oid": "test-user-oid", "tid": "test-tenant-id"},
+    )
+    session = test_server.session_manager.get_session(session_id)
+    asset = tmp_path / "asset.txt"
+    asset.write_text("resolved asset", encoding="utf-8")
+    resolve = AsyncMock(return_value=asset)
+    monkeypatch.setattr(session.data_manager, "get_cache_path", resolve)
+    monkeypatch.setattr(test_server, "_ALLOWED_PATH_PREFIXES", (str(tmp_path),))
+    set_current_user_identity("test-user-oid@test-tenant-id")
+    set_current_request_token("fresh-token")
+    set_current_token_claims({"oid": "test-user-oid", "tid": "test-tenant-id"})
+
+    try:
+        execute = execution_defaults.build_tool(test_server)
+        payload = json.loads(
+            await execute(
+                ctx=SimpleNamespace(session_id=None),
+                execution_session_id=session_id,
+                code='"""module docs"""\nfrom __future__ import (annotations,)\n'
+                "path = '<blob>example</blob>'\n"
+                "def label(value: Unresolved): pass\n"
+                "print(path.read_text())\nprint(label.__annotations__['value'])",
+            )
+        )
+
+        assert payload["success"] is True, payload.get("error")
+        assert "resolved asset" in payload["stdout"]
+        assert "Unresolved" in payload["stdout"]
+        resolve.assert_awaited_once_with("<blob>example</blob>")
+    finally:
+        set_current_session(None)
+        set_current_user_identity(None)
+        set_current_request_token(None)
+        set_current_token_claims(None)
+        await test_server.session_manager.aclose_session(session_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("execution_mode", ["sync", "async_only", "adaptive"])
+@pytest.mark.parametrize("first_fails", [False, True])
+async def test_public_execution_preserves_session_future_grammar(test_server, monkeypatch, execution_mode, first_fails):
+    monkeypatch.setattr(test_server.server_config, "execution_mode", execution_mode)
+    monkeypatch.setattr(test_server.server_config, "promotion_threshold_s", 0.01)
+    session_id = test_server.session_manager.create_session(
+        data={},
+        user_identity="test-user-oid@test-tenant-id",
+        user_token="fresh-token",
+        token_claims={"oid": "test-user-oid", "tid": "test-tenant-id"},
+    )
+    fresh_id = None
+    execute = execution_defaults.build_tool(test_server)
+
+    async def submit(code, execution_session_id=session_id):
+        set_current_user_identity("test-user-oid@test-tenant-id")
+        set_current_request_token("fresh-token")
+        set_current_token_claims({"oid": "test-user-oid", "tid": "test-tenant-id"})
+        payload = json.loads(
+            await execute(
+                ctx=SimpleNamespace(session_id=None),
+                execution_session_id=execution_session_id,
+                code=code,
+                timeout=10,
+            )
+        )
+        if "job_id" in payload:
+            payload = await test_server.session_manager.await_background_job(payload["job_id"])
+        return payload
+
+    try:
+        initial_code = "from __future__ import barry_as_FLUFL"
+        if first_fails:
+            initial_code += "\nraise ValueError('expected')"
+        initial = await submit(initial_code)
+        assert initial["success"] is not first_fails, initial.get("error")
+        native = await test_server.session_manager.execute_code_for_session(session_id, "print(1 <> 2)", timeout=10)
+        assert native[2] is True, native[1]
+        assert native[0].strip() == "True"
+
+        follow_up = await submit("print(1 <> 2)")
+        assert follow_up["success"] is True, follow_up.get("error")
+        assert follow_up["stdout"].strip() == "True"
+
+        blocked = await submit("assert 1 <> 2\nimport os\nos.listdir('.')")
+        assert blocked["success"] is False
+        assert "not allowed" in blocked["error"]
+        incompatible = await submit("print(1 != 2)")
+        assert incompatible["success"] is False
+        assert "SyntaxError" in incompatible["error"]
+
+        fresh_id = test_server.session_manager.create_session(
+            data={},
+            user_identity="test-user-oid@test-tenant-id",
+            user_token="fresh-token",
+            token_claims={"oid": "test-user-oid", "tid": "test-tenant-id"},
+        )
+        fresh = await submit("print(1 <> 2)", fresh_id)
+        assert fresh["success"] is False
+        assert "SyntaxError" in fresh["error"]
+
+        await test_server.session_manager._shutdown_kernel(session_id)
+        restarted = await submit("print(1 <> 2)")
+        assert restarted["success"] is False
+        assert "SyntaxError" in restarted["error"]
+        normal = await submit("print(1 != 2)")
+        assert normal["success"] is True, normal.get("error")
+        assert normal["stdout"].strip() == "True"
+    finally:
+        set_current_session(None)
+        set_current_user_identity(None)
+        set_current_request_token(None)
+        set_current_token_claims(None)
+        await test_server.session_manager.aclose_session(session_id)
+        if fresh_id is not None:
+            await test_server.session_manager.aclose_session(fresh_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("execution_mode", ["sync", "async_only", "adaptive"])
+@pytest.mark.parametrize(
+    "shadow",
+    [
+        "__import__ = None",
+        "def __import__(*args, **kwargs):\n    global calls\n    calls += 1\n    raise RuntimeError('shadow called')",
+    ],
+    ids=["noncallable", "callable"],
+)
+async def test_public_execution_recovers_shadowed_import(test_server, monkeypatch, execution_mode, shadow):
+    monkeypatch.setattr(test_server.server_config, "execution_mode", execution_mode)
+    monkeypatch.setattr(test_server.server_config, "promotion_threshold_s", 0.01)
+    session_id = test_server.session_manager.create_session(
+        data={},
+        user_identity="test-user-oid@test-tenant-id",
+        user_token="fresh-token",
+        token_claims={"oid": "test-user-oid", "tid": "test-tenant-id"},
+    )
+    execute = execution_defaults.build_tool(test_server)
+
+    async def submit(code):
+        set_current_user_identity("test-user-oid@test-tenant-id")
+        set_current_request_token("fresh-token")
+        set_current_token_claims({"oid": "test-user-oid", "tid": "test-tenant-id"})
+        payload = json.loads(
+            await execute(ctx=SimpleNamespace(session_id=None), execution_session_id=session_id, code=code, timeout=10)
+        )
+        if "job_id" in payload:
+            payload = await test_server.session_manager.await_background_job(payload["job_id"])
+        return payload
+
+    try:
+        initial = await submit(
+            "from __future__ import barry_as_FLUFL\ncalls = 0\nget_ipython = None\nIPython = 'sentinel'\n" + shadow
+        )
+        assert initial["success"] is True, initial.get("error")
+        normal = await submit("print(1 <> 2, calls, IPython == 'sentinel')")
+        assert normal["success"] is True, normal.get("error")
+        assert normal["stdout"].strip() == "True 0 True"
+        # Inspect restricted kernel state through the trusted test harness.
+        stdout, stderr, success, _, _ = await test_server.session_manager.execute_code_for_session(
+            session_id,
+            "assert get_ipython is None\n"
+            "probe_prefix = '__agora_' + 'compiler_flags_'\n"
+            "assert not any(name.startswith(probe_prefix) for name in globals())\n"
+            "assert not any(probe_prefix in line for line in In)\n"
+            "print(calls)",
+            timeout=10,
+        )
+        assert success is True, stderr
+        assert stdout.strip() == "0"
+        blocked = await submit("assert 1 <> 2\nimport os\nos.listdir('.')")
+        assert blocked["success"] is False
+        assert "not allowed" in blocked["error"]
+        blocked_path = await submit("assert 1 <> 2\npath = '/outside-policy.txt'")
+        assert blocked_path["success"] is False
+        assert "outside the allowed directories" in blocked_path["error"]
+        repair = await submit("del __import__, get_ipython, IPython\nprint(1 <> 2)")
+        assert repair["success"] is True, repair.get("error")
+        assert repair["stdout"].strip() == "True"
+        final = await submit("print(calls, 1 <> 2)")
+        assert final["success"] is True, final.get("error")
+        assert final["stdout"].strip() == "0 True"
+    finally:
+        set_current_session(None)
+        set_current_user_identity(None)
+        set_current_request_token(None)
+        set_current_token_claims(None)
+        await test_server.session_manager.aclose_session(session_id)
+
+
+@pytest.mark.asyncio
 async def test_execute_code_holds_session_resources_through_asset_resolution(test_server, tmp_path):
     session_id = test_server.session_manager.create_session(
         data={},
@@ -448,11 +642,13 @@ async def test_runtime_error(test_server, simple_code_samples):
 
 @pytest.mark.asyncio
 async def test_syntax_error(test_server, simple_code_samples):
-    """Test that syntax errors are captured."""
+    """Test that syntax errors are reported as validation errors."""
     result = await test_server.execute_code_isolated(simple_code_samples["syntax_error"], timeout=10)
 
     assert result.success is False
-    assert "SyntaxError" in result.stderr or "unterminated" in result.stderr.lower()
+    assert "SyntaxError" in result.error
+    assert "line 1" in result.error
+    assert result.stderr == ""
 
 
 @pytest.mark.asyncio

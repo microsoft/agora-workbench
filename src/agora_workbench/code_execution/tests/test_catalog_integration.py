@@ -3471,13 +3471,15 @@ async def test_refreshed_session_token_updates_catalog_request_context_and_autho
 
 
 async def test_validated_refresh_claims_replace_stale_catalog_claims(tmp_path):
+    from agora_workbench.code_execution.auth import create_entra_auth_config
+
     integration = CatalogIntegration(
         ResourceLease(_LifecycleProvider()),
         authorizer_factory=lambda context: _PerUserAuthorizer("source"),
     )
     server = CodeExecutionServer(
         _server_config(tmp_path),
-        auth_config=create_noop_auth_config(),
+        auth_config=create_entra_auth_config(client_id="test-client-id", tenant_id="tenant"),
         catalog=integration,
     )
     session_id = server.session_manager.create_session(
