@@ -32,6 +32,15 @@ Endpoints:
 | `GET /` | Serves `static/index.html` |
 | `GET /healthz` | Liveness probe |
 
+### Remote browser authentication
+
+Remote readers use the [browser sign-in flow](#remote-authentication) below.
+The application validates their delegated bearer tokens before issuing stream
+cookies; proxy identity headers and the former
+`ACTIVITY_UI_TRUST_PROXY_IDENTITY` setting do not grant browser access.
+Local development with `ACTIVITY_UI_AUTH_DISABLED=true` remains unchanged and
+must be limited to trusted users.
+
 ## Architecture
 
 ```

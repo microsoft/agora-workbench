@@ -160,7 +160,7 @@ else
     az ad sp create --id "$MCP_APP_ID" --output none 2>/dev/null || true
 fi
 
-# Set Application ID URI (keep api://<appId> for EasyAuth + scoped URI for lookup)
+# Set Application ID URI for exposed scopes and app lookup.
 echo "   Setting identifier URI ($MCP_IDENTIFIER_URI)..."
 az ad app update --id "$MCP_APP_ID" \
     --identifier-uris "api://$MCP_APP_ID" "$MCP_IDENTIFIER_URI" \

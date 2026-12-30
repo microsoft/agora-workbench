@@ -30,6 +30,7 @@ from . import environment_builders
 from . import asset_provisioner
 from . import code_execution as execution_defaults
 from . import batch_exports
+from .code_extraction import insert_asset_preamble
 from .sidecar import SidecarManager
 from .code_execution_models import (
     CodeExecutionResult,
@@ -352,7 +353,10 @@ class CodeExecutionServer(BaseMCPServer):
 
         self.working_dir = working_dir
         self._python_executable: Optional[Path] = None
+        self._environment_init_lock = asyncio.Lock()
         self._environment_ready = False
+        self._wildcard_exports_task: asyncio.Task | None = None
+        self._kernel_wildcard_exports: dict[str, set[str]] = {}
 
         # Best-effort activity publisher (silent no-op when ACTIVITY_UI_URL is unset).
         from .activity_publisher import ActivityPublisher
@@ -481,35 +485,51 @@ class CodeExecutionServer(BaseMCPServer):
     # ========================================================================
 
     async def _ensure_environment(self):
-        """Ensure the Python environment exists, build if necessary."""
-        if self._environment_ready:
-            return
+        """Initialize interpreter, metadata and assets once; interrupted attempts can retry."""
+        async with self._environment_init_lock:
+            if self._environment_ready:
+                return
 
-        config = self.server_config
+            config = self.server_config
 
-        expected_python = config.get_python_path()
-        build_marker = config.get_build_dir() / ".env_build_complete"
-        environment_complete = expected_python.exists() and (config.type != "uv" or build_marker.exists())
-        if environment_complete:
-            self._python_executable = expected_python
+            expected_python = config.get_python_path()
+            build_marker = config.get_build_dir() / ".env_build_complete"
+            environment_complete = expected_python.exists() and (config.type != "uv" or build_marker.exists())
+            if environment_complete:
+                self._python_executable = expected_python
+                LOGGER.info(f"Found existing environment: {self._python_executable}")
+            elif config.auto_build:
+                # Build environment if auto_build is enabled
+                LOGGER.info(f"Building {config.type} environment: {config.name}")
+                await self._build_environment(config)
+                self._python_executable = config.get_python_path()
+                LOGGER.info(f"Environment built successfully: {self._python_executable}")
+            else:
+                raise RuntimeError(
+                    f"Python environment not found or incomplete at {expected_python} and auto_build is disabled. "
+                    f"Either build the environment manually or set auto_build=True in ServerConfig."
+                )
+
+            if self._wildcard_exports_task is None or self._wildcard_exports_task.cancelled():
+                self._wildcard_exports_task = asyncio.create_task(
+                    asyncio.to_thread(execution_defaults._read_kernel_wildcard_exports, str(self._python_executable))
+                )
+                self._wildcard_exports_task.add_done_callback(
+                    lambda task: task.exception() if not task.cancelled() else None
+                )
+            try:
+                # Cancellation leaves the in-flight probe available to the next initializer.
+                wildcard_exports = (await asyncio.shield(self._wildcard_exports_task)) or {}
+            except Exception:
+                self._wildcard_exports_task = None
+                raise
+
+            # Provision large assets before declaring the environment ready.
+            if config.assets and config.auto_provision:
+                await asset_provisioner.provision_assets(config)
+            self._kernel_wildcard_exports = wildcard_exports
             self._environment_ready = True
-            LOGGER.info(f"Found existing environment: {self._python_executable}")
-        elif config.auto_build:
-            # Build environment if auto_build is enabled
-            LOGGER.info(f"Building {config.type} environment: {config.name}")
-            await self._build_environment(config)
-            self._python_executable = config.get_python_path()
-            self._environment_ready = True
-            LOGGER.info(f"Environment built successfully: {self._python_executable}")
-        else:
-            raise RuntimeError(
-                f"Python environment not found or incomplete at {expected_python} and auto_build is disabled. "
-                f"Either build the environment manually or set auto_build=True in ServerConfig."
-            )
-
-        # Provision large assets (model weights, data files) after env is ready
-        if config.assets and config.auto_provision:
-            await asset_provisioner.provision_assets(config)
+            self._wildcard_exports_task = None
 
     async def _build_environment(self, config: ServerConfig):
         """Build the Python environment based on config."""
@@ -697,7 +717,8 @@ class CodeExecutionServer(BaseMCPServer):
         in `execution_defaults.validate_code`, which expects `self` as its first
         argument.
 
-        Override to adjust behavior.
+        Override to adjust behavior. Async execution handlers invoke this
+        synchronous hook in a worker thread with the request context copied.
         """
         return execution_defaults.validate_code(self, code)
 
@@ -1341,7 +1362,7 @@ class CodeExecutionServer(BaseMCPServer):
             CodeExecutionResult with stdout, stderr, return value, etc.
         """
         # Validate code
-        is_valid, error_msg = self.validate_code(code)
+        is_valid, error_msg = await execution_defaults.validate_code_async(self, code)
         if not is_valid:
             return CodeExecutionResult(success=False, error=error_msg)
 
@@ -1386,7 +1407,7 @@ class CodeExecutionServer(BaseMCPServer):
         Returns:
             Dict with job_id/status/session_id
         """
-        is_valid, error_msg = self.validate_code(code)
+        is_valid, error_msg = await execution_defaults.validate_code_async(self, code)
         if not is_valid:
             raise ValueError(error_msg)
 
@@ -1409,7 +1430,7 @@ class CodeExecutionServer(BaseMCPServer):
             dict (job handle with ``promoted=True``) when promoted to background.
         """
         # Validate and preprocess, matching the sync/background paths
-        is_valid, error_msg = self.validate_code(code)
+        is_valid, error_msg = await execution_defaults.validate_code_async(self, code)
         if not is_valid:
             return CodeExecutionResult(success=False, error=error_msg)
 
@@ -2288,6 +2309,10 @@ class CodeExecutionServer(BaseMCPServer):
             "The `data_ref` parameter accepts either:\n"
             "- A Python variable name from the kernel namespace (for server-to-server transfers)\n"
             "- A filename written to AGORA_OUTPUT_DIR during a previous execute call\n\n"
+            "Peer object transfers execute trusted reconstruction code in the receiving kernel outside "
+            "submitted-code validation. The receiver requires validating authentication and matching session "
+            "ownership; no-op/open-auth receipt requires a separate operator acknowledgement for trusted "
+            "single-user development. Prefer portable data files for untrusted inputs.\n\n"
             "Examples:\n"
             f"{examples_text}\n\n"
             "Parameters:\n"
@@ -2387,8 +2412,8 @@ print(__agora_json__.dumps(__agora_ns__, sort_keys=True))
             payload["namespace_error"] = namespace_error
         return payload
 
-    def _build_parallel_code(self, code: str, input_values: dict[str, Any]) -> str:
-        """Inject input values into a code template."""
+    def _build_parallel_input_bindings(self, input_values: dict[str, Any]) -> str:
+        """Prepare input bindings before creating any child sessions."""
         lines: list[str] = []
         for key, value in input_values.items():
             if not isinstance(key, str) or not key.isidentifier() or keyword.iskeyword(key):
@@ -2397,7 +2422,7 @@ print(__agora_json__.dumps(__agora_ns__, sort_keys=True))
                 )
             lines.append(f"{key} = {value!r}")
 
-        return f"{chr(10).join(lines)}\n\n{code}" if lines else code
+        return f"{chr(10).join(lines)}\n\n" if lines else ""
 
     async def _capture_result_variable(self, session_id: str, result_variable: str) -> Any:
         """Capture a result variable from a completed session."""
@@ -2442,6 +2467,7 @@ else:
         job_id: str,
         session_id: str,
         code: str,
+        input_bindings: str,
         timeout: int,
         result_variable: str,
         batch_id: str,
@@ -2464,7 +2490,19 @@ else:
                 session = self.session_manager.get_session(session_id)
                 set_current_session(session)
                 await self._inject_tool_proxies(session_id)
-                result = await self._execute_code_with_tracing(code=code, timeout=timeout)
+                result = None
+                if input_bindings and not code.strip():
+                    code = input_bindings + code
+                elif input_bindings:
+                    try:
+                        tree = await execution_defaults._run_validation(
+                            self, execution_defaults._parse_code_for_validation, self, code
+                        )
+                        code = insert_asset_preamble(code, input_bindings, tree)
+                    except ValueError as exc:
+                        result = CodeExecutionResult(success=False, error=str(exc))
+                if result is None:
+                    result = await self._execute_code_with_tracing(code=code, timeout=timeout)
                 self.session_manager.update_session(session_id, session)
 
                 payload = await self._capture_result_variable(session_id, result_variable) if result.success else None
@@ -2556,6 +2594,7 @@ else:
     async def _stage_parallel_export(self, batch: dict[str, Any], session_id: str, job_id: str) -> dict[str, Any]:
         # Serialize snapshots sequentially so concurrent writers cannot exceed the shared disk budget.
         async with self._parallel_export_lock:
+            self._require_batch_exports_enabled()
             count = sum(len(item.get("stages", {})) for item in self._parallel_batches.values())
             limit = min(
                 batch_exports.MAX_TRANSFER_SIZE_BYTES,
@@ -2807,6 +2846,15 @@ else:
             }
         return payload
 
+    def _require_batch_exports_enabled(self) -> None:
+        if self.server_config.allow_unsafe_batch_exports is not True:
+            raise ValueError(
+                "Batch object export and collection are disabled by server policy. "
+                "Use result_variable summaries or portable data files instead. "
+                "Only the server operator may enable allow_unsafe_batch_exports=True for trusted code; "
+                "dill reconstruction can execute code outside submitted-code validation."
+            )
+
     async def _parallel_execute_for_session(
         self,
         *,
@@ -2835,13 +2883,15 @@ else:
             export_variable and (not export_variable.isidentifier() or keyword.iskeyword(export_variable))
         ):
             raise ValueError("'export_variable' must be a valid Python identifier")
+        if export_variable:
+            self._require_batch_exports_enabled()
 
         # Pre-validate all inputs before creating any sessions/tasks to avoid
         # orphaned child sessions and partial batch state on validation failure.
-        built_codes: list[str] = []
+        bindings: list[str] = []
         for input_index, input_values in enumerate(inputs):
             try:
-                built_codes.append(self._build_parallel_code(code, input_values))
+                bindings.append(self._build_parallel_input_bindings(input_values))
             except ValueError as exc:
                 raise ValueError(f"Invalid inputs[{input_index}]: {exc}") from exc
 
@@ -2876,7 +2926,7 @@ else:
                     "lifecycle_lock": asyncio.Lock(),
                 }
 
-                for input_index, full_code in enumerate(built_codes):
+                for input_index, input_bindings in enumerate(bindings):
                     child_session_id = self.session_manager.create_session(
                         data={},
                         user_identity=parent_session.user_identity,
@@ -2918,7 +2968,8 @@ else:
                         self._run_parallel_job(
                             job_id=job_id,
                             session_id=child_session_id,
-                            code=full_code,
+                            code=code,
+                            input_bindings=input_bindings,
                             timeout=timeout,
                             result_variable=result_variable,
                             batch_id=batch_id,
@@ -3005,6 +3056,7 @@ else:
     async def _collect_batch_payload(
         self, batch_id: str, import_as: str, indices: list[int] | None = None, overwrite: bool = False
     ) -> dict[str, Any]:
+        self._require_batch_exports_enabled()
         if not import_as.isidentifier() or keyword.iskeyword(import_as):
             raise ValueError("'import_as' must be a valid Python identifier")
         if indices is not None and (
@@ -3058,6 +3110,7 @@ else:
         self, batch: dict[str, Any], import_as: str, indices: list[int] | None, overwrite: bool
     ) -> dict[str, Any]:
         async with batch["lifecycle_lock"]:
+            self._require_batch_exports_enabled()
             if self._parallel_batches.get(batch["batch_id"]) is not batch:
                 return self._collection_error(batch, "unavailable", False, "Relaunch the batch.")
             if any(self._parallel_jobs[jid]["status"] == "running" for jid in batch["job_ids"]):
@@ -3194,6 +3247,11 @@ else:
         check_name = f"{self.server_config.name}_check_batch"
         cancel_name = f"{self.server_config.name}_cancel_batch"
         collect_name = f"{self.server_config.name}_collect_batch"
+        export_policy = (
+            "Batch object export and collection require the server operator's trusted-code opt-in "
+            "allow_unsafe_batch_exports=True (disabled by default). dill reconstruction can execute code "
+            "outside submitted-code validation. Use result_variable summaries or portable data files otherwise. "
+        )
 
         async def parallel_execute(
             ctx: Context,
@@ -3232,6 +3290,8 @@ else:
                 Field(
                     description=(
                         "Optional top-level variable to snapshot with dill as each successful child finishes. "
+                        "Requires the server operator's trusted-code opt-in allow_unsafe_batch_exports=True; "
+                        "disabled by default because reconstruction can execute unvalidated code. "
                         "Use result_variable for small summaries and export_variable for objects to collect later. "
                         "Missing, failed, and too-large exports are reported separately from execution status. "
                         "Convert live handles to portable data inside code; children cannot run repair code later. "
@@ -3258,6 +3318,8 @@ else:
 
             try:
                 self._restore_auth_context_for_mcp_session(transport_session_id)
+                if export_variable:
+                    self._require_batch_exports_enabled()
                 if execution_session_id is not None:
                     if not execution_session_id:
                         raise ValueError("execution_session_id must be a non-empty session id.")
@@ -3367,6 +3429,7 @@ else:
                 overwrite: Explicitly allow replacing an existing parent variable.
             """
             try:
+                self._require_batch_exports_enabled()
                 await _restore_auth_and_verify_batch_access(ctx, batch_id)
                 return json.dumps(await self._collect_batch_payload(batch_id, import_as, indices, overwrite), indent=2)
             except Exception as exc:
@@ -3392,7 +3455,8 @@ else:
                 "(JSON when serializable, otherwise a repr string); results are not injected into the parent kernel. "
                 "Files in child AGORA_OUTPUT_DIR directories are deleted during cleanup; "
                 "persist needed files to durable storage within the batch code and return their references. "
-                f"To collect Python object snapshots in the parent, declare export_variable at launch, "
+                + export_policy
+                + "When enabled, to collect Python object snapshots in the parent, declare export_variable at launch, "
                 f"then read check_batch summaries and call {collect_name}. "
                 "Export-enabled terminal polls close children but retain staged data for 15 minutes after execution "
                 "finishes; repeated polls are safe. Per-object and per-batch limits are 256 MiB, with a shared "
@@ -3420,7 +3484,8 @@ else:
         self.mcp.tool(
             name=collect_name,
             description=(
-                "Collect snapshots declared by parallel_execute(export_variable=...) after batch execution finishes. "
+                export_policy
+                + "Collect snapshots declared by parallel_execute(export_variable=...) after batch execution finishes. "
                 "The recorded parent receives import_as[input_index]; target sessions cannot be redirected. "
                 "Omitted indices selects all staged exports; successful collection discards unselected exports. "
                 "Existing destination names fail unless overwrite=True. Errors preserve snapshots until expires_at; "
@@ -3722,7 +3787,9 @@ else:
         async def object_transfer_receive(request: Request):
             """Receive a serialized object from another MCP server.
 
-            Expects a JSON body with:
+            Requires Content-Type: application/json and protocol v2 headers with
+            the transfer metadata, decoded size, and checksum, plus a compact
+            streaming JSON body with:
                 - variable_name (str): Python variable name to assign in the kernel namespace
                 - data (str): Base64-encoded serialized object bytes
                 - session_id (str, optional): Target session ID (uses first active
@@ -3730,11 +3797,41 @@ else:
 
             The endpoint is protected by the same auth middleware as /mcp.
             The authenticated user identity must match the target session owner.
+            This server-to-server endpoint rejects browser requests carrying
+            Origin or Sec-Fetch-Site, including in open-auth development mode.
 
             The received object is deserialized and injected directly into the
             target session's Jupyter kernel namespace so the agent can reference
             it by variable name in subsequent code execution calls.
+
+            Reconstruction is trusted code execution outside submitted-code
+            validation, not a data-only import. No-op/open authentication requires
+            a separate operator acknowledgement for trusted single-user development.
             """
+            if "origin" in request.headers or "sec-fetch-site" in request.headers:
+                return JSONResponse(
+                    {"success": False, "error": "Browser requests are not allowed for object transfer."},
+                    status_code=403,
+                )
+
+            if self._allows_unauthenticated_access():
+                if self.server_config.allow_unauthenticated_object_transfer is not True:
+                    return JSONResponse(
+                        {
+                            "success": False,
+                            "error": "Object transfer requires validating authentication.",
+                            "hint": (
+                                "Configure a validating AuthConfig, or set "
+                                "ServerConfig.allow_unauthenticated_object_transfer=True only for "
+                                "trusted, single-user development."
+                            ),
+                        },
+                        status_code=403,
+                    )
+                LOGGER.warning(
+                    "Accepting object transfer without validating authentication (trusted development only)."
+                )
+
             import keyword
             import os
             import stat
@@ -3753,24 +3850,28 @@ else:
 
             from .object_transfer import (
                 MAX_TRANSFER_SIZE_BYTES,
-                MAX_TRANSFER_BODY_BYTES,
                 STREAMING_TRANSFER_INFO_HEADER,
                 STREAMING_TRANSFER_VERSION_HEADER,
                 decode_streaming_transfer_info,
-                parse_object_transfer_version,
+                validate_object_transfer_version,
                 parse_transfer_correlation_metadata,
-                receive_legacy_streaming_transfer,
                 receive_streaming_transfer,
                 build_kernel_object_load_code,
             )
 
             transfer_version = request.headers.get(STREAMING_TRANSFER_VERSION_HEADER)
             try:
-                streaming_transfer = parse_object_transfer_version(transfer_version)
+                validate_object_transfer_version(transfer_version)
             except ValueError as exc:
                 return JSONResponse(
                     {"success": False, "error": str(exc)},
                     status_code=400,
+                )
+            content_types = request.headers.getlist("content-type")
+            if len(content_types) != 1 or content_types[0].split(";", 1)[0].strip().lower() != "application/json":
+                return JSONResponse(
+                    {"success": False, "error": "Object transfer requires Content-Type: application/json."},
+                    status_code=415,
                 )
             stage_directory: Path | None = None
             stage_directory_fd: int | None = None
@@ -3778,8 +3879,6 @@ else:
             stage_file_fd: int | None = None
             stage_file_identity: tuple[int, int] | None = None
             temp_path: str | None = None
-            expected_size: int | None = None
-            expected_sha256: str | None = None
 
             def create_transfer_stage() -> Path:
                 nonlocal stage_directory, stage_directory_fd, stage_directory_identity, temp_path
@@ -3871,93 +3970,36 @@ else:
                     except OSError:
                         LOGGER.warning("Could not safely remove object transfer staging directory.", exc_info=True)
 
-            if streaming_transfer:
-                try:
-                    transfer_info = decode_streaming_transfer_info(
-                        request.headers.get(STREAMING_TRANSFER_INFO_HEADER, "")
-                    )
-                except ValueError as exc:
-                    return JSONResponse({"success": False, "error": str(exc)}, status_code=400)
-                variable_name = transfer_info.get("variable_name")
-                session_id = transfer_info.get("session_id")
-                transfer_metadata = transfer_info.get("metadata") or {}
-                expected_size = transfer_info.get("size_bytes")
-                expected_sha256 = transfer_info.get("checksum_sha256")
-                if (
-                    not isinstance(variable_name, str)
-                    or not isinstance(session_id, str)
-                    or not isinstance(transfer_metadata, dict)
-                    or isinstance(expected_size, bool)
-                    or not isinstance(expected_size, int)
-                    or expected_size < 0
-                    or expected_size > MAX_TRANSFER_SIZE_BYTES
-                    or not isinstance(expected_sha256, str)
-                ):
-                    return JSONResponse(
-                        {"success": False, "error": "Invalid streaming transfer metadata."},
-                        status_code=400,
-                    )
-                try:
-                    TransferOptions(expected_sha256=expected_sha256)
-                except ValueError:
-                    return JSONResponse(
-                        {"success": False, "error": "Invalid streaming transfer metadata."},
-                        status_code=400,
-                    )
-            else:
-                content_length = request.headers.get("content-length")
-                try:
-                    declared_length = int(content_length) if content_length is not None else None
-                except ValueError:
-                    return JSONResponse({"success": False, "error": "Invalid Content-Length header"}, status_code=400)
-                if declared_length is not None and (declared_length < 0 or declared_length > MAX_TRANSFER_BODY_BYTES):
-                    return JSONResponse(
-                        {"success": False, "error": "Payload exceeds maximum transfer size"},
-                        status_code=413,
-                    )
-                legacy_destination = create_transfer_stage()
-                try:
-                    legacy_envelope = await receive_legacy_streaming_transfer(
-                        request.stream(),
-                        legacy_destination,
-                        options=TransferOptions(
-                            max_bytes=MAX_TRANSFER_SIZE_BYTES,
-                            quota_bytes=MAX_TRANSFER_SIZE_BYTES,
-                        ),
-                        context=RequestContext(),
-                        _destination_parent_fd=stage_directory_fd,
-                    )
-                    pin_transfer_stage()
-                except TransferLimitError:
-                    discard_transfer_stage()
-                    return JSONResponse(
-                        {"success": False, "error": "Payload exceeds maximum transfer size"},
-                        status_code=413,
-                    )
-                except ClientDisconnect:
-                    discard_transfer_stage()
-                    return JSONResponse(
-                        {"success": False, "error": "Object transfer client disconnected"},
-                        status_code=499,
-                    )
-                except (TransferTimeoutError, TransferCancelledError):
-                    discard_transfer_stage()
-                    return JSONResponse(
-                        {"success": False, "error": "Object transfer receive was interrupted"},
-                        status_code=408,
-                    )
-                except (ValueError, RuntimeError, OSError) as exc:
-                    discard_transfer_stage()
-                    error_message = str(exc)
-                    if error_message == "Invalid legacy object transfer envelope.":
-                        error_message = "Invalid JSON body"
-                    return JSONResponse(
-                        {"success": False, "error": error_message},
-                        status_code=400,
-                    )
-                variable_name = legacy_envelope.variable_name
-                session_id = legacy_envelope.session_id
-                transfer_metadata = legacy_envelope.metadata
+            try:
+                transfer_info = decode_streaming_transfer_info(request.headers.get(STREAMING_TRANSFER_INFO_HEADER, ""))
+            except ValueError as exc:
+                return JSONResponse({"success": False, "error": str(exc)}, status_code=400)
+            variable_name = transfer_info.get("variable_name")
+            session_id = transfer_info.get("session_id")
+            transfer_metadata = transfer_info.get("metadata") or {}
+            expected_size = transfer_info.get("size_bytes")
+            expected_sha256 = transfer_info.get("checksum_sha256")
+            if (
+                not isinstance(variable_name, str)
+                or not isinstance(session_id, str)
+                or not isinstance(transfer_metadata, dict)
+                or isinstance(expected_size, bool)
+                or not isinstance(expected_size, int)
+                or expected_size < 0
+                or expected_size > MAX_TRANSFER_SIZE_BYTES
+                or not isinstance(expected_sha256, str)
+            ):
+                return JSONResponse(
+                    {"success": False, "error": "Invalid streaming transfer metadata."},
+                    status_code=400,
+                )
+            try:
+                TransferOptions(expected_sha256=expected_sha256)
+            except ValueError:
+                return JSONResponse(
+                    {"success": False, "error": "Invalid streaming transfer metadata."},
+                    status_code=400,
+                )
 
             try:
                 source_server, transfer_id = parse_transfer_correlation_metadata(transfer_metadata)
@@ -4033,66 +4075,59 @@ else:
                 create_transfer_stage()
             assert temp_path is not None
             try:
-                if streaming_transfer:
-                    assert expected_size is not None
-                    assert expected_sha256 is not None
-                    try:
-                        await receive_streaming_transfer(
-                            request.stream(),
-                            Path(temp_path),
-                            expected_size=expected_size,
+                try:
+                    await receive_streaming_transfer(
+                        request.stream(),
+                        Path(temp_path),
+                        expected_size=expected_size,
+                        expected_sha256=expected_sha256,
+                        options=TransferOptions(
+                            max_bytes=MAX_TRANSFER_SIZE_BYTES,
+                            quota_bytes=MAX_TRANSFER_SIZE_BYTES,
                             expected_sha256=expected_sha256,
-                            options=TransferOptions(
-                                max_bytes=MAX_TRANSFER_SIZE_BYTES,
-                                quota_bytes=MAX_TRANSFER_SIZE_BYTES,
-                                expected_sha256=expected_sha256,
-                            ),
-                            context=RequestContext(
-                                request_id=transfer_id,
-                                caller_id=caller_identity,
-                                attributes={"session_id": session.session_id},
-                            ),
-                            _destination_parent_fd=stage_directory_fd,
-                            expected_variable_name=variable_name,
-                            expected_session_id=session_id,
-                            expected_metadata=transfer_metadata,
-                        )
-                        pinned_stat = pin_transfer_stage()
-                    except TransferLimitError:
-                        return JSONResponse(
-                            {"success": False, "error": "Decoded payload exceeds maximum transfer size"},
-                            status_code=413,
-                        )
-                    except TransferChecksumError:
-                        return JSONResponse(
-                            {"success": False, "error": "Decoded payload checksum did not match"},
-                            status_code=400,
-                        )
-                    except TransferTimeoutError:
-                        return JSONResponse(
-                            {"success": False, "error": "Object transfer receive timed out"},
-                            status_code=408,
-                        )
-                    except TransferCancelledError:
-                        return JSONResponse(
-                            {"success": False, "error": "Object transfer receive was cancelled"},
-                            status_code=499,
-                        )
-                    except ClientDisconnect:
-                        return JSONResponse(
-                            {"success": False, "error": "Object transfer client disconnected"},
-                            status_code=499,
-                        )
-                    except ValueError as exc:
-                        return JSONResponse(
-                            {"success": False, "error": str(exc)},
-                            status_code=400,
-                        )
-                    received_size = pinned_stat.st_size
-                else:
-                    if stage_file_fd is None:
-                        raise RuntimeError("Object transfer staging file is unavailable.")
-                    received_size = os.fstat(stage_file_fd).st_size
+                        ),
+                        context=RequestContext(
+                            request_id=transfer_id,
+                            caller_id=caller_identity,
+                            attributes={"session_id": session.session_id},
+                        ),
+                        _destination_parent_fd=stage_directory_fd,
+                        expected_variable_name=variable_name,
+                        expected_session_id=session_id,
+                        expected_metadata=transfer_metadata,
+                    )
+                    pinned_stat = pin_transfer_stage()
+                except TransferLimitError:
+                    return JSONResponse(
+                        {"success": False, "error": "Decoded payload exceeds maximum transfer size"},
+                        status_code=413,
+                    )
+                except TransferChecksumError:
+                    return JSONResponse(
+                        {"success": False, "error": "Decoded payload checksum did not match"},
+                        status_code=400,
+                    )
+                except TransferTimeoutError:
+                    return JSONResponse(
+                        {"success": False, "error": "Object transfer receive timed out"},
+                        status_code=408,
+                    )
+                except TransferCancelledError:
+                    return JSONResponse(
+                        {"success": False, "error": "Object transfer receive was cancelled"},
+                        status_code=499,
+                    )
+                except ClientDisconnect:
+                    return JSONResponse(
+                        {"success": False, "error": "Object transfer client disconnected"},
+                        status_code=499,
+                    )
+                except ValueError as exc:
+                    return JSONResponse(
+                        {"success": False, "error": str(exc)},
+                        status_code=400,
+                    )
+                received_size = pinned_stat.st_size
 
                 # Deserialize and assign in the kernel
                 if stage_file_identity is None:

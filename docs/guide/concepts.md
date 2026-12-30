@@ -11,7 +11,7 @@ JSON schema, and the agent invokes them one structured call at a time. Agora
 Workbench takes a different stance for the domain logic itself:
 
 - A server exposes **one primary MCP tool**, `execute_{name}_code`, that runs
-  Python in a sandboxed, session-backed kernel.
+  Python in a session-backed kernel.
 - **Domain tools are ordinary Python functions injected into that kernel's
   namespace** — they are *not* individual MCP tools. The agent calls them by
   writing code.
@@ -28,8 +28,11 @@ coding agents well and has concrete advantages:
 - **Full expressiveness.** The agent has all of Python plus your domain
   packages — not just the parameters a wrapper chose to expose.
 
-The trade-off is that running code requires a sandbox — which is exactly what
-the per-server kernel environment provides.
+The kernel environment manages dependencies and execution state; it is not by
+itself an operating-system security sandbox. Workbench is intended to execute
+authorized agent code, with source checks as guardrails. See the
+[execution trust boundary](server-options.md#submitted-code-screening-and-trust)
+before deploying for untrusted workloads.
 
 → See [Tool pattern](tool-pattern.md) and [Writing effective tools and skills](writing-effective-tools.md).
 
@@ -95,7 +98,23 @@ described below; it does not automatically copy files referenced by objects.
 
 ### Collecting batch objects
 
-Declare `export_variable` on `{name}_parallel_execute` to keep a serialized
+Arbitrary-object batch export and collection are **disabled by default**.
+Only the server operator can enable them by setting
+`ServerConfig(allow_unsafe_batch_exports=True, ...)` for trusted-code workloads.
+There is no agent-controlled opt-in: setting `export_variable` alone is rejected
+before workers or staging files are created. Collection is also rejected while
+the policy is disabled, including for previously staged snapshots.
+
+`dill` serialization can invoke object hooks in the child, and loading a
+snapshot can execute reconstruction callables in the parent kernel outside
+submitted-code validation. Staging-file identity checks do not make those
+instructions safe. Do not enable this option for restricted or untrusted code.
+Keep using `result_variable` JSON/repr summaries and portable data files in
+durable storage instead; broader data collection requires a non-executable
+format, not a validated loader script.
+
+With the operator opt-in enabled, declare `export_variable` on
+`{name}_parallel_execute` to keep a serialized
 snapshot of one top-level variable from each successful child. Keep
 `result_variable` for small summaries used to choose which objects to collect.
 An optional `execution_session_id` selects an existing owned **parent**

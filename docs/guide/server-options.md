@@ -27,13 +27,43 @@ if __name__ == "__main__":
     asyncio.run(server.run_http(host="127.0.0.1", port=8000))
 ```
 
-This gives you an MCP server with an `execute_myserver_code` tool that runs Python in an isolated environment with numpy and pandas available.
+This gives you an MCP server with an `execute_myserver_code` tool that runs Python in a separate kernel with numpy and pandas available.
 
 !!! warning "No-op authentication is local-only"
     `create_noop_auth_config()` accepts requests without validating the caller.
     Keep code-execution servers on loopback. Use production authentication for
     remote access; a non-loopback bind in no-op mode is rejected unless an
     explicit external-network-boundary acknowledgement is provided.
+
+## Submitted-code screening and trust
+
+Workbench is intended to execute authorized, agent-written Python. That code
+runs with the permissions of the kernel's operating-system account, just like
+an interactive Python process.
+
+The default `validate_code()` applies best-effort AST guardrails for common
+policy violations. Its import/call deny lists and recognized path checks are
+not a security sandbox and do not enforce permissions on runtime filesystem
+access. Normal `open()` calls and file I/O through installed libraries remain
+supported.
+
+Screening tracks supported callable aliases and namespace lookups, including
+fallback values and namespaces or their accessors stored in or unpacked from
+containers. Mapping-key, value, and item iteration, starred expansion, and supported
+submodule inspection remain available for ordinary data processing. Unknown namespace
+members are treated conservatively, while known data values, string-valued module
+metadata, and ordinary built-in data types remain available for string and
+collection operations.
+
+Detailed source unions are conservatively summarized by module family once
+their per-binding limit is reached, constraining growth from mixed container
+roles rather than discarding their restrictions.
+
+If a deployment must resist intentionally hostile code, provide an external
+OS-enforced boundary, such as per-kernel containers with restricted mounts or
+distinct OS identities with restrictive filesystem permissions. Authentication,
+session ownership, separate Python environments, and optional IP network
+isolation do not by themselves provide a filesystem boundary.
 
 ## Environment types
 
@@ -47,7 +77,9 @@ The `type` field on `ServerConfig` controls how the Python environment is manage
 
 ### Environment model
 
-`CodeExecutionServer` always runs code in an isolated kernel environment built from `ServerConfig.dependency_file`, regardless of `type` (`uv`, `conda`, or `pip`).
+`CodeExecutionServer` runs code in a session-backed kernel using an environment built from `ServerConfig.dependency_file`, regardless of `type` (`uv`, `conda`, or `pip`).
+
+Execution kernels require Python 3.11 or newer, including custom kernelspecs.
 
 - For `type="uv"` and `type="pip"`, `dependency_file` contains `requirements.txt` content
 - For `type="conda"`, `dependency_file` contains `environment.yml` content
@@ -217,6 +249,19 @@ crash or an out-of-memory kill), the call fails promptly with the exit code or
 signal, and the next call in the same session starts a fresh kernel. Session
 outputs are kept, but in-memory kernel state is lost.
 
+#### Kernel execution history
+
+Workbench starts kernels with the IPython history database disabled and sends
+foreground, background, and automatically promoted executions with history
+recording disabled. Code and results are not automatically written to IPython's
+shared on-disk history. Kernel variables still persist between executions; use
+explicit variables rather than IPython's `In`/`Out` history caches.
+
+User bearer tokens are not injected into kernel code or environment variables.
+Existing history files from earlier deployments are left untouched; review any
+retained sensitive history under your deployment's credential and data-retention
+policies. These history settings do not provide filesystem or OS-user isolation.
+
 ### Assets
 
 | Field | Description |
@@ -240,6 +285,7 @@ outputs are kept, but in-memory kernel state is lost.
 | `default_timeout` | Default timeout (default: 300s) |
 | `output_truncation_threshold` | Max chars in stdout/stderr before truncation |
 | `parallel_max_concurrency` | Max parallel executions (0 = unlimited) |
+| `allow_unsafe_batch_exports` | Trusted-code-only operator opt-in for arbitrary-object batch export and collection (default: `False`). Serialization and reconstruction can execute code outside submitted-code validation, including in the parent kernel. |
 | `kernel_network_mode` | `"inherit"` (effective default), `"isolated"` (network namespace), or `"seccomp"` (post-start syscall filter). Restricted kernels cannot open IP network connections. When omitted with a custom `SessionManager`, its `SessionConfig` setting is preserved. |
 
 ### Isolating kernels from IP networks
@@ -375,11 +421,98 @@ materialized before execution remain available to the kernel.
     runtime socket) to kernel code. Hostile multi-user workloads additionally
     require per-kernel OS identities or separate worker isolation.
 
+### Submitted-code screening and regex migration
+
+Code screening is a per-cell, best-effort AST policy, **not an OS sandbox**.
+It does not replace worker isolation for hostile Python workloads.
+
+Screened filesystem/process method names now require a positive receiver proof.
+Unknown variables, factory results, unresolved attributes, mixed known/unknown
+branches, overridable parameter defaults, and values inherited from earlier
+cells no longer receive an exemption merely because no restricted source was
+found. Known restricted families retain their method-specific restrictions.
+Supported proofs include builtin literals, preceding unconditional lexical
+bindings (including fixed literal tuple/list unpacking), unambiguous absolute
+module imports, and a small catalog of known string and
+Path results (including string-valued `name`, `stem`, `suffix`, `drive`, `root`,
+and `anchor` properties). Unrelated scopes do not shadow these receiver bindings.
+Uncatalogued metadata attributes, namespace/environment lookups, and
+mapping-iteration variables do not by themselves establish receiver proofs,
+even when their values are commonly strings.
+Conflicting reference writes or bindings invalidate a proof; a later explicit
+builtin value can establish a fresh data proof after a wildcard import.
+Attribute writes also invalidate aliases of the changed module or object.
+When object identity is unclear, existing reference proofs are dropped
+conservatively. Resolved writes do not conflate distinct known modules, and
+later literal bindings can establish fresh proofs. Wildcard
+exports come from the configured kernel interpreter, not the server's Python.
+They are prepared off the event loop during environment initialization;
+validation only reads the prepared table and remains conservative when it is
+unavailable. Concurrent warm/startup calls share serialized initialization;
+readiness is published only after metadata probing and asset provisioning
+finish. Cancelled or failed attempts leave initialization retryable.
+
+Receiver and local-helper proofs are lexical, but restricted-callable provenance
+is accumulated conservatively across the submitted cell. Reusing an alias from
+an unrelated scope can still reject an imported callable that has no supported
+positive proof. Use distinct alias names for independent imported callables;
+proven builtin receivers and scope-proven local helpers retain their supported
+exemptions. This does not exempt calls inside a helper's body.
+
+If interpreter export discovery fails, initialization can still finish, but
+wildcard imports cannot establish which previous helpers or receiver bindings
+they leave unchanged. Valid cells relying on those exemptions may be rejected.
+Prefer explicit imports and fresh stable bindings instead of wildcard imports.
+Check that the configured interpreter starts in isolated, stdlib-only mode;
+after repairing its startup, restart the Workbench server to refresh cached
+export metadata. Missing metadata never grants a screening exemption.
+
+Relative imports do not earn standard-library proofs. Same-cell
+scope-proven local functions and lambdas retain their bare-call compatibility.
+
+For domain operations such as `frame.rename(...)` whose receiver cannot be
+proved, move the operation into a trusted registered domain tool and call its
+proxy, or explicitly customize the server's `validate_code` policy. Merely
+wrapping the same unresolved member call in a submitted helper does not exempt
+its body. Resubmit necessary imports and stable bindings with each cell.
+
+Direct `compile(...)`, `re.compile(...)`, and their tracked aliases are screened,
+including after a same-cell import. Replace submitted regex compilation with:
+
+```python
+pattern = agora_regex_compile(r"[A-Z]+", flags=2)  # integer IGNORECASE flag
+matches = pattern.findall("one TWO three")
+```
+
+`agora_regex_compile` is pre-loaded on every new kernel. It accepts a plain
+`str` or `bytes` pattern and plain integer flags (use `int(re.IGNORECASE)` when
+working with `re` flag constants), and returns a native compiled regex pattern.
+Invalid patterns raise `ValueError`; invalid argument types raise `TypeError`.
+This reserved intrinsic supports direct calls (including function bodies and
+comprehensions), not first-class callable use: replace `map(re.compile, patterns)`
+with `[agora_regex_compile(p) for p in patterns]`. Do not alias, assign, import
+over, shadow, or introspect it. Transparent callable selectors containing it
+are supported, but their helper-valued results are not reusable callable aliases.
+Kernel dispatch binds it independently of the mutable user namespace, including
+inside persisted function bodies. Its compiler uses private stdlib module state
+initialized before submitted cells, rather than a mutable `re.compile` alias.
+Execution kernels, including custom kernelspecs, require Python 3.11 or newer,
+matching the server's minimum Python version. Older kernels are rejected at
+startup; rebuild their environments with Python 3.11+ before upgrading. The
+server and kernel may use different supported Python versions.
+This does not harden arbitrary Python introspection or kernel internals into a
+security boundary. Regex evaluation remains subject to normal execution limits.
+
+Restart the Workbench server/kernels when upgrading. Existing kernels do not
+gain a new bootstrap retroactively. Trusted host and domain-tool code can keep
+using `re.compile`; this migration applies to submitted code only.
+
 ### Features
 
 | Field | Description |
 |-------|-------------|
 | `tool_search_backend` | `"bm25"` (default) or `"azure_ai_search"` |
+| `allow_unauthenticated_object_transfer` | Permit arbitrary-object receipt under no-op/open auth for trusted single-user development only (default: `False`). Authenticated owner-only transfers remain enabled. This does not replace authentication or the remote-bind acknowledgement. |
 
 ## Authentication
 

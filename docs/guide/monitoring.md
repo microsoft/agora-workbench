@@ -125,6 +125,13 @@ Refresh the browser — the event appears in a session block.
 
 ## Design choices
 
+For remote browser access, sign in through MSAL. The application validates the
+delegated bearer token before issuing a stream cookie. Proxy identity headers
+and the former `ACTIVITY_UI_TRUST_PROXY_IDENTITY` setting do not grant access;
+existing proxy deployments must migrate to the browser sign-in configuration
+below. Bearer-token validation on `POST /events` remains separate from browser
+authentication.
+
 These are intentional:
 
 - **No persistence** — the buffer is in-memory (200 events by default, configurable via `ACTIVITY_UI_BUFFER`). Restarting the UI clears history.

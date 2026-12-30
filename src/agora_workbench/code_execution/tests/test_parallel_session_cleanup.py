@@ -28,7 +28,7 @@ async def parallel_server(tmp_path, monkeypatch):
             auto_build=False,
             build_dir=tmp_path / "build",
         ),
-        auth_config=create_noop_auth_config(),
+        auth_config=create_noop_auth_config(default_user_id="test-user", default_tenant_id="test-tenant"),
         working_dir=tmp_path,
     )
     started = asyncio.Event()
@@ -82,12 +82,24 @@ async def test_batch_children_reject_additional_execution(
             server, "_execute_code_with_tracing", AsyncMock(return_value=CodeExecutionResult(success=True))
         )
         monkeypatch.setattr(server, "_capture_result_variable", AsyncMock(return_value=1))
+    else:
+        running_children = 0
+
+        async def hold_child(**kwargs):
+            nonlocal running_children
+            running_children += 1
+            if running_children == 2:
+                started.set()
+            await asyncio.Event().wait()
+
+        # Both legitimate jobs must start before their execution methods are replaced.
+        monkeypatch.setattr(server, "_execute_code_with_tracing", hold_child)
     batch = await start_batch(server, parent)
     tasks = [server._parallel_jobs[job["job_id"]]["task"] for job in batch["jobs"]]
     if batch_status == "completed":
         await asyncio.gather(*tasks)
     else:
-        await started.wait()
+        await asyncio.wait_for(started.wait(), timeout=15)
     child = server.session_manager.get_session(batch["jobs"][0]["session_id"])
     execution_methods = [
         "_inject_tool_proxies",

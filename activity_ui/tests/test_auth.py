@@ -33,6 +33,7 @@ def _auth_enabled():
         "ENTRA_TENANT_ID": "test-tenant-id",
         "ACTIVITY_UI_AUDIENCE": "api://test-audience",
         "ACTIVITY_UI_CLIENT_ID": "test-client-id",
+        "ACTIVITY_UI_TRUST_PROXY_IDENTITY": "false",
     }
     with patch.dict("os.environ", env):
         import activity_ui.auth as auth_mod
@@ -79,6 +80,12 @@ def browser_token(_auth_enabled, signing_key, monkeypatch):
 
 
 @pytest.fixture
+def _trusted_proxy(_auth_enabled):
+    with patch.dict("os.environ", {"ACTIVITY_UI_TRUST_PROXY_IDENTITY": "true"}):
+        yield
+
+
+@pytest.fixture
 def client():
     """Fresh test client (re-creates app to pick up patched env)."""
     from activity_ui.server import create_app
@@ -112,11 +119,11 @@ class TestAuthDisabled:
 
     @pytest.mark.usefixtures("_auth_disabled")
     def test_anonymous_stream_token_in_explicit_dev_mode(self, client):
-        from activity_ui.auth import validate_stream_token
+        import activity_ui.auth as auth_mod
 
         response = client.post("/stream-token", headers={"X-MS-CLIENT-PRINCIPAL-ID": "untrusted"})
         assert response.status_code == 200
-        assert validate_stream_token(response.cookies["activity_stream_token"])["sub"] == "anonymous"
+        assert auth_mod.validate_stream_token(response.cookies["activity_stream_token"])["sub"] == "anonymous"
         assert client.get("/auth/config").json() == {"enabled": False}
 
 
@@ -150,6 +157,39 @@ class TestStreamToken:
     """Stream token minting and validation for /stream and /events/recent."""
 
     @pytest.mark.usefixtures("_auth_enabled")
+    @pytest.mark.parametrize("trust_proxy", [None, "false", "yes"])
+    def test_untrusted_identity_header_cannot_mint_token(self, client, monkeypatch, trust_proxy):
+        if trust_proxy is None:
+            monkeypatch.delenv("ACTIVITY_UI_TRUST_PROXY_IDENTITY", raising=False)
+        else:
+            monkeypatch.setenv("ACTIVITY_UI_TRUST_PROXY_IDENTITY", trust_proxy)
+
+        response = client.post("/stream-token", headers={"X-MS-CLIENT-PRINCIPAL-ID": "untrusted-user"})
+
+        assert response.status_code == 401
+        assert "activity_stream_token" not in response.cookies
+        assert client.get("/events/recent").status_code == 401
+
+    @pytest.mark.usefixtures("_trusted_proxy")
+    @pytest.mark.parametrize("subject", [None, "", "   ", "proxy-user"])
+    def test_legacy_proxy_flag_does_not_authorize_identity_headers(self, client, subject):
+        headers = {} if subject is None else {"X-MS-CLIENT-PRINCIPAL-ID": subject}
+        response = client.post("/stream-token", headers=headers)
+
+        assert response.status_code == 401
+        assert "activity_stream_token" not in response.cookies
+
+    @pytest.mark.usefixtures("_auth_disabled")
+    def test_local_development_mints_anonymous_token(self, client, monkeypatch):
+        import activity_ui.auth as auth_mod
+
+        monkeypatch.delenv("ACTIVITY_UI_TRUST_PROXY_IDENTITY", raising=False)
+        response = client.post("/stream-token")
+
+        assert response.status_code == 200
+        assert auth_mod.validate_stream_token(response.cookies["activity_stream_token"])["sub"] == "anonymous"
+
+    @pytest.mark.usefixtures("_auth_enabled")
     def test_stream_no_token_returns_401(self, client):
         """Without a stream token, /stream returns 401."""
         with client.stream("GET", "/stream") as resp:
@@ -164,7 +204,7 @@ class TestStreamToken:
     @pytest.mark.parametrize("audience", ["test-client-id", "api://test-client-id"])
     def test_stream_token_mint_and_use(self, client, browser_token, audience):
         """POST /stream-token sets cookie; /events/recent accepts it."""
-        from activity_ui.auth import validate_stream_token
+        import activity_ui.auth as auth_mod
 
         mint_resp = client.post(
             "/stream-token",
@@ -178,7 +218,7 @@ class TestStreamToken:
 
         # The cookie should be set
         assert "activity_stream_token" in mint_resp.cookies
-        assert validate_stream_token(mint_resp.cookies["activity_stream_token"])["sub"] == "test-user-oid"
+        assert auth_mod.validate_stream_token(mint_resp.cookies["activity_stream_token"])["sub"] == "test-user-oid"
         cookie = mint_resp.headers["set-cookie"].lower()
         assert "httponly" in cookie and "secure" in cookie and "samesite=lax" in cookie
 
@@ -263,11 +303,11 @@ class TestStreamToken:
         assert client.post("/stream-token", headers={"Authorization": f"Bearer {token}"}).status_code == 401
 
     def test_browser_token_uses_subject_when_oid_missing(self, client, browser_token):
-        from activity_ui.auth import validate_stream_token
+        import activity_ui.auth as auth_mod
 
         response = client.post("/stream-token", headers={"Authorization": f"Bearer {browser_token(omit=('oid',))}"})
         assert response.status_code == 200
-        assert validate_stream_token(response.cookies["activity_stream_token"])["sub"] == "test-user-sub"
+        assert auth_mod.validate_stream_token(response.cookies["activity_stream_token"])["sub"] == "test-user-sub"
 
     @pytest.mark.usefixtures("_auth_enabled")
     def test_public_browser_auth_configuration(self, client):
