@@ -440,6 +440,7 @@ class SessionManager:
         self._resource_cleanup_cancellations: list[asyncio.CancelledError] = []
         self._session_generation_seq = 0
         self._session_generations: dict[str, int] = {}
+        self._session_lifecycle_extensions: dict[int, dict[str, Any]] = {}
 
         LOGGER.info(
             f"Initialized SessionManager: max_sessions={self.config.max_sessions}, "
@@ -649,20 +650,47 @@ class SessionManager:
             # Update access time
             session.touch()
             session._lifecycle_generation = self._adopt_session_generation_locked(session_id)
+            session._credential_token_at_lookup = session.user_token
+            session.extensions.update(self._session_lifecycle_extensions.get(session.lifecycle_generation, {}))
             self.storage.store(session_id, session)
 
         return session
 
     def update_session(self, session_id: str, session: Session, *, expected_generation: Optional[int] = None) -> None:
-        """Update an existing session, optionally requiring its captured lifecycle."""
+        """Save a snapshot without losing lifecycle resources or a concurrent credential refresh."""
+        if expected_generation is None:
+            expected_generation = session.lifecycle_generation or None
         with self._session_lifecycle_lock:
             if expected_generation is not None:
                 self.validate_session_generation(session_id, expected_generation)
-            elif self.storage.retrieve(session_id) is None:
+            stored = self.storage.retrieve(session_id)
+            if stored is None:
                 raise ValueError(f"Session {session_id} not found")
 
+            # A completed older request must not roll back a concurrently saved credential pair.
+            if (
+                session._credential_token_at_lookup is not None
+                and stored.user_token != session._credential_token_at_lookup
+            ):
+                session.user_token = stored.user_token
+                session.token_claims = stored.token_claims
+            generation = self._session_generations.get(session_id)
+            if generation is not None:
+                session.extensions.update(self._session_lifecycle_extensions.get(generation, {}))
             session.touch()
             self.storage.store(session_id, session)
+            session._credential_token_at_lookup = session.user_token
+
+    def get_or_create_session_extension(
+        self, session_id: str, name: str, factory: Callable[[], Any], *, expected_generation: int
+    ) -> Any:
+        """Retain a framework-owned extension independently of stored session snapshots."""
+        with self._session_lifecycle_lock:
+            self.validate_session_generation(session_id, expected_generation)
+            extensions = self._session_lifecycle_extensions.setdefault(expected_generation, {})
+            if name not in extensions:
+                extensions[name] = factory()
+            return extensions[name]
 
     def update_status(self, session_id: str, status: str) -> None:
         """Update the status of a session."""
@@ -939,6 +967,8 @@ class SessionManager:
                 return None, None
             session = self.storage.retrieve(session_id)
             if session is not None:
+                if closing_generation is not None:
+                    session.extensions.update(self._session_lifecycle_extensions.get(closing_generation, {}))
                 self._closing_session_ids.add(session_id)
                 self._closing_sessions[session_id] = session
                 try:
@@ -949,6 +979,8 @@ class SessionManager:
                     self._session_lifecycle_condition.notify_all()
                     raise
                 self._session_generations.pop(session_id, None)
+                if closing_generation is not None:
+                    self._session_lifecycle_extensions.pop(closing_generation, None)
                 self._retire_kernel_execute_lock(session_id)
             running_job_id = self._get_running_job_for_session(session_id)
             if running_job_id:

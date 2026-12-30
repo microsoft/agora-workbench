@@ -2903,6 +2903,9 @@ else:
                 stored_parent = self.session_manager.get_session(parent_session.session_id)
                 if stored_parent.lifecycle_generation != parent_session.lifecycle_generation:
                     raise ValueError(f"Session {parent_session.session_id} was replaced or is closing")
+                self._refresh_session_token(stored_parent)
+                # Merge against the authorized snapshot's credential baseline, not the later reload.
+                stored_parent._credential_token_at_lookup = parent_session._credential_token_at_lookup
                 if export_variable:
                     pending = sum(
                         bool(batch.get("export_variable")) and not batch.get("receipt")
@@ -2910,9 +2913,13 @@ else:
                     )
                     if pending >= batch_exports.MAX_PENDING_EXPORT_BATCHES:
                         raise ValueError("Too many pending export batches. Collect or cancel an existing batch first.")
-                resources = stored_parent.extensions.setdefault(
-                    "_agora_parallel_batches", _ParallelBatchResources(self)
+                resources = self.session_manager.get_or_create_session_extension(
+                    stored_parent.session_id,
+                    "_agora_parallel_batches",
+                    lambda: _ParallelBatchResources(self),
+                    expected_generation=parent_session.lifecycle_generation,
                 )
+                stored_parent.extensions["_agora_parallel_batches"] = resources
                 resources.batch_ids.add(batch_id)
                 self._parallel_batches[batch_id] = {
                     "batch_id": batch_id,
@@ -2935,8 +2942,8 @@ else:
                     child_session_id = self.session_manager.create_session(
                         data={},
                         user_identity=parent_session.user_identity,
-                        user_token=parent_session.user_token,
-                        token_claims=parent_session.token_claims,
+                        user_token=stored_parent.user_token,
+                        token_claims=stored_parent.token_claims,
                         metadata={
                             "type": "parallel_child",
                             "parent_session_id": parent_session.session_id,

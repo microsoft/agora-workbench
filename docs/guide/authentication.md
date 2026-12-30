@@ -122,6 +122,10 @@ before opening the file and retain it throughout delivery, including HEAD and ra
 responses; stale responses fail closed if the ID was reused before admission.
 Parallel batch cleanup registration is persisted before workers start, including
 when storage returns independent session snapshots.
+The manager also retains these cleanup resources by lifecycle generation, so an
+overlapping execution's older snapshot cannot erase them. Parent registration
+preserves the validated request's token and claims together; older managed snapshot
+updates cannot roll back a concurrently saved credential refresh.
 Parallel jobs bind their child session's owner before concurrency waits and
 retain it through terminal publication, including failures and cancellation.
 Their execution and result extraction share a generation-bound session lease.

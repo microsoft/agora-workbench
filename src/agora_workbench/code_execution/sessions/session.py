@@ -132,6 +132,7 @@ class Session(Generic[T]):
         """
         self.session_id = session_id
         self._lifecycle_generation = 0
+        self._credential_token_at_lookup: Optional[str] = None
         self.data = data
         self.created_at = datetime.now()
         self.last_accessed = datetime.now()

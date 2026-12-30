@@ -1,5 +1,7 @@
 import asyncio
 import json
+import time
+from contextvars import Context as TaskContext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -8,6 +10,7 @@ from fastmcp import Client
 
 from agora_workbench.code_execution import CodeExecutionServer, ServerConfig
 from agora_workbench.code_execution.auth import create_noop_auth_config
+from agora_workbench.code_execution.code_execution_models import CodeExecutionResult
 
 from ..sessions import (
     set_current_request_token,
@@ -34,6 +37,180 @@ def _clear_tool_auth_context() -> None:
     set_current_user_identity(None)
     set_current_request_token(None)
     set_current_token_claims(None)
+
+
+def _authenticated_context(token, claims):
+    context = TaskContext()
+    context.run(set_current_user_identity, TOOL_USER_IDENTITY)
+    context.run(set_current_request_token, token)
+    context.run(set_current_token_claims, claims)
+    return context
+
+
+@pytest.mark.parametrize("refresh_credentials", [False, True])
+@pytest.mark.parametrize("writer_order", ["foreground_last", "batch_last"])
+async def test_foreground_snapshot_save_retains_overlapping_batch_cleanup_and_credentials(
+    monkeypatch, session_storage, refresh_credentials, writer_order
+):
+    server = CodeExecutionServer(
+        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
+        auth_config=create_noop_auth_config(),
+    )
+    manager = server.session_manager
+    original_claims = {**TOOL_TOKEN_CLAIMS, "exp": time.time() + 300}
+    foreground_claims = {**TOOL_TOKEN_CLAIMS, "exp": time.time() + 600}
+    batch_claims = {**TOOL_TOKEN_CLAIMS, "exp": time.time() + 1200}
+    foreground_token = "foreground-token" if refresh_credentials else "original-token"
+    batch_token = "batch-token" if refresh_credentials else "original-token"
+    parent_id = manager.create_session(
+        data={}, user_identity=TOOL_USER_IDENTITY, user_token="original-token", token_claims=original_claims
+    )
+    foreground_started, release_foreground, child_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    batch_captured, release_batch = asyncio.Event(), asyncio.Event()
+    original_launch = server._parallel_execute_for_session
+
+    async def launch(**kwargs):
+        if writer_order == "batch_last":
+            batch_captured.set()
+            await release_batch.wait()
+        return await original_launch(**kwargs)
+
+    async def execute(code, timeout):
+        if code == "foreground = True":
+            foreground_started.set()
+            await release_foreground.wait()
+            return CodeExecutionResult(success=True, stdout="foreground complete", execution_time=0.1)
+        child_started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(server, "_inject_tool_proxies", AsyncMock())
+    monkeypatch.setattr(server, "_execute_code_with_tracing", execute)
+    monkeypatch.setattr(server, "_parallel_execute_for_session", launch)
+    foreground = None
+    batch = None
+    try:
+        execute_tool = await server.mcp.get_tool("execute_test_code")
+        foreground = asyncio.create_task(
+            execute_tool.fn(ctx=SimpleNamespace(session_id=parent_id), code="foreground = True", timeout=10),
+            context=_authenticated_context(
+                foreground_token, foreground_claims if refresh_credentials else original_claims
+            ),
+        )
+        await asyncio.wait_for(foreground_started.wait(), timeout=5)
+        parallel = await server.mcp.get_tool("test_parallel_execute")
+        batch = asyncio.create_task(
+            parallel.fn(
+                ctx=SimpleNamespace(session_id=parent_id),
+                code="pass",
+                inputs=[{}],
+                timeout=30,
+                result_variable="",
+                export_variable="",
+            ),
+            context=_authenticated_context(batch_token, batch_claims if refresh_credentials else original_claims),
+        )
+        expected_token = batch_token
+        expected_claims = batch_claims if refresh_credentials else original_claims
+        if writer_order == "batch_last":
+            await asyncio.wait_for(batch_captured.wait(), timeout=5)
+            release_foreground.set()
+            assert json.loads(await asyncio.wait_for(foreground, timeout=5))["success"] is True
+            current = manager.get_session(parent_id)
+            expected_token, expected_claims = current.user_token, current.token_claims
+            release_batch.set()
+        launched = json.loads(await asyncio.wait_for(batch, timeout=5))
+        assert launched.get("success") is not False
+        tasks = [job["task"] for job in server._parallel_jobs.values()]
+        children = [job["session_id"] for job in server._parallel_jobs.values()]
+        await asyncio.wait_for(child_started.wait(), timeout=5)
+        release_foreground.set()
+        result = json.loads(await asyncio.wait_for(foreground, timeout=5))
+        assert result["success"] is True
+        stored = manager.get_session(parent_id)
+        assert stored.user_token == expected_token
+        assert stored.token_claims == expected_claims
+        for child_id in children:
+            child = manager.get_session(child_id)
+            assert child.user_token == stored.user_token
+            assert child.token_claims == stored.token_claims
+        await asyncio.wait_for(manager.aclose_session(parent_id), timeout=5)
+        assert all(task.done() for task in tasks)
+        assert not server._parallel_batches
+        assert not server._parallel_jobs
+        for child_id in children:
+            with pytest.raises(ValueError):
+                manager.get_session(child_id)
+    finally:
+        release_foreground.set()
+        release_batch.set()
+        if foreground is not None:
+            await asyncio.gather(foreground, return_exceptions=True)
+        if batch is not None:
+            await asyncio.gather(batch, return_exceptions=True)
+        for batch_id in list(server._parallel_batches):
+            await server._cancel_batch_payload(batch_id)
+        await manager.aclose_all_sessions()
+
+
+@pytest.mark.parametrize("explicit_parent", [False, True])
+async def test_parallel_parent_preserves_validated_refresh_for_later_transport_tasks(
+    monkeypatch, session_storage, explicit_parent
+):
+    server = CodeExecutionServer(
+        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
+        auth_config=create_noop_auth_config(),
+    )
+    manager = server.session_manager
+    fresh_claims = {**TOOL_TOKEN_CLAIMS, "exp": time.time() + 600}
+    parent_id = manager.create_session(
+        data={},
+        user_identity=TOOL_USER_IDENTITY,
+        user_token="expired-token",
+        token_claims={**TOOL_TOKEN_CLAIMS, "exp": time.time() - 60},
+    )
+
+    async def execute(**kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(server, "_inject_tool_proxies", AsyncMock())
+    monkeypatch.setattr(server, "_execute_code_with_tracing", execute)
+    validate = AsyncMock(side_effect=ValueError("Expired token"))
+    monkeypatch.setattr(server, "validate_token", validate)
+    try:
+        parallel = await server.mcp.get_tool("test_parallel_execute")
+        launched = json.loads(
+            await asyncio.create_task(
+                parallel.fn(
+                    ctx=SimpleNamespace(session_id=None if explicit_parent else parent_id),
+                    execution_session_id=parent_id if explicit_parent else None,
+                    code="pass",
+                    inputs=[{}],
+                    timeout=30,
+                    result_variable="",
+                    export_variable="",
+                ),
+                context=_authenticated_context("fresh-token", fresh_claims),
+            )
+        )
+        assert launched.get("success") is not False
+        parent = manager.get_session(parent_id)
+        child = manager.get_session(launched["jobs"][0]["session_id"])
+        assert parent.user_token == child.user_token == "fresh-token"
+        assert parent.token_claims == child.token_claims == fresh_claims
+        check = await server.mcp.get_tool("test_check_batch")
+        status = json.loads(
+            await asyncio.create_task(
+                check.fn(ctx=SimpleNamespace(session_id=parent_id), batch_id=launched["batch_id"]),
+                context=TaskContext(),
+            )
+        )
+        assert status.get("success") is not False
+        assert status["status"] == "running"
+        validate.assert_not_awaited()
+    finally:
+        for batch_id in list(server._parallel_batches):
+            await server._cancel_batch_payload(batch_id)
+        await manager.aclose_all_sessions()
 
 
 async def test_parent_cleanup_retains_batches_from_independent_snapshots(monkeypatch, session_storage):
