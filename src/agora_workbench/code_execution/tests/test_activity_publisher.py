@@ -1180,15 +1180,14 @@ async def test_cancellation_activity_is_visible_only_to_its_trusted_owner(monkey
     async def dispatch(request):
         async def run_tool():
             assert get_current_user_identity() == context_identity
-            token = request_ctx.set(
-                RequestContext(
-                    request_id=1,
-                    meta=RequestParams.Meta(user_identity="forged@tenant"),
-                    session=MagicMock(_fastmcp_state_prefix=None),
-                    lifespan_context={},
-                    request=request,
-                )
+            request_context: RequestContext = RequestContext(
+                request_id=1,
+                meta=RequestParams.Meta(user_identity="forged@tenant"),
+                session=MagicMock(_fastmcp_state_prefix=None),
+                lifespan_context={},
+                request=request,
             )
+            token = request_ctx.set(request_context)
             try:
                 async with Context(server.mcp):
                     tool = await server.mcp.get_tool("test_cancel_batch")
