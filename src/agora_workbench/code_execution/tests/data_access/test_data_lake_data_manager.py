@@ -16,6 +16,7 @@ import pytest
 
 from agora_workbench.data_lake import RESERVED_REVISIONS_PREFIX, ResourceOwnership
 from agora_workbench.data_lake.errors import InvalidRequestError
+from agora_workbench.data_lake.transfer import await_transfer
 
 from ...data_access.artifact_resolvers import SearchIndexArtifactResolver
 from ...data_access.fetchers import AssetFetcher, BlobFetcher, LocalFileFetcher
@@ -631,10 +632,12 @@ class TestLocalAssetPolicy:
                 await manager.aclose()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("reference_kind", ["local", "legacy", "catalog"])
+    @pytest.mark.parametrize("cache_state", ["miss", "hit", "removed-source"])
     @pytest.mark.parametrize("close_parent", [False, True])
     @pytest.mark.parametrize("outside_parent_roots", [False, True])
     async def test_child_task_retains_inherited_root_constraints_after_download(
-        self, tmp_path, close_parent, outside_parent_roots
+        self, tmp_path, close_parent, outside_parent_roots, cache_state, reference_kind
     ):
         approved = tmp_path / "approved"
         approved.mkdir()
@@ -643,17 +646,22 @@ class TestLocalAssetPolicy:
         outside = tmp_path / "outside.bin"
         outside.write_bytes(b"outside")
         child_source = outside if outside_parent_roots else source
+        expected = child_source.read_bytes()
+        artifact_id = "catalog-v1:child" if reference_kind == "catalog" else "legacy-child"
+        child_reference = (
+            f"<local>{child_source.as_uri()}</local>" if reference_kind == "local" else f"<blob>{artifact_id}</blob>"
+        )
+        resolver = _StubResolver({artifact_id: child_source.as_uri()})
+        broader_manager = DataLakeDataManager(allowed_local_roots=[str(tmp_path)], artifact_resolver=resolver)
+        if reference_kind == "catalog":
+            broader_manager.bind_catalog_resolver(resolver)
         release = asyncio.Event()
         child = None
 
         async def read_after_download():
             await release.wait()
-            fresh_manager = DataLakeDataManager(allowed_local_roots=[str(tmp_path)])
-            try:
-                cached = await fresh_manager.get_cache_path(f"<local>{child_source}</local>")
-                return cached.read_bytes()
-            finally:
-                await fresh_manager.aclose()
+            cached = await broader_manager.get_cache_path(child_reference)
+            return cached.read_bytes()
 
         class SpawningFetcher(LocalFileFetcher):
             async def fetch_to_file_result(self, qualified_name, dest_path, *, options=None, context=None):
@@ -666,9 +674,13 @@ class TestLocalAssetPolicy:
             extra_fetchers=[SpawningFetcher(allowed_roots=[str(tmp_path)])],
         )
         try:
+            if cache_state != "miss":
+                assert (await broader_manager.get_cache_path(child_reference)).read_bytes() == expected
             cached = await manager.get_cache_path(f"<local>{source}</local>")
             assert cached.read_bytes() == b"approved"
             assert child is not None
+            if cache_state == "removed-source":
+                child_source.unlink()
             if close_parent:
                 await manager.aclose()
             release.set()
@@ -678,13 +690,45 @@ class TestLocalAssetPolicy:
                     await asyncio.wait_for(child, timeout=5)
             else:
                 assert await asyncio.wait_for(child, timeout=5) == b"approved"
-            assert await read_after_download() == child_source.read_bytes()
+            assert await read_after_download() == expected
         finally:
             release.set()
             if child is not None:
                 if not child.done():
                     child.cancel()
                 await asyncio.gather(child, return_exceptions=True)
+            await broader_manager.aclose()
+            await manager.aclose()
+
+    @pytest.mark.asyncio
+    async def test_cached_local_policy_is_rechecked_after_cache_validation(self, tmp_path):
+        source = tmp_path / "source.bin"
+        source.write_bytes(b"approved")
+        reference = f"<local>{source.as_uri()}</local>"
+        manager = DataLakeDataManager(allowed_local_roots=[str(tmp_path)])
+        policy_owner = LocalFileFetcher(allowed_roots=[str(tmp_path)])
+
+        async def close_policy_after_validation(*args, **kwargs):
+            result = await await_transfer(*args, **kwargs)
+            await policy_owner.close()
+            return result
+
+        try:
+            cached = await manager.get_cache_path(reference)
+            source.unlink()
+            with (
+                policy_owner._read_policy(allow_reserved=False),
+                patch(
+                    "agora_workbench.code_execution.data_access.manager.await_transfer",
+                    new=close_policy_after_validation,
+                ),
+                pytest.raises(PermissionError, match="closed"),
+            ):
+                await manager.get_cache_path(reference)
+            assert await manager.get_cache_path(reference) == cached
+            assert cached.read_bytes() == b"approved"
+        finally:
+            await policy_owner.close()
             await manager.aclose()
 
     @pytest.mark.asyncio

@@ -145,6 +145,10 @@ fetcher method signatures. Child tasks inherit these root restrictions, even
 when they create another manager. Finish their local reads before closing the
 originating manager: an inherited policy whose owner has closed fails with
 `PermissionError`, rather than dropping its restrictions or reopening its roots.
+Cache hits check the same inherited root and owner-lifetime restrictions against
+the original local locator, including local sources resolved through blob tags.
+These checks do not reopen the source, so an authorized cached copy remains
+usable after its source is removed.
 Custom implementations that perform their own I/O
 remain trusted server code responsible for their own confinement; these checks
 are not an arbitrary-Python sandbox.

@@ -763,9 +763,19 @@ class LocalFileFetcher(AssetFetcher):
 
     def validate_reference(self, qualified_name: str) -> Path:
         """Authorize a local reference even when its contents are already cached."""
-        return self._validate_reference(qualified_name, allow_reserved=False)
+        path = self._validate_reference(qualified_name, allow_reserved=False)
+        self._validate_read_policy_references(qualified_name)
+        return path
+
+    @staticmethod
+    def _validate_read_policy_references(qualified_name: str) -> None:
+        """Check inherited restrictions without requiring the source to exist."""
+        for fetcher, allow_reserved in _LOCAL_READ_POLICIES.get():
+            fetcher._validate_reference(qualified_name, allow_reserved=allow_reserved)
 
     def _validate_reference(self, qualified_name: str, *, allow_reserved: bool) -> Path:
+        if self._closed:
+            raise PermissionError("Local file fetcher is closed; retained-root authorization is unavailable.")
         if not self.is_local_reference(qualified_name):
             raise InvalidRequestError(
                 "Local asset references must be filesystem paths or file:// URIs.",
