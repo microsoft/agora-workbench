@@ -683,6 +683,7 @@ def _safe_receiver_types(tree: ast.Module, wildcard_exports: dict[str, set[str]]
     wildcards: dict[ast.AST, dict[str | None, list[tuple[int, int]]]] = {}
     declared: dict[tuple[ast.AST, str], bool] = {}
     repeated: dict[tuple[ast.AST, str], set[ast.AST]] = {}
+    attribute_writes: list[ast.Attribute] = []
     known_targets: dict[ast.Name, tuple[ast.expr, ast.stmt]] = {}
     for node in nodes:
         if isinstance(node, (ast.Global, ast.Nonlocal)):
@@ -724,8 +725,7 @@ def _safe_receiver_types(tree: ast.Module, wildcard_exports: dict[str, set[str]]
             value, anchor = known_targets.get(node, (None, None))
             bind(scope, node.id, node, value, anchor)
         elif isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            if isinstance(node.value, ast.Name):
-                bind(scope, node.value.id, node)
+            attribute_writes.append(node)
         elif isinstance(node, ast.arg):
             owner = parents[parents[node]]
             bindings.setdefault((owner, node.arg), []).append(((0, 0), None))
@@ -780,6 +780,7 @@ def _safe_receiver_types(tree: ast.Module, wildcard_exports: dict[str, set[str]]
     binding_positions = {key: [event[0] for event in events] for key, events in bindings.items()}
     name_values: dict[ast.Name, ast.expr] = {}
     import_sources: dict[ast.Name, str] = {}
+    reference_info = {}
     deferred_scopes = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.GeneratorExp)
     for node in nodes:
         if not isinstance(node, ast.Name) or not isinstance(node.ctx, ast.Load):
@@ -827,6 +828,7 @@ def _safe_receiver_types(tree: ast.Module, wildcard_exports: dict[str, set[str]]
                     name_values[node] = value
                 elif isinstance(value, str):
                     import_sources[node] = value
+                reference_info[node] = (key, candidate[0], deferred)
                 break
             if events or scope is tree:
                 break
@@ -836,6 +838,115 @@ def _safe_receiver_types(tree: ast.Module, wildcard_exports: dict[str, set[str]]
             scope = enclosing_scope(scope)
             while isinstance(scope, ast.ClassDef):
                 scope = enclosing_scope(scope)
+
+    group_parents = {}
+    group_ranks = {}
+
+    def group(key):
+        group_parents.setdefault(key, key)
+        current = key
+        while group_parents[current] != current:
+            current = group_parents[current]
+        while key != current:
+            previous = group_parents[key]
+            group_parents[key] = current
+            key = previous
+        return current
+
+    def join(left, right):
+        left, right = group(left), group(right)
+        if left == right:
+            return
+        if group_ranks.get(left, 0) < group_ranks.get(right, 0):
+            left, right = right, left
+        group_parents[right] = left
+        if group_ranks.get(left, 0) == group_ranks.get(right, 0):
+            group_ranks[left] = group_ranks.get(left, 0) + 1
+
+    def binding_owner(node):
+        scope, name = enclosing_scope(node), node.id
+        while scope is not tree:
+            if (scope, name) in declared:
+                scope = declared_owner(scope, name)
+            elif (scope, name) in bindings:
+                break
+            else:
+                scope = enclosing_scope(scope)
+                while isinstance(scope, ast.ClassDef):
+                    scope = enclosing_scope(scope)
+        return scope, name
+
+    module_groups = {}
+    mutations = {}
+    unknown_mutations = []
+    all_mutations = []
+    if attribute_writes:
+        uncertain = set()
+        module_imports = set()
+        for key, events in bindings.items():
+            group(key)
+            for _, value in events:
+                if isinstance(value, ast.Name):
+                    join(key, binding_owner(value))
+                elif isinstance(value, str):
+                    imported = ("import", value)
+                    join(key, imported)
+                    if value.startswith("module:"):
+                        module_imports.add(imported)
+                    else:
+                        uncertain.add(key)
+                else:
+                    uncertain.add(key)
+        uncertain = {group(key) for key in uncertain}
+        for imported in module_imports:
+            root = group(imported)
+            module_groups.setdefault(root, set()).add(imported[1])
+        module_groups = {
+            root: sources for root, sources in module_groups.items() if len(sources) == 1 and root not in uncertain
+        }
+        # Imports and simple assignments share identity, not merely a receiver kind.
+        # Other write targets can alias any previously established object.
+        for node in attribute_writes:
+            anchor = node
+            while anchor in parents and not isinstance(anchor, ast.stmt):
+                anchor = parents[anchor]
+            when = position(anchor, end=isinstance(anchor, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete)))
+            current = node
+            while current in parents:
+                current = parents[current]
+                if isinstance(current, (*deferred_scopes, ast.For, ast.AsyncFor, ast.While, ast.comprehension)):
+                    when = min(when, position(current))
+            root = group(binding_owner(node.value)) if isinstance(node.value, ast.Name) else None
+            if root in module_groups:
+                mutations.setdefault(root, []).append(when)
+            else:
+                unknown_mutations.append(when)
+            all_mutations.append(when)
+        for positions in (*mutations.values(), unknown_mutations, all_mutations):
+            positions.sort()
+
+    @lru_cache(maxsize=None)
+    def in_deferred_scope(scope):
+        return scope is not tree and (isinstance(scope, deferred_scopes) or in_deferred_scope(enclosing_scope(scope)))
+
+    def invalidated(node, kinds, origin):
+        key, snapshot, captured = reference_info[node]
+        root = group(key)
+        deferred = in_deferred_scope(enclosing_scope(node))
+        before = (float("inf"), 0) if captured or (origin == (0, 0) and deferred) else position(node)
+        positions = [unknown_mutations]
+        if any(kind == "module" or kind.startswith("module:") for kind in kinds):
+            positions.append(mutations.get(root, []) if root in module_groups else all_mutations)
+        if any(bisect_left(points, before) > bisect_left(points, origin) for points in positions):
+            return True
+        source = import_sources.get(node, "")
+        if source.startswith("from:"):
+            parent = ("import", "module:" + source[5:].rsplit(".", 1)[0])
+            points = mutations.get(group(parent), [])
+            if bisect_left(points, (float("inf"), 0) if deferred else snapshot):
+                return True
+        return False
+
     # Include stable earlier bindings in the dependency DAG, resolving every
     # expression once rather than repeatedly rescanning alias chains.
     pending: list[tuple[ast.AST, bool]] = [(tree, False)]
@@ -854,6 +965,7 @@ def _safe_receiver_types(tree: ast.Module, wildcard_exports: dict[str, set[str]]
             if isinstance(node, ast.Name) and node in name_values:
                 pending.append((name_values[node], False))
     safe: dict[ast.AST, frozenset[str]] = {}
+    origins = {}
     string_results = {
         "replace",
         "strip",
@@ -877,6 +989,7 @@ def _safe_receiver_types(tree: ast.Module, wildcard_exports: dict[str, set[str]]
     }
     for node in ordered:
         kinds: set[str] = set()
+        origin = None
         if isinstance(node, ast.Constant):
             kinds.add(type(node.value).__name__)
         elif isinstance(node, (ast.List, ast.ListComp)):
@@ -892,7 +1005,9 @@ def _safe_receiver_types(tree: ast.Module, wildcard_exports: dict[str, set[str]]
         elif isinstance(node, ast.Name):
             if node in name_values and name_values[node] in safe:
                 kinds.update(safe[name_values[node]])
+                origin = origins[name_values[node]]
             elif node in import_sources:
+                origin = (0, 0)
                 mode, source = import_sources[node].split(":", 1)
                 if source in _FS_DATA_SOURCES:
                     kinds.add("str")
@@ -904,10 +1019,12 @@ def _safe_receiver_types(tree: ast.Module, wildcard_exports: dict[str, set[str]]
                     kinds.add("module")
         elif isinstance(node, ast.NamedExpr) and node.value in safe:
             kinds.update(safe[node.value])
+            origin = origins[node.value]
         elif isinstance(node, (ast.IfExp, ast.BoolOp)):
             values = [node.body, node.orelse] if isinstance(node, ast.IfExp) else node.values
             if all(value in safe for value in values):
                 kinds.update(kind for value in values for kind in safe[value])
+                origin = min(origins[value] for value in values)
         elif isinstance(node, ast.Attribute):
             for kind in safe.get(node.value, ()):
                 if kind == "module:os" and f"os.{node.attr}" in _FS_DATA_SOURCES:
@@ -958,7 +1075,11 @@ def _safe_receiver_types(tree: ast.Module, wildcard_exports: dict[str, set[str]]
                     kinds.clear()
                     break
         if kinds:
+            origin = origin or position(node)
+            if attribute_writes and isinstance(node, ast.Name) and invalidated(node, kinds, origin):
+                continue
             safe[node] = frozenset(kinds)
+            origins[node] = origin
     return safe
 
 

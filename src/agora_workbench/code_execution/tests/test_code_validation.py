@@ -141,6 +141,44 @@ class TestReceiverAndRegexPolicy:
     @pytest.mark.parametrize(
         "code",
         [
+            "import workflow as first, workflow as second\nfirst.rename = override\nsecond.rename('a', 'b')",
+            "import workflow as first, workflow as second\ndel first.rename\nsecond.rename('a', 'b')",
+            "import workflow as first, workflow as second\nfirst.rename += override\nsecond.rename('a', 'b')",
+            "import workflow as first\nsecond = first\nthird = second\nsecond.rename = override\nfirst.rename('a', 'b')",
+            "import pathlib as first, pathlib as second\nfirst.Path = unknown\nsecond.Path('tmp').glob('*')",
+            "import pathlib as module\nfrom pathlib import Path\nalias = Path\nalias.glob = unknown\nmodule.Path('tmp').glob('*')",
+            "from pathlib import Path\nfirst = Path('tmp')\nsecond = first\nfirst.glob = unknown\nsecond.glob('*')",
+            "import workflow as first, other_workflow as second\nchosen = first if enabled else second\nfirst.rename = override\nchosen.rename('a', 'b')",
+            "import workflow as module\nfactory().rename = override\nmodule.rename('a', 'b')",
+            "import workflow as module\nmodule.tools.rename = override\nmodule.rename('a', 'b')",
+            "import workflow as first\nalias = first\ndef mutate():\n    alias.rename = override\nmutate()\nfirst.rename('a', 'b')",
+            "import workflow as first, workflow as second\ndef run():\n    return second.rename('a', 'b')\nfirst.rename = override",
+            "import workflow as first, workflow as second\nfor item in items:\n    second.rename('a', 'b')\n    first.rename = override",
+            "import os as first\nalias = first\nalias.sep = unknown\nfrom os import sep\nsep.replace('a', 'b')",
+        ],
+    )
+    def test_attribute_mutations_invalidate_shared_or_uncertain_receivers(self, server, code):
+        assert server.validate_code(code)[0] is False
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import workflow as first, workflow as second\nsecond.rename('a', 'b')\nfirst.rename = override",
+            "import workflow as first, other_workflow as second\nfirst.rename = override\nsecond.rename('a', 'b')",
+            "import workflow as shared\ndef mutate():\n    import other_workflow as shared\n    shared.rename = override\nshared.rename('a', 'b')",
+            "factory().changed = unknown\ntext = 'abc'\ncopied = text\ncopied.replace('a', 'b')",
+            "text = 'abc'\nfactory().changed = unknown\ntext = 'def'\ncopied = text\ncopied.replace('d', 'e')",
+            "text = 'abc'\ncopied = text\nimport workflow as module\nmodule.rename = override\ncopied.replace('a', 'b')",
+            "from os import sep\nimport os as module\nmodule.sep = unknown\nsep.replace('a', 'b')",
+            "import pathlib as module\nConstructor = module.Path\nmodule.Path = unknown\nConstructor('tmp').glob('*')",
+        ],
+    )
+    def test_attribute_mutations_preserve_distinct_or_preceding_proofs(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
             "from .pathlib import Path\nPath('tmp').glob('*')",
             "from .os import sep\nsep.replace('a', 'b')",
             "from .pathlib import *\nPath('tmp').glob('*')",
@@ -175,9 +213,18 @@ class TestReceiverAndRegexPolicy:
     def test_unresolved_unpacking_remains_screened(self, server, assignment):
         assert server.validate_code(assignment + "\nright.replace('d', 'e')")[0] is False
 
-    def test_loaded_name_context_work_is_linear(self):
+    @pytest.mark.parametrize("with_mutations", [False, True])
+    def test_loaded_name_context_work_is_linear(self, with_mutations):
         def work(length):
-            tree = ast.parse(" + ".join("value" + str(index) for index in range(length)))
+            source = " + ".join("value" + str(index) for index in range(length))
+            if with_mutations:
+                source = (
+                    "import workflow as shared\n"
+                    + "".join(f"value{index} = shared\n" for index in range(length))
+                    + "shared.changed = unknown\n" * length
+                    + source
+                )
+            tree = ast.parse(source)
             count = 0
             previous = sys.gettrace()
 

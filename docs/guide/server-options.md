@@ -391,7 +391,11 @@ module imports, and a small catalog of known string and
 Path results (including string-valued `name`, `stem`, `suffix`, `drive`, `root`,
 and `anchor` properties). Unrelated scopes do not shadow these bindings.
 Conflicting reference writes or bindings invalidate a proof; a later explicit
-builtin value can establish a fresh data proof after a wildcard import. Wildcard
+builtin value can establish a fresh data proof after a wildcard import.
+Attribute writes also invalidate aliases of the changed module or object.
+When object identity is unclear, existing reference proofs are dropped
+conservatively. Resolved writes do not conflate distinct known modules, and
+later literal bindings can establish fresh proofs. Wildcard
 exports come from the configured kernel interpreter, not the server's Python.
 They are prepared off the event loop during environment initialization;
 validation only reads the prepared table and remains conservative when it is
