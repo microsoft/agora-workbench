@@ -1,9 +1,13 @@
 import asyncio
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from fastmcp import Client
+
+from agora_workbench.code_execution import CodeExecutionServer, ServerConfig
+from agora_workbench.code_execution.auth import create_noop_auth_config
 
 from ..sessions import (
     set_current_request_token,
@@ -30,6 +34,78 @@ def _clear_tool_auth_context() -> None:
     set_current_user_identity(None)
     set_current_request_token(None)
     set_current_token_claims(None)
+
+
+async def test_parent_cleanup_retains_batches_from_independent_snapshots(monkeypatch, session_storage):
+    server = CodeExecutionServer(
+        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
+        auth_config=create_noop_auth_config(),
+    )
+    manager = server.session_manager
+    parent_id = manager.create_session(data={}, user_identity="owner@tenant", user_token="token", token_claims={})
+    parents = [manager.get_session(parent_id), manager.get_session(parent_id)]
+    started = asyncio.Event()
+    executions = 0
+
+    async def execute(**kwargs):
+        nonlocal executions
+        executions += 1
+        if executions == 2:
+            started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(server, "_inject_tool_proxies", AsyncMock())
+    monkeypatch.setattr(server, "_execute_code_with_tracing", execute)
+    try:
+        for parent in parents:
+            await server._parallel_execute_for_session(
+                parent_session=parent, code="pass", inputs=[{}], timeout=30, result_variable=""
+            )
+        tasks = [job["task"] for job in server._parallel_jobs.values()]
+        child_ids = [job["session_id"] for job in server._parallel_jobs.values()]
+        await asyncio.wait_for(started.wait(), timeout=5)
+        await asyncio.wait_for(manager.aclose_session(parent_id), timeout=5)
+
+        assert all(task.done() for task in tasks)
+        assert not server._parallel_batches
+        assert not server._parallel_jobs
+        assert not server._parallel_job_by_session
+        for child_id in child_ids:
+            with pytest.raises(ValueError):
+                manager.get_session(child_id)
+    finally:
+        for batch_id in list(server._parallel_batches):
+            await server._cancel_batch_payload(batch_id)
+        await manager.aclose_all_sessions()
+
+
+async def test_parallel_launch_does_not_start_workers_when_parent_persistence_fails(monkeypatch, session_storage):
+    server = CodeExecutionServer(
+        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
+        auth_config=create_noop_auth_config(),
+    )
+    manager = server.session_manager
+    parent_id = manager.create_session(data={}, user_identity="owner@tenant", user_token="token", token_claims={})
+    execute = AsyncMock()
+    monkeypatch.setattr(server, "_run_parallel_job", execute)
+
+    def fail_update(*args, **kwargs):
+        raise RuntimeError("Store unavailable")
+
+    monkeypatch.setattr(manager, "update_session", fail_update)
+    try:
+        with pytest.raises(RuntimeError, match="Store unavailable"):
+            await server._parallel_execute_for_session(
+                parent_session=manager.get_session(parent_id), code="pass", inputs=[{}], timeout=30, result_variable=""
+            )
+        execute.assert_not_called()
+        assert not server._parallel_batches
+        assert not server._parallel_jobs
+        assert list(manager.storage.list_all()) == [parent_id]
+    finally:
+        for batch_id in list(server._parallel_batches):
+            await server._cancel_batch_payload(batch_id)
+        await manager.aclose_all_sessions()
 
 
 @pytest.mark.asyncio

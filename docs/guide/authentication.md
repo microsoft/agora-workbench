@@ -115,8 +115,13 @@ has been authorized; later failures retain that verified session's ownership.
 That ownership is captured before cancellation awaits cleanup, including when
 the parent session is closed or its ID is reused during cancellation.
 Send activity also captures the authorized session's ownership before awaiting
-artifact materialization or publication, retaining it through session teardown
-or reuse on both success and failure.
+artifact materialization or publication. Both run under the captured generation's
+resource lease, preventing ID reuse and resource cleanup until publication ends,
+including failure or cancellation. Artifact downloads acquire the same admission
+before opening the file and retain it throughout delivery, including HEAD and range
+responses; stale responses fail closed if the ID was reused before admission.
+Parallel batch cleanup registration is persisted before workers start, including
+when storage returns independent session snapshots.
 Parallel jobs bind their child session's owner before concurrency waits and
 retain it through terminal publication, including failures and cancellation.
 Their execution and result extraction share a generation-bound session lease.

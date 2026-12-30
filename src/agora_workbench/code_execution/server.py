@@ -14,6 +14,7 @@ import os
 import subprocess
 import time
 import uuid
+from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Annotated, Any, Optional, TYPE_CHECKING
 
@@ -77,6 +78,31 @@ logging.basicConfig(level=logging.INFO)
 logging.getLogger("azure.core.pipeline.policies.http_logging_policy").setLevel(logging.WARNING)
 logging.getLogger("azure.identity").setLevel(logging.WARNING)
 LOGGER = logging.getLogger(__name__)
+
+
+class _SessionArtifactResponse(FileResponse):
+    """Retain the authorized session generation until file delivery finishes."""
+
+    def __init__(self, *args, resource_operation, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._resource_operation = resource_operation
+
+    async def __call__(self, scope, receive, send):
+        async with AsyncExitStack() as resources:
+            try:
+                await resources.enter_async_context(self._resource_operation)
+            except ValueError:
+                await JSONResponse({"error": "artifact not found"}, status_code=404)(scope, receive, send)
+                return
+            # A path-send response could defer opening the file beyond this lease.
+            if "http.response.pathsend" in scope.get("extensions", {}):
+                scope = {
+                    **scope,
+                    "extensions": {
+                        key: value for key, value in scope["extensions"].items() if key != "http.response.pathsend"
+                    },
+                }
+            await super().__call__(scope, receive, send)
 
 
 class _ParallelBatchResources:
@@ -1950,6 +1976,8 @@ class CodeExecutionServer(BaseMCPServer):
             import tempfile
             import uuid as _uuid
 
+            from agora_workbench.data_lake.transfer import safe_artifact_reference
+
             from .object_transfer import MAX_TRANSFER_SIZE_BYTES
 
             transfer_id = _uuid.uuid4().hex
@@ -2041,7 +2069,13 @@ class CodeExecutionServer(BaseMCPServer):
                 # path is not meaningful for server destinations
                 logical_name = target_var_name
 
+            resources = AsyncExitStack()
             try:
+                await resources.enter_async_context(
+                    server.session_manager.session_resource_operation(
+                        session.session_id, expected_generation=session.lifecycle_generation
+                    )
+                )
                 if is_variable:
                     # Try to serialize from kernel namespace
                     fd, temp_path = tempfile.mkstemp(prefix="_mcp_send_", suffix=".pkl")
@@ -2164,7 +2198,6 @@ class CodeExecutionServer(BaseMCPServer):
 
                 target_session = session_id if is_server_destination else session.session_id
                 from agora_workbench.data_lake import RequestContext
-                from agora_workbench.data_lake.transfer import safe_artifact_reference
                 from .data_access.publishers import publish_compat
 
                 remote_uri = await publish_compat(
@@ -2246,13 +2279,16 @@ class CodeExecutionServer(BaseMCPServer):
                     indent=2,
                 )
             finally:
-                server._clear_auth_context()
-                # Clean up temp file if we created one
-                if temp_path:
-                    try:
-                        os.unlink(temp_path)
-                    except OSError:
-                        pass
+                try:
+                    server._clear_auth_context()
+                    # Clean up temp file if we created one
+                    if temp_path:
+                        try:
+                            os.unlink(temp_path)
+                        except OSError:
+                            pass
+                finally:
+                    await resources.aclose()
 
         # Build dynamic description with available destinations
         dest_examples = []
@@ -2864,9 +2900,9 @@ else:
         jobs_out: list[dict[str, Any]] = []
         try:
             async with self._parallel_state_lock:
-                self.session_manager.validate_session_generation(
-                    parent_session.session_id, parent_session.lifecycle_generation
-                )
+                stored_parent = self.session_manager.get_session(parent_session.session_id)
+                if stored_parent.lifecycle_generation != parent_session.lifecycle_generation:
+                    raise ValueError(f"Session {parent_session.session_id} was replaced or is closing")
                 if export_variable:
                     pending = sum(
                         bool(batch.get("export_variable")) and not batch.get("receipt")
@@ -2874,7 +2910,7 @@ else:
                     )
                     if pending >= batch_exports.MAX_PENDING_EXPORT_BATCHES:
                         raise ValueError("Too many pending export batches. Collect or cancel an existing batch first.")
-                resources = parent_session.extensions.setdefault(
+                resources = stored_parent.extensions.setdefault(
                     "_agora_parallel_batches", _ParallelBatchResources(self)
                 )
                 resources.batch_ids.add(batch_id)
@@ -2891,6 +2927,9 @@ else:
                     "export_bytes": 0,
                     "lifecycle_lock": asyncio.Lock(),
                 }
+                self.session_manager.update_session(
+                    stored_parent.session_id, stored_parent, expected_generation=parent_session.lifecycle_generation
+                )
 
                 for input_index, full_code in enumerate(built_codes):
                     child_session_id = self.session_manager.create_session(
@@ -3724,7 +3763,10 @@ else:
                     {"error": "artifact not found"},
                     status_code=404,
                 )
-            return FileResponse(
+            return _SessionArtifactResponse(
+                resource_operation=self.session_manager.session_resource_operation(
+                    session_id, expected_generation=session.lifecycle_generation
+                ),
                 path=str(record.path),
                 media_type=record.mime_type,
                 filename=Path(record.name).name,

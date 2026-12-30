@@ -311,6 +311,24 @@ class TestInMemoryStorage:
 class TestSessionManager:
     """Tests for SessionManager."""
 
+    async def test_generation_bound_update_cannot_overwrite_a_replacement(self, session_storage):
+        manager = SessionManager()
+        session_id = manager.create_session({}, user_identity="owner@tenant", user_token="old-token", token_claims={})
+        original = manager.get_session(session_id)
+        try:
+            manager.update_session(session_id, original, expected_generation=original.lifecycle_generation)
+            await manager.aclose_session(session_id)
+            manager.create_session(
+                {}, user_identity="replacement@tenant", user_token="new-token", token_claims={}, session_id=session_id
+            )
+            with pytest.raises(ValueError):
+                manager.update_session(session_id, original, expected_generation=original.lifecycle_generation)
+            replacement = manager.get_session(session_id)
+            assert replacement.user_identity == "replacement@tenant"
+            assert replacement.user_token == "new-token"
+        finally:
+            await manager.aclose_all_sessions()
+
     def test_create_session(self):
         """Test session creation."""
         manager = SessionManager()

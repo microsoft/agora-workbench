@@ -73,29 +73,6 @@ def identity_context():
     set_current_user_identity(previous)
 
 
-@pytest.fixture(params=["reference", "copying"])
-def session_storage(request, monkeypatch):
-    if request.param == "reference":
-        return
-
-    from copy import copy
-
-    from agora_workbench.code_execution.sessions.storage import InMemoryStorage
-
-    class CopyingStorage(InMemoryStorage):
-        def store(self, session_id, session):
-            super().store(session_id, copy(session))
-
-        def retrieve(self, session_id):
-            session = super().retrieve(session_id)
-            return copy(session) if session is not None else None
-
-        def list_all(self):
-            return {key: copy(session) for key, session in super().list_all().items()}
-
-    monkeypatch.setattr("agora_workbench.code_execution.sessions.manager.InMemoryStorage", CopyingStorage)
-
-
 @pytest.mark.parametrize("event_type", ["job_finished", "code_executed", "code_failed", "batch_cancelled"])
 @pytest.mark.parametrize("request_owner", [None, "request-owner@tenant"])
 def test_server_captures_session_owner_independently_of_request_context(monkeypatch, event_type, request_owner):
@@ -543,8 +520,14 @@ def test_bound_session_publication_ignores_event_identity_metadata():
 
 
 @pytest.mark.parametrize("transition", ["unchanged", "closed", "reused"])
-@pytest.mark.parametrize("outcome", ["success", "error", "transfer_error"])
-async def test_send_activity_retains_authorized_owner_during_publisher_await(monkeypatch, transition, outcome):
+@pytest.mark.parametrize("outcome", ["success", "error", "transfer_error", "cancelled"])
+@pytest.mark.parametrize("wait_stage", ["publisher", "materializer"])
+async def test_send_activity_retains_authorized_owner_during_publisher_await(
+    monkeypatch, transition, outcome, wait_stage, session_storage
+):
+    import ast
+    from pathlib import Path
+
     import activity_ui.auth as ui_auth
     from activity_ui.server import create_app
 
@@ -563,9 +546,10 @@ async def test_send_activity_retains_authorized_owner_during_publisher_await(mon
             return destination == "delayed"
 
         async def publish(self, local_path, name, session_id):
+            if wait_stage == "publisher":
+                publishing.set()
+                await release.wait()
             captured.append(local_path.read_text())
-            publishing.set()
-            await release.wait()
             if outcome == "error":
                 raise RuntimeError("Publication unavailable")
             if outcome == "transfer_error":
@@ -579,6 +563,16 @@ async def test_send_activity_retains_authorized_owner_during_publisher_await(mon
         publishers=[PausingPublisher()],
     )
     manager = server.session_manager
+    manager.config.data_manager_factory = lambda context: SimpleNamespace(cleanup=lambda: None)
+
+    async def materialize(*, code, **kwargs):
+        publishing.set()
+        await release.wait()
+        output = ast.literal_eval(ast.parse(code).body[1].items[0].context_expr.args[0])
+        Path(output).write_text("original owner's artifact")
+        return "", "", True, [], []
+
+    monkeypatch.setattr(manager, "execute_code_for_session", materialize)
     session_id = manager.create_session(
         data={},
         user_identity="owner@tenant",
@@ -592,22 +586,34 @@ async def test_send_activity_retains_authorized_owner_during_publisher_await(mon
     try:
         tool = await server.mcp.get_tool("test_send")
         sending = asyncio.create_task(
-            tool.fn(ctx=SimpleNamespace(session_id=session_id), data_ref="report.txt", to="delayed"),
+            tool.fn(
+                ctx=SimpleNamespace(session_id=session_id),
+                data_ref="report.txt" if wait_stage == "publisher" else "payload",
+                to="delayed",
+            ),
             context=TaskContext(),
         )
         await asyncio.wait_for(publishing.wait(), timeout=5)
         if transition != "unchanged":
-            await manager.aclose_session(session_id)
+            manager.close_session(session_id)
+            await manager.await_kernel_shutdown(session_id)
             with pytest.raises(ValueError):
                 manager.get_session(session_id)
         if transition == "reused":
-            manager.create_session(
-                data={},
-                user_identity="replacement@tenant",
-                user_token="new-token",
-                token_claims={},
-                session_id=session_id,
-            )
+            with pytest.raises(ValueError):
+                manager.create_session(
+                    data={},
+                    user_identity="replacement@tenant",
+                    user_token="new-token",
+                    token_claims={},
+                    session_id=session_id,
+                )
+        if outcome == "cancelled":
+            sending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await sending
+            assert not server.activity_publisher._queue
+            return
         release.set()
         result = json.loads(await asyncio.wait_for(sending, timeout=5))
 
@@ -738,15 +744,38 @@ async def test_acquired_execution_activity_retains_owner_during_close(monkeypatc
         await manager.aclose_session(session_id)
 
 
-@pytest.mark.parametrize("explicit_session", [False, True])
-@pytest.mark.parametrize("producer", ["execution", "parallel"])
+@pytest.mark.parametrize(
+    ("producer", "explicit_session"),
+    [
+        ("execution", False),
+        ("execution", True),
+        ("parallel", False),
+        ("parallel", True),
+        ("send_file", False),
+        ("send_variable", False),
+    ],
+)
 async def test_execution_binding_rejects_replacement_during_authorization(
     monkeypatch, explicit_session, producer, session_storage
 ):
     from agora_workbench.code_execution.code_execution_models import CodeExecutionResult
+    from agora_workbench.code_execution.data_access.publishers import AssetPublisher
     from agora_workbench.code_execution.sessions import set_current_request_token
 
     started, release = asyncio.Event(), asyncio.Event()
+    published = []
+
+    class RecordingPublisher(AssetPublisher):
+        @property
+        def destination_name(self):
+            return "recording"
+
+        def can_handle(self, destination):
+            return destination == "recording"
+
+        async def publish(self, local_path, name, session_id):
+            published.append(local_path.read_bytes())
+            return "https://outputs.example/report.txt"
 
     async def validate(token):
         assert token == "fresh-token"
@@ -758,15 +787,21 @@ async def test_execution_binding_rejects_replacement_during_authorization(
     server = CodeExecutionServer(
         server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
         auth_config=create_noop_auth_config(),
+        publishers=[RecordingPublisher()],
     )
     monkeypatch.setattr(server, "validate_token", validate)
     execute = AsyncMock(return_value=CodeExecutionResult(success=True, stdout="replacement output", execution_time=0.1))
     monkeypatch.setattr(server, "_execute_code_with_tracing", execute)
     manager = server.session_manager
+    materialize = AsyncMock(return_value=("", "NameError", False, [], []))
+    monkeypatch.setattr(manager, "execute_code_for_session", materialize)
     session_id = manager.create_session(data={}, user_identity="owner@tenant", user_token="old-token", token_claims={})
     execution = None
     try:
-        tool = await server.mcp.get_tool("execute_test_code" if producer == "execution" else "test_parallel_execute")
+        sending = producer.startswith("send_")
+        tool = await server.mcp.get_tool(
+            "test_send" if sending else "execute_test_code" if producer == "execution" else "test_parallel_execute"
+        )
         task_context = TaskContext()
         task_context.run(set_current_user_identity, "owner@tenant")
         task_context.run(set_current_request_token, "fresh-token")
@@ -778,20 +813,28 @@ async def test_execution_binding_rejects_replacement_during_authorization(
         }
         if producer == "parallel":
             arguments.update(inputs=[{}], result_variable="", export_variable="")
+        data_ref = "payload" if producer == "send_variable" else "report.txt"
+        if sending:
+            arguments = {"ctx": SimpleNamespace(session_id=session_id), "data_ref": data_ref, "to": "recording"}
         execution = asyncio.create_task(tool.fn(**arguments), context=task_context)
         await asyncio.wait_for(started.wait(), timeout=5)
         await manager.aclose_session(session_id)
         manager.create_session(
             data={}, user_identity="replacement@tenant", user_token="new-token", token_claims={}, session_id=session_id
         )
+        artifact = manager._get_outputs_dir(session_id) / data_ref
+        artifact.write_text("replacement's private data")
+        manager._register_artifacts_from_diff(session_id, {}, manager._snapshot_outputs_dir(session_id))
         release.set()
         result = json.loads(await asyncio.wait_for(execution, timeout=5))
         execute.assert_not_awaited()
+        materialize.assert_not_awaited()
+        assert not published
         assert result["success"] is False
         replacement = manager.get_session(session_id)
         assert replacement.user_identity == "replacement@tenant"
         assert replacement.user_token == "new-token"
-        if producer == "execution":
+        if producer == "execution" or sending:
             assert len(server.activity_publisher._queue) == 1
             await _assert_activity_event_visibility(monkeypatch, server.activity_publisher._queue[0], key="session_id")
         else:

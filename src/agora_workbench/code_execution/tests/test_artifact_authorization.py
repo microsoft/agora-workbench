@@ -1,10 +1,14 @@
 """Authentication and ownership checks on artifact HTTP downloads."""
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+import httpx
 from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import FileResponse
 from starlette.testclient import TestClient
 
 from agora_workbench.code_execution import CodeExecutionServer, ServerConfig
@@ -15,6 +19,7 @@ from agora_workbench.code_execution.auth import (
     TokenValidator,
     create_noop_auth_config,
 )
+from agora_workbench.code_execution.sessions.context import get_current_user_identity, set_current_user_identity
 
 pytestmark = pytest.mark.unit
 
@@ -40,7 +45,7 @@ def _artifact_app(tmp_path, auth_config, owner="alice@tenant"):
     artifact = tmp_path / "result.txt"
     artifact.write_text("owner's artifact")
     server.session_manager = MagicMock()
-    server.session_manager.get_session.return_value = SimpleNamespace(user_identity=owner)
+    server.session_manager.get_session.return_value = SimpleNamespace(user_identity=owner, lifecycle_generation=1)
     record = SimpleNamespace(path=artifact, name="result.txt", mime_type="text/plain")
     server.session_manager.get_artifact_record.side_effect = lambda sid, token: (
         record if token == "valid-token" else None
@@ -103,3 +108,149 @@ def test_single_user_noop_development_keeps_direct_downloads(tmp_path):
     response = client.get("/artifacts/dev-session/valid-token/result.txt")
 
     assert response.status_code == 200
+
+
+@pytest.fixture
+async def live_artifacts(session_storage):
+    server = CodeExecutionServer(
+        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
+        auth_config=AuthConfig(token_validator=_TokenValidator(), identity_extractor=_IdentityExtractor()),
+    )
+    manager = server.session_manager
+    manager.config.data_manager_factory = lambda context: SimpleNamespace(cleanup=lambda: None)
+    session_id = manager.create_session(
+        data={}, user_identity="alice@tenant", user_token="owner-token", token_claims={}
+    )
+    artifact = manager._get_outputs_dir(session_id) / "result.txt"
+    artifact.write_text("owner's artifact")
+    record = manager._register_artifacts_from_diff(session_id, {}, manager._snapshot_outputs_dir(session_id))[0]
+    url = f"/artifacts/{session_id}/{record['download_token']}/result.txt"
+    app = Starlette()
+    server._add_custom_endpoints(app)
+    for middleware_cls, middleware_kwargs in server._create_middleware():
+        app.add_middleware(middleware_cls, **middleware_kwargs)
+    try:
+        yield server, app, session_id, artifact, url
+    finally:
+        await manager.aclose_all_sessions()
+
+
+@pytest.mark.parametrize("delivery", ["get", "head", "range", "error", "cancelled", "body", "body_cancelled"])
+async def test_artifact_delivery_retains_generation_until_completion(monkeypatch, live_artifacts, delivery):
+    server, app, session_id, artifact, url = live_artifacts
+    manager = server.session_manager
+    started, release = asyncio.Event(), asyncio.Event()
+    deliver = FileResponse.__call__
+
+    async def delayed_delivery(response, scope, receive, send):
+        if delivery.startswith("body"):
+
+            async def delayed_body(message):
+                if message["type"] == "http.response.body":
+                    started.set()
+                    await release.wait()
+                await send(message)
+
+            await deliver(response, scope, receive, delayed_body)
+            return
+        started.set()
+        await release.wait()
+        if delivery == "error":
+            raise RuntimeError("Delivery unavailable")
+        await deliver(response, scope, receive, send)
+
+    monkeypatch.setattr(FileResponse, "__call__", delayed_delivery)
+    headers = {"Authorization": "Bearer owner-token"}
+    if delivery == "range":
+        headers["Range"] = "bytes=0-4"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://server") as client:
+        request = asyncio.create_task(client.request("HEAD" if delivery == "head" else "GET", url, headers=headers))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            manager.close_session(session_id)
+            await manager.await_kernel_shutdown(session_id)
+            reused = False
+            try:
+                manager.create_session(
+                    data={},
+                    user_identity="bob@tenant",
+                    user_token="other-token",
+                    token_claims={},
+                    session_id=session_id,
+                )
+            except ValueError:
+                pass
+            else:
+                reused = True
+                artifact.parent.mkdir(parents=True, exist_ok=True)
+                artifact.write_text("replacement's private artifact")
+
+            if delivery in {"cancelled", "body_cancelled"}:
+                request.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await request
+            else:
+                release.set()
+                if delivery == "error":
+                    with pytest.raises(RuntimeError, match="Delivery unavailable"):
+                        await request
+                else:
+                    response = await asyncio.wait_for(request, timeout=5)
+                    assert response.status_code == (206 if delivery == "range" else 200)
+                    assert response.text == (
+                        "" if delivery == "head" else "owner" if delivery == "range" else "owner's artifact"
+                    )
+                    assert response.headers["content-length"] == str(
+                        5 if delivery == "range" else len("owner's artifact")
+                    )
+            assert not reused
+            await manager.aclose_session(session_id)
+            manager.create_session(
+                data={}, user_identity="bob@tenant", user_token="other-token", token_claims={}, session_id=session_id
+            )
+            assert manager.get_session(session_id).user_identity == "bob@tenant"
+        finally:
+            release.set()
+            await asyncio.gather(request, return_exceptions=True)
+
+
+async def test_artifact_delivery_does_not_delegate_a_session_path_beyond_its_lease(live_artifacts):
+    _, app, _, _, url = live_artifacts
+
+    async def pathsend_server(scope, receive, send):
+        scope = {**scope, "extensions": {**scope.get("extensions", {}), "http.response.pathsend": {}}}
+
+        async def send_bytes(message):
+            assert message["type"] != "http.response.pathsend"
+            await send(message)
+
+        await app(scope, receive, send_bytes)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=pathsend_server), base_url="http://server"
+    ) as client:
+        response = await client.get(url, headers={"Authorization": "Bearer owner-token"})
+    assert response.status_code == 200
+    assert response.text == "owner's artifact"
+
+
+async def test_artifact_response_rejects_reuse_before_delivery_admission(live_artifacts):
+    server, app, session_id, artifact, url = live_artifacts
+    manager = server.session_manager
+    endpoint = next(route.endpoint for route in app.routes if route.name == "download_artifact")
+    token = url.split("/")[3]
+    previous = get_current_user_identity()
+    set_current_user_identity("alice@tenant")
+    try:
+        response = await endpoint(Request({"type": "http", "path_params": {"session_id": session_id, "token": token}}))
+    finally:
+        set_current_user_identity(previous)
+    await manager.aclose_session(session_id)
+    manager.create_session(
+        data={}, user_identity="bob@tenant", user_token="other-token", token_claims={}, session_id=session_id
+    )
+    artifact.write_text("replacement's private artifact")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=response), base_url="http://server") as client:
+        delivered = await client.get(url)
+    assert delivered.status_code == 404
+    assert "replacement" not in delivered.text

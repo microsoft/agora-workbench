@@ -653,10 +653,12 @@ class SessionManager:
 
         return session
 
-    def update_session(self, session_id: str, session: Session) -> None:
-        """Update an existing session."""
+    def update_session(self, session_id: str, session: Session, *, expected_generation: Optional[int] = None) -> None:
+        """Update an existing session, optionally requiring its captured lifecycle."""
         with self._session_lifecycle_lock:
-            if self.storage.retrieve(session_id) is None:
+            if expected_generation is not None:
+                self.validate_session_generation(session_id, expected_generation)
+            elif self.storage.retrieve(session_id) is None:
                 raise ValueError(f"Session {session_id} not found")
 
             session.touch()
