@@ -2266,7 +2266,7 @@ async def test_manager_revalidates_cached_file_against_per_call_transfer_options
     cached = tmp_path / "cached.bin"
     cached.write_bytes(b"content")
     manager = DataLakeDataManager(credential=None)
-    manager._cache_index["cached-id"] = cached
+    manager._cache_index[("blob", "cached-id")] = cached
     try:
         with pytest.raises(TransferLimitError):
             await manager.get_cache_path(
@@ -2305,7 +2305,7 @@ async def test_manager_cache_hit_uses_defaults_and_skips_hash_without_checksum(t
     cached = tmp_path / "cached.bin"
     cached.write_bytes(b"content")
     manager = DataLakeDataManager(credential=None, transfer_options=TransferOptions(max_bytes=1))
-    manager._cache_index["cached-id"] = cached
+    manager._cache_index[("blob", "cached-id")] = cached
     hash_file = AsyncMock(side_effect=AssertionError("cache hit must not hash without an expected checksum"))
     monkeypatch.setattr(manager_module, "hash_file", hash_file)
     try:
@@ -2345,7 +2345,7 @@ async def test_manager_cache_hit_rejects_symlinked_cache_entry(tmp_path):
     cached = tmp_path / "cached.bin"
     cached.symlink_to(outside)
     manager = DataLakeDataManager(credential=None)
-    manager._cache_index["cached-id"] = cached
+    manager._cache_index[("blob", "cached-id")] = cached
     try:
         with pytest.raises(UnsafePathError, match="opened safely"):
             await manager.get_cache_path("<blob>cached-id</blob>")

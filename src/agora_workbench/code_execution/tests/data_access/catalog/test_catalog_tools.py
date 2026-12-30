@@ -1,5 +1,6 @@
 """Tests for the catalog MCP tools."""
 
+import base64
 import pytest
 from unittest.mock import AsyncMock, MagicMock
 
@@ -140,7 +141,12 @@ async def test_legacy_discovery_load_path_resolves_through_catalog(
         hit = next(hit for hit in hits if hit["id"] == "roundtrip")
     else:
         hit = await tools[tool_name]("roundtrip")
-    assert hit["load_path"] == (f"<local>{storage_uri}</local>" if local else "<blob>roundtrip</blob>")
+    if local:
+        assert hit["load_path"] == f"<local>{storage_uri}</local>"
+    else:
+        assert hit["load_path"].startswith("<blob>") and hit["load_path"].endswith("</blob>")
+        encoded_id = hit["load_path"].removeprefix("<blob>").removesuffix("</blob>")
+        assert await ctx.artifact_resolver.resolve(encoded_id) == storage_uri
 
     fetched = []
 
@@ -175,6 +181,72 @@ async def test_legacy_discovery_load_path_resolves_through_catalog(
     finally:
         await manager.aclose()
     assert ctx.db.get_artifact("roundtrip") is not None
+
+
+@pytest.mark.parametrize("tool_name", ["search_data", "get_artifact"])
+@pytest.mark.parametrize("change", ["locator", "content-revision"])
+async def test_remote_discovery_versions_cached_load_references(tools, ctx, tool_name, change):
+    first_uri = "az://account/container/first.csv"
+    second_uri = "az://account/container/second.csv" if change == "locator" else first_uri
+    payloads = {first_uri: b"first"}
+
+    def update(uri, revision):
+        ctx.db.upsert_artifact(
+            artifact_id="changing",
+            source_id="changing-source",
+            name="changing.csv",
+            storage_uri=uri,
+            source_type="blob",
+            content_revision=revision,
+            embedding=[1.0, 0.0, 0.0, 0.0],
+        )
+
+    async def discover():
+        if tool_name == "get_artifact":
+            return await tools[tool_name]("changing")
+        return next(hit for hit in await tools[tool_name]("") if hit["id"] == "changing")
+
+    class RemoteFetcher(AssetFetcher):
+        def can_handle(self, qualified_name):
+            return qualified_name in payloads
+
+        async def fetch(self, qualified_name):
+            return payloads[qualified_name]
+
+        async def fetch_to_file(self, qualified_name, dest_path):
+            payload = payloads[qualified_name]
+            dest_path.write_bytes(payload)
+            return len(payload)
+
+    update(first_uri, "first")
+    resolver = ctx.artifact_resolver
+    manager = DataLakeDataManager(artifact_resolver=resolver, extra_fetchers=[RemoteFetcher()], credential=MagicMock())
+    try:
+        first = await discover()
+        first_path = await manager.get_cache_path(first["load_path"])
+        assert first_path.read_bytes() == b"first"
+        assert (await discover())["load_path"] == first["load_path"]
+        update(second_uri, "second")
+        payloads[second_uri] = b"second"
+        second = await discover()
+        assert second["load_path"] != first["load_path"]
+        assert "az://" not in second["load_path"]
+        second_path = await manager.get_cache_path(second["load_path"])
+        assert second_path.read_bytes() == b"second"
+        assert await manager.get_cache_path(first["load_path"]) == first_path
+        assert first_path.read_bytes() == b"first"
+        encoded_id = first["load_path"].removeprefix("<blob>").removesuffix("</blob>")
+        assert await resolver.resolve(encoded_id) == first_uri
+        assert await resolver.resolve("changing") == second_uri
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.parametrize("payload", [b"\xff", b"{", b'["changing",true]', b'["changing",0]'])
+async def test_malformed_versioned_load_references_are_rejected(ctx, payload):
+    encoded = base64.urlsafe_b64encode(payload).decode().rstrip("=")
+    with pytest.raises(ValueError, match=r"^Invalid legacy catalog load reference\.$"):
+        await ctx.artifact_resolver.resolve(f"legacy-catalog-v1:{encoded}")
 
 
 class TestListDomains:

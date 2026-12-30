@@ -177,6 +177,109 @@ class TestDataLakeDataManagerInit:
 
 class TestLocalAssetPolicy:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("artifact_id", ["catalog-v1:shared", "legacy-shared"])
+    @pytest.mark.parametrize("local_first", [False, True])
+    async def test_local_and_blob_cache_namespaces_are_independent(
+        self, tmp_path, monkeypatch, artifact_id, local_first
+    ):
+        monkeypatch.chdir(tmp_path)
+        source = tmp_path / artifact_id
+        source.write_bytes(b"local")
+        locator = "az://account/container/source.bin"
+        resolver = _StubResolver({artifact_id: locator})
+
+        class RemoteFetcher(AssetFetcher):
+            payload = b"remote-first"
+
+            def can_handle(self, qualified_name):
+                return qualified_name == locator
+
+            async def fetch(self, qualified_name):
+                return self.payload
+
+            async def fetch_to_file(self, qualified_name, dest_path):
+                dest_path.write_bytes(self.payload)
+                return len(self.payload)
+
+        fetcher = RemoteFetcher()
+        manager = DataLakeDataManager(
+            artifact_resolver=resolver, allowed_local_roots=[str(tmp_path)], extra_fetchers=[fetcher]
+        )
+        if artifact_id.startswith("catalog-v1:"):
+            manager.bind_catalog_resolver(resolver)
+        references = {"local": f"<local>{artifact_id}</local>", "blob": f"<blob>{artifact_id}</blob>"}
+        cached = {}
+        try:
+            for kind in ["local", "blob"] if local_first else ["blob", "local"]:
+                cached[kind] = await manager.get_cache_path(references[kind])
+                assert cached[kind].read_bytes() == (b"local" if kind == "local" else b"remote-first")
+            source.unlink()
+            fetcher.payload = b"remote-second"
+            prefix = "catalog-v1:" if artifact_id.startswith("catalog-v1:") else "legacy-"
+            manager.invalidate_cache_entries(artifact_id_prefix=prefix)
+            assert await manager.get_cache_path(references["local"]) == cached["local"]
+            refreshed = await manager.get_cache_path(references["blob"])
+            assert refreshed.read_bytes() == b"remote-second"
+            assert cached["blob"].read_bytes() == b"remote-first"
+            assert manager.get_asset_info(artifact_id, artifact_type="local")["cache_location"] == str(cached["local"])
+            assert manager.get_asset_info(artifact_id, artifact_type="blob")["cache_location"] == str(refreshed)
+            assert manager.list_available(artifact_type="local") == [artifact_id]
+            assert manager.list_available(artifact_type="blob") == [artifact_id]
+            manager.invalidate_cache_entries()
+            with pytest.raises(FileNotFoundError):
+                await manager.get_cache_path(references["local"])
+        finally:
+            await manager.aclose()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reference_kind", ["local", "legacy", "catalog"])
+    async def test_cache_miss_rechecks_inherited_owner_before_publication(self, tmp_path, reference_kind):
+        source = tmp_path / "source.bin"
+        source.write_bytes(b"approved")
+        committed = asyncio.Event()
+        release = asyncio.Event()
+        downloaded = None
+
+        class PausingFetcher(LocalFileFetcher):
+            async def fetch_to_file_result(self, qualified_name, dest_path, *, options=None, context=None):
+                nonlocal downloaded
+                result = await super().fetch_to_file_result(qualified_name, dest_path, options=options, context=context)
+                downloaded = dest_path
+                committed.set()
+                await release.wait()
+                return result
+
+        artifact_id = "catalog-v1:source" if reference_kind == "catalog" else "legacy-source"
+        reference = f"<local>{source.as_uri()}</local>" if reference_kind == "local" else f"<blob>{artifact_id}</blob>"
+        resolver = _StubResolver({artifact_id: source.as_uri()})
+        fetcher = PausingFetcher(allowed_roots=[str(tmp_path)])
+        manager = DataLakeDataManager(
+            artifact_resolver=resolver, allowed_local_roots=[str(tmp_path)], extra_fetchers=[fetcher]
+        )
+        if reference_kind == "catalog":
+            manager.bind_catalog_resolver(resolver)
+        owner = DataLakeDataManager(allowed_local_roots=[str(tmp_path)])
+        with owner._local_fetcher._read_policy(allow_reserved=False):
+            child = asyncio.create_task(manager.get_cache_path(reference))
+        try:
+            await asyncio.wait_for(committed.wait(), timeout=5)
+            assert downloaded is not None and downloaded.read_bytes() == b"approved"
+            await owner.aclose()
+            source.unlink()
+            release.set()
+            with pytest.raises(PermissionError, match="closed"):
+                await asyncio.wait_for(child, timeout=5)
+            assert manager._cache_index == {}
+            assert not downloaded.exists()
+        finally:
+            release.set()
+            if not child.done():
+                child.cancel()
+            await asyncio.gather(child, return_exceptions=True)
+            await owner.aclose()
+            await manager.aclose()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "reference",
         [
@@ -201,7 +304,7 @@ class TestLocalAssetPolicy:
                     ):
                         await manager.get_cache_path(f"<blob>{artifact_id}</blob>")
                 else:
-                    manager._cache_index[artifact_id] = cached_path
+                    manager._cache_index[("local", artifact_id)] = cached_path
             with patch.object(manager, "_fetch_asset_to_file", new_callable=AsyncMock) as fetch:
                 with pytest.raises((InvalidRequestError, ValueError)):
                     await manager.get_cache_path(reference)
@@ -219,7 +322,7 @@ class TestLocalAssetPolicy:
         try:
             owned = manager._cache_dir / "owned.csv"
             owned.write_bytes(b"owned")
-            manager._cache_index[str(source)] = owned
+            manager._cache_index[("local", str(source))] = owned
             with pytest.raises(PermissionError, match="outside allowed roots"):
                 await manager.get_cache_path(f"<local>{source}</local>")
             cached = await manager.get_cache_path(f"<local>{owned}</local>")
@@ -984,8 +1087,8 @@ class TestGetCachePath:
                 assert f.read() == mock_data
 
             # Verify cache index updated (keyed by artifact_id)
-            assert "artifact_id_1" in manager._cache_index
-            assert manager._cache_index["artifact_id_1"] == cache_path
+            assert ("blob", "artifact_id_1") in manager._cache_index
+            assert manager._cache_index[("blob", "artifact_id_1")] == cache_path
 
     @pytest.mark.asyncio
     async def test_cache_reuse(self):

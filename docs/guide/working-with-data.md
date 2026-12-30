@@ -145,6 +145,8 @@ fetcher method signatures. Child tasks inherit these root restrictions, even
 when they create another manager. Finish their local reads before closing the
 originating manager: an inherited policy whose owner has closed fails with
 `PermissionError`, rather than dropping its restrictions or reopening its roots.
+In-flight downloads recheck these restrictions after awaited fetches and before
+publishing their cache entries; a rejected new cache file is removed.
 Cache hits check the same inherited root and owner-lifetime restrictions against
 immutable canonical source paths captured during authorized inherited local
 opens, including local sources resolved through blob tags. Cache authorization
@@ -158,6 +160,13 @@ remain responsible for any additional I/O they perform.
 Custom implementations that perform their own I/O
 remain trusted server code responsible for their own confinement; these checks
 are not an arbitrary-Python sandbox.
+
+Local and blob tags have separate cache namespaces, even when their payloads
+match. Prefix-based invalidation affects only blob entries; full invalidation
+clears both namespaces. `get_asset_info(id, artifact_type="local")` and
+`list_available(artifact_type="local")` select a namespace explicitly (use
+`"blob"` for blob entries). Without a selector, metadata lookup prefers a blob
+entry and falls back to local, while listing returns IDs from both namespaces.
 
 Catalog-bound downloads preserve public `fetch_to_file_result()` overrides and
 the manager's supported legacy `fetch_to_file()` fallback. Catalog-only access

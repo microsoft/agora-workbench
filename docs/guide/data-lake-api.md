@@ -833,8 +833,14 @@ provider adapter and policy composition rather than treating tool access or
 SQLite read-only access as authorization.
 
 Legacy discovery preserves `<local>` load paths for local artifacts and returns
-opaque `<blob>id</blob>` load paths for blob-backed artifacts. Configure the
-execution sessions to resolve these IDs against the same `CatalogToolsContext`,
+opaque, revision-qualified `<blob>id</blob>` load paths for blob-backed artifacts.
+Fresh discovery changes the load reference when the catalog record's revision
+changes, including storage-locator or content-revision updates. Existing opaque
+references resolve their retained catalog revision and keep any already cached
+bytes; revision pinning does not freeze an external object overwritten in place.
+The resolver also accepts older unversioned artifact IDs for current-record
+lookup. Configure execution sessions to resolve these IDs against the same
+`CatalogToolsContext`,
 rather than the default Azure Search resolver:
 
 ```python

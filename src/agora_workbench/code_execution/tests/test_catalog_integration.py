@@ -1571,13 +1571,13 @@ async def test_blob_reference_resolves_and_streams_through_session_manager(tmp_p
         encoded_reference = _encode_reference(reference)
         initial_path = await session.data_manager.get_cache_path(f"<blob>{encoded_reference}</blob>")
         assert initial_path.read_text() == "blob-payload"
-        assert encoded_reference in session.data_manager._cache_index
+        assert ("blob", encoded_reference) in session.data_manager._cache_index
         set_current_request_token("refreshed-token")
         try:
             server._refresh_session_token(session)
         finally:
             set_current_request_token(None)
-        assert encoded_reference not in session.data_manager._cache_index
+        assert ("blob", encoded_reference) not in session.data_manager._cache_index
         refreshed_access_token = await session.data_manager._credential.get_token("scope")
         assert refreshed_access_token.token == "refreshed-token"
         path = await session.data_manager.get_cache_path(f"<blob>{encoded_reference}</blob>")
@@ -1663,7 +1663,7 @@ async def test_catalog_cache_refresh_keeps_previously_returned_path_until_sessio
 
     manager.invalidate_cache_entries(artifact_id_prefix="catalog-v1:")
 
-    assert "catalog-v1:opaque" not in manager._cache_index
+    assert ("blob", "catalog-v1:opaque") not in manager._cache_index
     assert cached_path.read_text() == "payload"
     await manager.aclose()
     assert not cached_path.exists()
@@ -1748,7 +1748,7 @@ async def test_catalog_cache_reauthorization_retries_after_concurrent_refresh():
     assert refreshed_path.read_text() == "fetch-2"
     assert resolve_calls == 3
     assert fetch_calls == 2
-    assert manager._cache_index["catalog-v1:opaque"] == refreshed_path
+    assert manager._cache_index[("blob", "catalog-v1:opaque")] == refreshed_path
     await manager.aclose()
 
 
@@ -1789,11 +1789,11 @@ async def test_stale_cache_validation_does_not_remove_newer_cache_entry():
     manager.invalidate_cache_entries(artifact_id_prefix="catalog-v1:")
     newer_path = manager._cache_dir / "newer.csv"
     newer_path.write_text("newer")
-    manager._cache_index["catalog-v1:opaque"] = newer_path
+    manager._cache_index[("blob", "catalog-v1:opaque")] = newer_path
     reauthorization_gate.set()
 
     assert await stale == newer_path
-    assert manager._cache_index["catalog-v1:opaque"] == newer_path
+    assert manager._cache_index[("blob", "catalog-v1:opaque")] == newer_path
     await manager.aclose()
 
 
@@ -1866,11 +1866,11 @@ async def test_invalidated_file_validation_does_not_remove_newer_cache_entry(mon
     manager.invalidate_cache_entries(artifact_id_prefix="catalog-v1:")
     newer_path = manager._cache_dir / "newer.csv"
     newer_path.write_text("newer")
-    manager._cache_index["catalog-v1:opaque"] = newer_path
+    manager._cache_index[("blob", "catalog-v1:opaque")] = newer_path
     validation_gate.set()
 
     assert await stale == newer_path
-    assert manager._cache_index["catalog-v1:opaque"] == newer_path
+    assert manager._cache_index[("blob", "catalog-v1:opaque")] == newer_path
     await manager.aclose()
 
 
@@ -1946,7 +1946,7 @@ async def test_catalog_cache_hits_are_reauthorized_and_evicted_on_denial(denial)
     with pytest.raises(type(denial)):
         await manager.get_cache_path(reference)
 
-    assert "catalog-v1:opaque" not in manager._cache_index
+    assert ("blob", "catalog-v1:opaque") not in manager._cache_index
     assert not cached_path.exists()
     await manager.aclose()
 
@@ -1981,7 +1981,7 @@ async def test_catalog_cache_transient_reauthorization_failure_preserves_cached_
     with pytest.raises(BackendUnavailableError):
         await manager.get_cache_path(reference)
 
-    assert manager._cache_index["catalog-v1:opaque"] == cached_path
+    assert manager._cache_index[("blob", "catalog-v1:opaque")] == cached_path
     assert cached_path.read_text() == "blob-payload"
     await manager.aclose()
 
@@ -2809,12 +2809,12 @@ async def test_custom_data_lake_manager_composes_catalog_resolver_and_preserves_
         assert cached.read_text() == "source-payload"
         session.data_manager._cache_index.update(
             {
-                "catalog-v1:stale": tmp_path / "stale.txt",
-                "legacy": tmp_path / "legacy.txt",
+                ("blob", "catalog-v1:stale"): tmp_path / "stale.txt",
+                ("blob", "legacy"): tmp_path / "legacy.txt",
             }
         )
         binding.refresh_context(SessionContext(session_id, "user", "new-token"))
-        assert session.data_manager._cache_index == {"legacy": tmp_path / "legacy.txt"}
+        assert session.data_manager._cache_index == {("blob", "legacy"): tmp_path / "legacy.txt"}
     finally:
         await session_manager.aclose_all_sessions()
         await integration.shutdown()

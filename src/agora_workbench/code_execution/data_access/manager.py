@@ -17,7 +17,7 @@ import stat
 import tempfile
 import time
 from collections.abc import Callable, Coroutine, Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, BinaryIO, TYPE_CHECKING
@@ -280,8 +280,7 @@ class DataLakeDataManager:
             _validate_artifact_resolver(artifact_resolver)
 
         self._cache_dir = Path(tempfile.mkdtemp(prefix="data_lake_cache_"))
-        self._cache_index = {}  # Maps artifact_id -> cache file path
-        self._local_cache_ids: set[str] = set()
+        self._cache_index: dict[tuple[str, str], Path] = {}
         self._local_cache_sources: dict[Path, frozenset[Path]] = {}
         self._cache_generation = 0
         self._full_cache_generation = 0
@@ -439,6 +438,7 @@ class DataLakeDataManager:
             raise ValueError(f"Unsupported artifact type: {artifact_type}. {self._asset_tag_guidance()}")
         if artifact_type == "local":
             LocalFileFetcher._parse_local_path(artifact_id)
+        cache_key = (artifact_type, artifact_id)
         cache_generation = self._cache_generation
         full_cache_generation = self._full_cache_generation
         generation_scoped = artifact_type == "blob" and artifact_id.startswith("catalog-v1:")
@@ -451,11 +451,11 @@ class DataLakeDataManager:
         display_id = sanitize_uri_for_display(artifact_id) if "://" in artifact_id else artifact_id
         LOGGER.info("Resolving %s artifact: %s", artifact_type, display_id)
 
-        # Check if already cached (use artifact_id as cache key). A concurrent
+        # Check the tag-specific cache namespace. A concurrent
         # authorization refresh invalidates catalog entries; retry once against
         # the new generation, then fall through to a fresh resolution.
         for _ in range(2):
-            cache_path = self._cache_index.get(artifact_id)
+            cache_path = self._cache_index.get(cache_key)
             if cache_path is None or not cache_path.exists():
                 break
             validated_cache_path = cache_path
@@ -481,9 +481,8 @@ class DataLakeDataManager:
                         continue
                     if not isinstance(exc, (ArtifactNotFoundError, PermissionDeniedError, PermissionError)):
                         raise
-                    if self._cache_index.get(artifact_id) == validated_cache_path:
-                        self._cache_index.pop(artifact_id, None)
-                        self._local_cache_ids.discard(artifact_id)
+                    if self._cache_index.get(cache_key) == validated_cache_path:
+                        self._cache_index.pop(cache_key, None)
                     try:
                         validated_cache_path.unlink(missing_ok=True)
                     except OSError:
@@ -547,7 +546,7 @@ class DataLakeDataManager:
                         LocalFileFetcher._record_read_provenance(local_source)
                     LOGGER.debug(f"Asset already cached: {cache_path}")
                     return cache_path
-            self._remove_validated_cache_entry(artifact_id, validated_cache_path)
+            self._remove_validated_cache_entry(cache_key, validated_cache_path)
             cache_generation = self._cache_generation
             full_cache_generation = self._full_cache_generation
 
@@ -604,16 +603,26 @@ class DataLakeDataManager:
                 full_cache_generation = self._full_cache_generation
                 continue
 
-            # Update index (use artifact_id as key)
+            try:
+                for local_source in local_sources:
+                    if LocalFileFetcher.is_local_reference(resource_url) and not (
+                        trusted_catalog_reference and self._catalog_resolved_local_paths
+                    ):
+                        self._local_fetcher._validate_resolved_path(
+                            local_source, allow_reserved=trusted_catalog_reference
+                        )
+                    LocalFileFetcher._validate_read_policy_provenance(local_source)
+            except BaseException:
+                with suppress(OSError):
+                    cache_path.unlink(missing_ok=True)
+                raise
+
+            # Publish immutable provenance and bytes in the matching tag namespace.
             if local_sources:
                 self._local_cache_sources[cache_path] = frozenset(local_sources)
             else:
                 self._local_cache_sources.pop(cache_path, None)
-            self._cache_index[artifact_id] = cache_path
-            if artifact_type == "local":
-                self._local_cache_ids.add(artifact_id)
-            else:
-                self._local_cache_ids.discard(artifact_id)
+            self._cache_index[cache_key] = cache_path
 
             LOGGER.debug(f"Cached asset to disk ({bytes_written} bytes)")
             return cache_path
@@ -622,13 +631,12 @@ class DataLakeDataManager:
 
     def _remove_validated_cache_entry(
         self,
-        artifact_id: str,
+        cache_key: tuple[str, str],
         path: Path,
     ) -> None:
         """Forget an invalidated cache entry without deleting a path in use."""
-        if self._cache_index.get(artifact_id) == path:
-            self._cache_index.pop(artifact_id, None)
-            self._local_cache_ids.discard(artifact_id)
+        if self._cache_index.get(cache_key) == path:
+            self._cache_index.pop(cache_key, None)
 
     async def _fetch_asset_to_file(
         self,
@@ -837,37 +845,43 @@ class DataLakeDataManager:
 
         return self._cache_dir / f"{name_hash}{ext}"
 
-    def get_asset_info(self, qualified_name: str) -> dict:
+    def get_asset_info(self, qualified_name: str, *, artifact_type: str | None = None) -> dict:
         """
         Get information about a cached asset.
 
         Args:
             qualified_name: Asset identifier
+            artifact_type: Optional local/blob namespace. When omitted, prefer
+                a blob entry and fall back to an unambiguous local entry.
 
         Returns:
             Dict with asset metadata
         """
+        namespace = artifact_type or ("blob" if ("blob", qualified_name) in self._cache_index else "local")
+        cache_path = self._cache_index.get((namespace, qualified_name))
         info = {
             "qualified_name": safe_artifact_reference(qualified_name),
-            "cached": qualified_name in self._cache_index,
+            "cached": cache_path is not None,
         }
 
-        if qualified_name in self._cache_index:
-            cache_path = self._cache_index[qualified_name]
+        if cache_path is not None:
             if cache_path.exists():
                 info["size_bytes"] = cache_path.stat().st_size
                 info["cache_location"] = str(cache_path)
 
         return info
 
-    def list_available(self) -> list[str]:
+    def list_available(self, *, artifact_type: str | None = None) -> list[str]:
         """
         List assets available in this session's cache.
+
+        Args:
+            artifact_type: Optional local/blob namespace filter.
 
         Returns:
             List of qualified names currently cached
         """
-        return list(self._cache_index.keys())
+        return [artifact_id for namespace, artifact_id in self._cache_index if artifact_type in (None, namespace)]
 
     def invalidate_cache_entries(self, *, artifact_id_prefix: str | None = None) -> None:
         """Forget cached artifacts matching a resolver namespace.
@@ -884,14 +898,12 @@ class DataLakeDataManager:
         if artifact_id_prefix is None:
             self._full_cache_generation += 1
         keys = [
-            artifact_id
-            for artifact_id in self._cache_index
-            if artifact_id_prefix is None
-            or (artifact_id.startswith(artifact_id_prefix) and artifact_id not in self._local_cache_ids)
+            cache_key
+            for cache_key in self._cache_index
+            if artifact_id_prefix is None or (cache_key[0] == "blob" and cache_key[1].startswith(artifact_id_prefix))
         ]
-        for artifact_id in keys:
-            self._cache_index.pop(artifact_id, None)
-            self._local_cache_ids.discard(artifact_id)
+        for cache_key in keys:
+            self._cache_index.pop(cache_key, None)
 
     def cleanup(self) -> asyncio.Task[None] | None:
         """
@@ -909,7 +921,6 @@ class DataLakeDataManager:
         leaks the on-disk cache directory.
         """
         self._cache_index.clear()
-        self._local_cache_ids.clear()
         self._local_cache_sources.clear()
 
         try:
@@ -930,7 +941,6 @@ class DataLakeDataManager:
     async def aclose(self) -> None:
         """Async cleanup — preferred over sync cleanup() when inside an event loop."""
         self._cache_index.clear()
-        self._local_cache_ids.clear()
         self._local_cache_sources.clear()
         try:
             await self._aclose_async_resources()

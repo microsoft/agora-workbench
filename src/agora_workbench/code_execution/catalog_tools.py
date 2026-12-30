@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import logging
 from dataclasses import dataclass
 from typing import Any, Optional, TYPE_CHECKING
@@ -19,12 +21,15 @@ from .data_access.catalog.embeddings import EmbeddingProvider
 from .data_access.fetchers import LocalFileFetcher
 
 LOGGER = logging.getLogger(__name__)
+_LEGACY_REFERENCE_PREFIX = "legacy-catalog-v1:"
 
 
-def _legacy_load_path(artifact_id: str, storage_uri: str) -> str:
+def _legacy_load_path(artifact_id: str, storage_uri: str, revision: int) -> str:
     if LocalFileFetcher.is_local_reference(storage_uri):
         return f"<local>{storage_uri}</local>"
-    return f"<blob>{artifact_id}</blob>"
+    payload = json.dumps([artifact_id, revision], separators=(",", ":")).encode()
+    encoded = base64.urlsafe_b64encode(payload).decode().rstrip("=")
+    return f"<blob>{_LEGACY_REFERENCE_PREFIX}{encoded}</blob>"
 
 
 class _LegacyCatalogArtifactResolver:
@@ -36,7 +41,26 @@ class _LegacyCatalogArtifactResolver:
         self._db = db
 
     async def resolve(self, artifact_id: str) -> str:
-        record = self._db.get_artifact(artifact_id)
+        revision = None
+        if artifact_id.startswith(_LEGACY_REFERENCE_PREFIX):
+            encoded = artifact_id.removeprefix(_LEGACY_REFERENCE_PREFIX)
+            try:
+                payload = json.loads(
+                    base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True)
+                )
+                if (
+                    not isinstance(payload, list)
+                    or len(payload) != 2
+                    or not isinstance(payload[0], str)
+                    or not payload[0]
+                    or type(payload[1]) is not int
+                    or payload[1] < 1
+                ):
+                    raise ValueError
+                artifact_id, revision = payload
+            except (TypeError, ValueError):
+                raise ValueError("Invalid legacy catalog load reference.") from None
+        record = self._db.get_artifact(artifact_id, revision=revision)
         if record is None or not record.storage_uri:
             raise ValueError("Artifact not found in the legacy catalog.")
         return record.storage_uri
@@ -133,7 +157,7 @@ def register_catalog_tools(
         hits = [r.to_dict() for r in results]
         for hit in hits:
             if hit.get("storage_uri"):
-                hit["load_path"] = _legacy_load_path(hit["id"], hit["storage_uri"])
+                hit["load_path"] = _legacy_load_path(hit["id"], hit["storage_uri"], hit["current_revision"])
         if activity_publisher is not None:
             # Tag the event with the calling MCP session so the UI groups the
             # search under the same lane as that conversation's other events.
@@ -175,7 +199,7 @@ def register_catalog_tools(
             }
         data = record.to_dict()
         if data.get("storage_uri"):
-            data["load_path"] = _legacy_load_path(data["id"], data["storage_uri"])
+            data["load_path"] = _legacy_load_path(data["id"], data["storage_uri"], data["current_revision"])
         return data
 
     async def list_domains() -> list[str]:
