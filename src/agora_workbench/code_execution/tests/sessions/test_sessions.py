@@ -311,6 +311,56 @@ class TestInMemoryStorage:
 class TestSessionManager:
     """Tests for SessionManager."""
 
+    @pytest.mark.parametrize("explicit_generation", [False, True])
+    async def test_generation_bound_update_cannot_overwrite_a_replacement(self, session_storage, explicit_generation):
+        manager = SessionManager()
+        session_id = manager.create_session({}, user_identity="owner@tenant", user_token="old-token", token_claims={})
+        original = manager.get_session(session_id)
+        generation_argument = {"expected_generation": original.lifecycle_generation} if explicit_generation else {}
+        try:
+            manager.update_session(session_id, original, **generation_argument)
+            await manager.aclose_session(session_id)
+            manager.create_session(
+                {}, user_identity="replacement@tenant", user_token="new-token", token_claims={}, session_id=session_id
+            )
+            with pytest.raises(ValueError):
+                manager.update_session(session_id, original, **generation_argument)
+            replacement = manager.get_session(session_id)
+            assert replacement.user_identity == "replacement@tenant"
+            assert replacement.user_token == "new-token"
+        finally:
+            await manager.aclose_all_sessions()
+
+    async def test_registered_extension_cleanup_survives_stored_snapshots_and_session_reuse(self, session_storage):
+        manager = SessionManager(SessionConfig(data_manager_factory=lambda context: _as_manager(_FakeDataManager())))
+        session_id = manager.create_session({}, user_identity="owner@tenant", user_token="token", token_claims={})
+        original = manager.get_session(session_id)
+        first_resource, next_resource = _FakeDataManager(), _FakeDataManager()
+        try:
+            manager.get_or_create_session_extension(
+                session_id, "resource", lambda: first_resource, expected_generation=original.lifecycle_generation
+            )
+            manager.storage.store(session_id, original)
+            await manager.aclose_session(session_id)
+            assert first_resource.cleanup_calls == 1
+
+            manager.create_session(
+                {}, user_identity="replacement@tenant", user_token="new-token", token_claims={}, session_id=session_id
+            )
+            replacement = manager.get_session(session_id)
+            assert "resource" not in replacement.extensions
+            with pytest.raises(ValueError):
+                manager.get_or_create_session_extension(
+                    session_id, "resource", lambda: first_resource, expected_generation=original.lifecycle_generation
+                )
+            manager.get_or_create_session_extension(
+                session_id, "resource", lambda: next_resource, expected_generation=replacement.lifecycle_generation
+            )
+            await manager.aclose_session(session_id)
+            assert first_resource.cleanup_calls == next_resource.cleanup_calls == 1
+        finally:
+            await manager.aclose_all_sessions()
+
     def test_create_session(self):
         """Test session creation."""
         manager = SessionManager()
@@ -1009,7 +1059,7 @@ class TestKernelExecutionCompletion:
                 }
             )
 
-        def execute(self, _code):
+        def execute(self, _code, **_kwargs):
             return "msg-1"
 
         def stop_channels(self):
@@ -1509,7 +1559,7 @@ class TestBackgroundArtifactPipeline:
         captured = {}
 
         class _StubKC:
-            def execute(self, code):
+            def execute(self, code, **_kwargs):
                 captured["code"] = code
                 return "msg-id-stub"
 

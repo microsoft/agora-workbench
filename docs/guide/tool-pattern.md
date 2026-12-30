@@ -120,6 +120,47 @@ def parse_molecule(smiles: str) -> dict:
 !!! info "Kernel Python version"
     The execution kernel can run any Python ≥ 3.6. The server's injected infrastructure is compatible with Python 3.6+, so tool packages may target older runtimes (e.g., legacy ML stacks with Python 3.6–3.9). The server process itself requires Python ≥ 3.11.
 
+    Code validation uses the configured kernel interpreter's grammar, including a
+    compile-only check, before applying the server's policy screening. Top-level
+    `await` is accepted when the interpreter supports it; IPython magics and shell
+    escapes are not supported. Validation does not execute submitted code.
+    Large integer constants are transferred losslessly without relaxing Python's
+    decimal-conversion limits.
+    Legacy literal nodes are normalized before policy screening, including on
+    newer hosts that no longer provide their compatibility aliases.
+    Public asset extraction reuses the bounded target-interpreter AST rather
+    than parsing submitted code on the host. Generated asset bindings are placed
+    after the module docstring and any future imports. Parallel-input bindings
+    follow the same prologue, using each child's target-interpreter AST; the
+    complete assembled code still passes policy screening before execution.
+    On Python 3.6/3.7, source ranges needed for replacements, including literals
+    inside f-string expressions, are recovered inside the same limited worker.
+    Unknown AST node kinds reuse a fallback class within each decode rather than
+    allocating one class per node.
+    Follow-up executions use the current kernel's active `__future__` flags;
+    these are read with a bounded, silent request without executing submitted
+    code, and do not carry over to another session or a restarted kernel. Only
+    target-supported future flags are forwarded to the bounded parser, not
+    unrelated IPython compiler options.
+    Compiler-state reads tolerate shadowed user names such as `__import__`,
+    using a transient import binding without replacing user variables or
+    recording the probe in cell history.
+    Async execution runs validation in a worker thread so interpreter checks do
+    not block the server's event loop. This is static policy screening, not an
+    operating-system sandbox.
+    Inputs that exceed interpreter or screening recursion limits are rejected
+    with a request to simplify the code, rather than treated as interpreter
+    infrastructure failures.
+    String-construction screening shares concatenation fragments instead of
+    retaining a complete string for every cached prefix.
+    Syntax checking always runs in a separate helper process, including when
+    the server and kernel use the same interpreter. Each helper has a 128 MiB
+    virtual-memory limit and a 10-second deadline. Exceeding the memory budget
+    rejects the input with a request to simplify it; compilation and policy
+    screening are never skipped. The helper requires POSIX `resource.RLIMIT_AS`
+    support and fails closed if the limit cannot be applied. These limits apply
+    to validation, not to the execution kernel.
+
 ### Reaching a sidecar from a tool
 
 Tool code runs in a **fresh kernel process per session**, so loading an

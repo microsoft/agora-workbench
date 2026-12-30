@@ -6,6 +6,7 @@ import asyncio
 import os
 import subprocess
 from contextlib import asynccontextmanager
+from copy import copy
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import AsyncGenerator
@@ -30,6 +31,32 @@ from agora_workbench.code_execution import ToolDefinition, ToolParameter, ToolRe
 
 # Test authentication token for all tests
 TEST_USER_TOKEN = "test-user-token-for-testing"
+
+
+@pytest.fixture(params=["reference", "copying"])
+def session_storage(request, monkeypatch):
+    if request.param == "reference":
+        return
+
+    from agora_workbench.code_execution.sessions.storage import InMemoryStorage
+
+    def snapshot(session):
+        result = copy(session)
+        result.extensions = session.extensions.copy()
+        return result
+
+    class CopyingStorage(InMemoryStorage):
+        def store(self, session_id, session):
+            super().store(session_id, snapshot(session))
+
+        def retrieve(self, session_id):
+            session = super().retrieve(session_id)
+            return snapshot(session) if session is not None else None
+
+        def list_all(self):
+            return {key: snapshot(session) for key, session in super().list_all().items()}
+
+    monkeypatch.setattr("agora_workbench.code_execution.sessions.manager.InMemoryStorage", CopyingStorage)
 
 
 @pytest.fixture
@@ -262,12 +289,12 @@ async def test_server(
         )
     )
 
-    from ..auth import create_noop_auth_config
+    from ..auth import create_entra_auth_config
 
     server = CodeExecutionServer(
         server_config=config,
         session_manager=session_manager,
-        auth_config=create_noop_auth_config(),
+        auth_config=create_entra_auth_config(),
         working_dir=session_work_dir,
     )
 

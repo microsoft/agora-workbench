@@ -53,6 +53,12 @@ the distribution contents, installs the wheel in a clean environment, and publis
 It does not use a long-lived API token. Pull requests that affect packaging run the same build, content validation,
 and installation checks through the `package.yml` workflow.
 
+Release builds and TestPyPI candidate builds and installation checks deliberately
+run without shared uv dependency caches. These jobs disable both setup-uv cache
+restore/save and uv cache reads/writes, so packaging does not depend on caches
+created by other workflow runs. This also avoids reusing older cached state;
+candidate ref selection and the existing publication approvals are unchanged.
+
 ### Trusted Publisher configuration
 
 Configure pending publishers on both [TestPyPI](https://test.pypi.org/manage/account/publishing/) and

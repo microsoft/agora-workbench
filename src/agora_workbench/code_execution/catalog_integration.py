@@ -892,6 +892,7 @@ class CatalogSessionBinding:
     _retirement_started_resources: dict[int, object] = field(default_factory=dict)
     _retired_resources: _ClosedResourceTracker = field(default_factory=_ClosedResourceTracker)
     _cleanup_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    _credential_token: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         self._snapshots_drained.set()
@@ -919,6 +920,11 @@ class CatalogSessionBinding:
             for resource in self._deferred_resources:
                 self._schedule_resource_cleanup(resource)
             self._deferred_resources.clear()
+
+    def refresh_context_if_changed(self, context: SessionContext) -> None:
+        """Keep selected session credentials aligned without replacing unchanged resources."""
+        if self._closed or self._credential_token != context.user_token or self.context != _request_context(context):
+            self.refresh_context(context)
 
     def refresh_context(self, context: SessionContext) -> None:
         """Refresh authorization inputs when a transport session receives a new token."""
@@ -1015,6 +1021,7 @@ class CatalogSessionBinding:
         self.resolver._catalog = catalog
         self.owned_authorizer = authorizer
         self.context = request_context
+        self._credential_token = context.user_token
         self.resolver._context = request_context
         previous_extensions = self.capability_extensions
         self.capability_extensions = extensions
@@ -1660,6 +1667,7 @@ class CatalogIntegration:
                 provider=self.provider,
                 policy_mode=self._policy_mode,
                 per_artifact_enforcer=self._per_artifact_enforcer,
+                _credential_token=context.user_token,
             )
             resolver._snapshot = binding.snapshot
             return binding
@@ -1794,7 +1802,7 @@ def register_catalog_discovery_tools(server: Any, integration: CatalogIntegratio
     if registration_state is not None:
         raise RuntimeError(
             f"Catalog tools are already registered in {registration_state!r} mode. "
-            "Do not combine CatalogIntegration discovery tools with legacy register_catalog_tools(). "
+            "CatalogIntegration discovery tools require their own MCP surface. "
             "The integration intentionally omits query_catalog; mount register_catalog_admin_tools() "
             "on a separately authorized administrative MCP surface when raw SQL compatibility is required."
         )

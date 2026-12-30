@@ -11,6 +11,7 @@ import os
 from abc import ABC, abstractmethod
 from ipaddress import ip_address
 from typing import TYPE_CHECKING, Any, Optional
+from urllib.parse import urlsplit
 
 import uvicorn
 from fastapi import HTTPException
@@ -24,6 +25,97 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 ALLOW_UNAUTHENTICATED_REMOTE_ENV_VAR = "AGORA_ALLOW_UNAUTHENTICATED_REMOTE"
+
+
+def _configured_allowed_hosts() -> set[str]:
+    hosts = {host.strip().lower().strip("[]") for host in os.getenv("AGORA_ALLOWED_HOSTS", "").split(",")}
+    allowed_hosts = set()
+    for host in hosts:
+        if not host or any(character in host for character in "*?[]"):
+            continue
+        if ":" in host:
+            try:
+                ip_address(host)
+            except ValueError:
+                continue
+        allowed_hosts.add(host)
+    return allowed_hosts
+
+
+def _is_trusted_host(request: Request, bind_host: str) -> bool:
+    hosts = request.headers.getlist("host")
+    if len(hosts) != 1 or any(character.isspace() for character in hosts[0]):
+        return False
+    try:
+        parsed = urlsplit(f"//{hosts[0]}")
+        if (
+            not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path
+            or parsed.query
+            or parsed.fragment
+            or parsed.port == 0
+        ):
+            return False
+        authority_host = hosts[0].rsplit(":", 1)[0] if parsed.port is not None else hosts[0]
+        expected_host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+        if authority_host.lower() != expected_host:
+            return False
+    except ValueError:
+        return False
+
+    trusted_hosts = _configured_allowed_hosts()
+    normalized_bind_host = bind_host.strip().lower().strip("[]")
+    # A wildcard listen address is not a trusted client-facing hostname.
+    if normalized_bind_host not in {"", "0.0.0.0", "::"}:
+        trusted_hosts.add(normalized_bind_host)
+    return _is_loopback_bind_host(parsed.hostname) or parsed.hostname in trusted_hosts
+
+
+def _is_same_origin(request: Request, source: str, *, is_referer: bool = False) -> bool:
+    try:
+        parsed = urlsplit(source)
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or (not is_referer and (parsed.path or parsed.query or parsed.fragment))
+        ):
+            return False
+        default_ports = {"http": 80, "https": 443}
+        source_port = parsed.port if parsed.port is not None else default_ports[parsed.scheme]
+        target_port = request.url.port if request.url.port is not None else default_ports[request.url.scheme]
+        return (parsed.scheme, parsed.hostname, source_port) == (
+            request.url.scheme,
+            request.url.hostname,
+            target_port,
+        )
+    except (ValueError, KeyError):
+        return False
+
+
+def _is_allowed_referer(source: str, allowed_origins: frozenset[str]) -> bool:
+    if (
+        not source.isascii()
+        or any(ord(character) <= 32 or ord(character) == 127 for character in source)
+        or "\\" in source
+    ):
+        return False
+    try:
+        parsed = urlsplit(source)
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.port == 0
+        ):
+            return False
+        return f"{parsed.scheme}://{parsed.netloc}" in allowed_origins
+    except ValueError:
+        return False
 
 
 def _is_loopback_bind_host(host: str) -> bool:
@@ -212,8 +304,17 @@ class BaseMCPServer(ABC):
         if _is_loopback_bind_host(_fastmcp.settings.host) and not _is_loopback_bind_host(host):
             _fastmcp.settings.host = host
 
-        # Build the Streamable HTTP app
-        app = self.mcp.http_app(transport="streamable-http")
+        # Older FastMCP releases have no separate HTTP host allowlist.
+        http_app_options: dict[str, Any] = {}
+        allowed_hosts = _configured_allowed_hosts()
+        if self._allows_unauthenticated_access() and allowed_hosts and hasattr(_fastmcp.settings, "http_allowed_hosts"):
+            normalized_bind_host = host.strip().lower().strip("[]")
+            if normalized_bind_host not in {"", "0.0.0.0", "::"}:
+                allowed_hosts.add(normalized_bind_host)
+            http_app_options["allowed_hosts"] = [*(_fastmcp.settings.http_allowed_hosts or []), *sorted(allowed_hosts)]
+
+        # Build the Streamable HTTP app without changing FastMCP's protection mode.
+        app = self.mcp.http_app(transport="streamable-http", **http_app_options)
 
         # Add middleware (outermost-last ordering per Starlette convention)
         for middleware_cls, middleware_kwargs in self._create_middleware():
@@ -337,16 +438,21 @@ class BaseMCPServer(ABC):
         """
         return ["/health", "/healthz", "/.well-known/", "/catalog"]
 
+    def _auth_read_only_paths(self) -> list[str]:
+        """Owner-checked read paths that may accept an explicitly allowed browser origin."""
+        return []
+
     def _create_middleware(self) -> list[tuple[type, dict]]:
         """Create Starlette middleware list as (middleware_class, kwargs) tuples.
 
         The base implementation provides:
         - MCP session ID extraction middleware
-        - Auth middleware (Bearer token validation with WWW-Authenticate)
+        - Auth middleware (browser-origin checks and Bearer token validation)
 
         Subclasses can override to add additional middleware or change behavior.
         """
         from agora_workbench.code_execution.sessions.context import (
+            AUTHENTICATED_USER_SCOPE_KEY,
             set_current_request_token,
             set_current_token_claims,
             set_current_user_identity,
@@ -375,13 +481,14 @@ class BaseMCPServer(ABC):
                 await self.app(scope, receive, send)
 
         class AuthMiddleware:
-            """Bearer token auth middleware with RFC 9728 WWW-Authenticate."""
+            """Browser-origin protection and auth with RFC 9728 WWW-Authenticate."""
 
             def __init__(self, app, server_instance, www_authenticate, require_authorization_header):
                 self.app = app
                 self.server_instance = server_instance
                 self.www_authenticate = www_authenticate.encode("utf-8") if www_authenticate else b""
                 self.require_authorization_header = require_authorization_header
+                self.allowed_origins = server_instance.auth_config.get_allowed_origins()
 
             async def __call__(self, scope, receive, send):
                 if scope["type"] != "http":
@@ -403,6 +510,73 @@ class BaseMCPServer(ABC):
                 if not requires_auth:
                     await self.app(scope, receive, send)
                     return
+
+                request = Request(scope)
+                unauthenticated_access = self.server_instance._allows_unauthenticated_access()
+                if unauthenticated_access and not _is_trusted_host(request, self.server_instance._bind_host):
+                    await JSONResponse(
+                        {"error": "Untrusted Host header with unauthenticated access."},
+                        status_code=421,
+                    )(scope, receive, send)
+                    return
+
+                origins = [value for name, value in scope.get("headers", []) if name.lower() == b"origin"]
+                if origins and (len(origins) != 1 or origins[0].decode("latin-1") not in self.allowed_origins):
+                    await send(
+                        {"type": "http.response.start", "status": 403, "headers": [(b"content-type", b"text/plain")]}
+                    )
+                    await send({"type": "http.response.body", "body": b"Browser origin is not allowed."})
+                    return
+
+                # No-op identities cannot distinguish a trusted client from a
+                # browser submitting a request on behalf of an unrelated site.
+                if unauthenticated_access:
+                    browser_headers = request.headers
+                    fetch_sites = browser_headers.getlist("sec-fetch-site")
+                    browser_origins = browser_headers.getlist("origin")
+                    referers = browser_headers.getlist("referer")
+                    trusted_read = (
+                        bool(self.allowed_origins)
+                        and request.method in {"GET", "HEAD"}
+                        and any(
+                            path == prefix or path.startswith(prefix)
+                            for prefix in self.server_instance._auth_read_only_paths()
+                        )
+                        and len(browser_origins) <= 1
+                        and len(referers) <= 1
+                        and len(fetch_sites) <= 1
+                        and bool(browser_origins or referers)
+                        and all(origin in self.allowed_origins for origin in browser_origins)
+                        and all(_is_allowed_referer(referer, self.allowed_origins) for referer in referers)
+                        and (
+                            not browser_origins
+                            or not referers
+                            or _is_allowed_referer(referers[0], frozenset(browser_origins))
+                        )
+                        and all(site in {"same-origin", "same-site", "cross-site", "none"} for site in fetch_sites)
+                    )
+                    if not trusted_read and (
+                        any(site not in {"same-origin", "none"} for site in fetch_sites)
+                        or any(not _is_same_origin(request, origin) for origin in browser_origins)
+                        or any(not _is_same_origin(request, referer, is_referer=True) for referer in referers)
+                    ):
+                        await JSONResponse(
+                            {"error": "Cross-origin requests are not allowed with unauthenticated access."},
+                            status_code=403,
+                        )(scope, receive, send)
+                        return
+
+                    if scope.get("method", "POST") == "POST":
+                        content_types = browser_headers.getlist("content-type")
+                        if (
+                            len(content_types) != 1
+                            or content_types[0].split(";", 1)[0].strip().lower() != "application/json"
+                        ):
+                            await JSONResponse(
+                                {"error": "Unauthenticated requests require Content-Type: application/json."},
+                                status_code=415,
+                            )(scope, receive, send)
+                            return
 
                 headers = dict(scope.get("headers", []))
                 auth_header = headers.get(b"authorization", b"").decode("utf-8")
@@ -450,6 +624,9 @@ class BaseMCPServer(ABC):
                     set_current_request_token(token or "noop-dev-token")
                     set_current_token_claims(token_data)
                     set_current_user_identity(user_identity)
+                    # MCP request metadata carries this scope into transport tasks
+                    # that do not inherit the HTTP handler's ContextVars.
+                    scope[AUTHENTICATED_USER_SCOPE_KEY] = user_identity
 
                 except HTTPException as e:
                     resp_headers: list[tuple[bytes, bytes]] = [(b"content-type", b"text/plain")]

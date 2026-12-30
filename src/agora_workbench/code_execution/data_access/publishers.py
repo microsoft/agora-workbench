@@ -905,7 +905,8 @@ class GuiPublisher(AssetPublisher):
     Unlike Blob or Local publishers that transfer the file elsewhere, this
     publisher simply returns the server's ``/artifacts/`` download URL for
     the already-registered artifact.  The activity UI surfaces this URL so
-    the user can download the file from their browser.
+    the user can download the file with an authenticated client. The download
+    endpoint also requires the caller to own the source session.
 
     This publisher is auto-registered on every ``CodeExecutionServer`` so
     agents can always use ``<gui>filename</gui>`` to make outputs

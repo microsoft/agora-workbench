@@ -18,6 +18,7 @@ implementation suitable for local development lives in ``auth.noop``.
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Callable, NamedTuple, Optional
+from urllib.parse import urlsplit
 
 
 class AccessToken(NamedTuple):
@@ -194,7 +195,20 @@ class AuthConfig:
     ``entra_client_id`` / ``entra_tenant_id`` attributes.
     """
 
+    allowed_origins: tuple[str, ...] = ()
+    """
+    Exact serialized HTTP(S) browser origins permitted on protected endpoints.
+
+    Empty by default: requests carrying Origin are denied, while programmatic
+    requests without Origin are unaffected. Entries include scheme, host, and
+    non-default port if applicable, but no trailing slash, path, or wildcard.
+    This does not enable CORS or replace authentication.
+    In no-op mode, explicitly allowed origins may read owner-checked artifacts
+    using GET/HEAD; execution and transfer routes retain their same-origin policy.
+    """
+
     def __post_init__(self) -> None:
+        self.get_allowed_origins()
         metadata = self.protected_resource_metadata
         if metadata is None:
             return
@@ -208,3 +222,35 @@ class AuthConfig:
                 "AuthConfig.protected_resource_metadata is missing the 'resource' field, which "
                 "RFC 9728 requires. Serving it would break clients relying on OAuth discovery."
             )
+
+    def get_allowed_origins(self) -> frozenset[str]:
+        """Validate and snapshot the operator's browser-origin policy."""
+        error = (
+            "AuthConfig.allowed_origins must be a sequence of exact HTTP(S) origins "
+            "without credentials, paths, query strings, fragments, wildcards, or 'null'."
+        )
+        if not isinstance(self.allowed_origins, (tuple, list)):
+            raise ValueError(error)
+        for origin in self.allowed_origins:
+            if (
+                not isinstance(origin, str)
+                or not origin.isascii()
+                or any(ord(c) <= 32 or ord(c) == 127 for c in origin)
+            ):
+                raise ValueError(error)
+            try:
+                parsed = urlsplit(origin)
+                _ = parsed.port
+                if (
+                    parsed.scheme not in {"http", "https"}
+                    or not parsed.hostname
+                    or parsed.username is not None
+                    or parsed.password is not None
+                    or origin != f"{parsed.scheme}://{parsed.netloc}"
+                    or any(c in origin for c in "*,\\")
+                    or origin.endswith(":")
+                ):
+                    raise ValueError(error)
+            except ValueError as exc:
+                raise ValueError(error) from exc
+        return frozenset(self.allowed_origins)

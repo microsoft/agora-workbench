@@ -50,6 +50,8 @@ class TestScaffoldInit:
         assert (tmp_path / "out" / "activity_ui" / "docker-compose.yml").exists()
         assert (tmp_path / "out" / "activity_ui" / "server.py").exists()
         assert (tmp_path / "out" / "activity_ui" / "static" / "index.html").exists()
+        for asset in ("auth.js", "auth-redirect.js", "auth-redirect.html", "auth-LICENSE.txt"):
+            assert (tmp_path / "out" / "activity_ui" / "static" / asset).exists()
         assert (tmp_path / "out" / "activity_ui" / "README.md").exists()
         compose = (tmp_path / "out" / "activity_ui" / "docker-compose.yml").read_text()
         assert "context: .." in compose

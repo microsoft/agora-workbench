@@ -29,7 +29,9 @@ from sse_starlette.sse import EventSourceResponse
 from .auth import (
     NoOpTokenValidator,
     _get_validator,
+    browser_auth_config,
     mint_stream_token,
+    require_browser_user,
     require_event_writer,
     require_stream_reader,
     set_stream_token_cookie,
@@ -53,40 +55,44 @@ class EventBus:
 
     def __init__(self, buffer_size: int = BUFFER_SIZE) -> None:
         self._buffer: collections.deque[ActivityEvent] = collections.deque(maxlen=buffer_size)
-        self._subscribers: set[asyncio.Queue[ActivityEvent]] = set()
+        self._subscribers: dict[asyncio.Queue[ActivityEvent], str | None] = {}
         self._lock = asyncio.Lock()
 
     async def publish(self, event: ActivityEvent) -> None:
         async with self._lock:
             self._buffer.append(event)
             dead: list[asyncio.Queue[ActivityEvent]] = []
-            for q in self._subscribers:
+            for q, user_identity in self._subscribers.items():
+                if user_identity is not None and event.user_identity != user_identity:
+                    continue
                 try:
                     q.put_nowait(event)
                 except asyncio.QueueFull:
                     # Slow consumer — drop them rather than block everyone.
                     dead.append(q)
             for q in dead:
-                self._subscribers.discard(q)
+                self._subscribers.pop(q, None)
 
-    async def subscribe(self) -> "asyncio.Queue[ActivityEvent]":
+    async def subscribe(self, user_identity: str | None) -> "asyncio.Queue[ActivityEvent]":
         q: asyncio.Queue[ActivityEvent] = asyncio.Queue(maxsize=SUBSCRIBER_QUEUE_SIZE)
         async with self._lock:
             # Replay history so the browser sees recent context on connect.
             for event in self._buffer:
+                if user_identity is not None and event.user_identity != user_identity:
+                    continue
                 try:
                     q.put_nowait(event)
                 except asyncio.QueueFull:
                     break
-            self._subscribers.add(q)
+            self._subscribers[q] = user_identity
         return q
 
     async def unsubscribe(self, q: "asyncio.Queue[ActivityEvent]") -> None:
         async with self._lock:
-            self._subscribers.discard(q)
+            self._subscribers.pop(q, None)
 
-    def snapshot(self) -> list[ActivityEvent]:
-        return list(self._buffer)
+    def snapshot(self, user_identity: str | None) -> list[ActivityEvent]:
+        return [event for event in self._buffer if user_identity is None or event.user_identity == user_identity]
 
 
 def create_app() -> FastAPI:
@@ -96,44 +102,37 @@ def create_app() -> FastAPI:
 
     @app.post("/events", dependencies=[Depends(require_event_writer)])
     async def ingest_event(event: ActivityEvent) -> dict[str, str]:
+        if not isinstance(_get_validator(), NoOpTokenValidator) and not event.user_identity:
+            raise HTTPException(status_code=422, detail="Missing event owner identity")
         await bus.publish(event)
         return {"status": "ok"}
 
+    @app.get("/auth/config")
+    async def auth_config() -> JSONResponse:
+        return JSONResponse(browser_auth_config(), headers={"Cache-Control": "no-store"})
+
     @app.post("/stream-token")
-    async def issue_stream_token(request: Request) -> Response:
-        """Mint a short-lived stream token for browser SSE access.
-
-        In production (EasyAuth/proxy), this endpoint is NOT in excludedPaths,
-        so the browser must be logged in via EasyAuth and the identity header
-        ``X-MS-CLIENT-PRINCIPAL-ID`` is set by the proxy.
-
-        In local development, when ``NoOpTokenValidator`` is active, anonymous
-        stream tokens are issued without requiring EasyAuth.
-
-        The token is set as an HttpOnly cookie.
-        """
-        # Trust this header only behind EasyAuth or a proxy that strips
-        # client-supplied identity headers.
-        subject = request.headers.get("X-MS-CLIENT-PRINCIPAL-ID")
-        if not subject:
-            # In local dev (NoOp mode), allow anonymous stream tokens
-            if isinstance(_get_validator(), NoOpTokenValidator):
-                subject = "anonymous"
-            else:
-                raise HTTPException(status_code=401, detail="Missing identity header")
-        token = mint_stream_token(subject)
+    async def issue_stream_token(subject: str = Depends(require_browser_user)) -> Response:
+        """Exchange a validated browser bearer token for an HttpOnly SSE cookie."""
+        user_identity = subject
+        if not isinstance(_get_validator(), NoOpTokenValidator):
+            user_identity = f"{subject}@{os.environ['ENTRA_TENANT_ID']}"
+        token = mint_stream_token(subject, user_identity=user_identity)
         response = Response(content='{"status":"ok"}', media_type="application/json")
         response.headers["Cache-Control"] = "no-store"
         set_stream_token_cookie(response, token)
         return response
 
-    @app.get("/events/recent", dependencies=[Depends(require_stream_reader)])
-    async def recent_events() -> JSONResponse:
-        return JSONResponse([e.model_dump() for e in bus.snapshot()])
+    @app.get("/events/recent")
+    async def recent_events(claims: dict = Depends(require_stream_reader)) -> JSONResponse:
+        return JSONResponse(
+            [e.model_dump() for e in bus.snapshot(claims.get("user_identity"))],
+            headers={"Cache-Control": "no-store"},
+        )
 
-    @app.get("/stream", dependencies=[Depends(require_stream_reader)])
-    async def stream(request: Request) -> EventSourceResponse:
-        q = await bus.subscribe()
+    @app.get("/stream")
+    async def stream(request: Request, claims: dict = Depends(require_stream_reader)) -> EventSourceResponse:
+        q = await bus.subscribe(claims.get("user_identity"))
 
         # Determine when the stream token expires so we can close the connection
         token = request.cookies.get("activity_stream_token") or request.query_params.get("token")
@@ -172,6 +171,11 @@ def create_app() -> FastAPI:
 
     # Static browser dashboard.
     if STATIC_DIR.is_dir():
+
+        @app.get("/auth/redirect")
+        async def auth_redirect() -> FileResponse:
+            return FileResponse(STATIC_DIR / "auth-redirect.html", headers={"Cache-Control": "no-store"})
+
         app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
         @app.get("/")

@@ -1,4 +1,4 @@
-"""App-layer authentication for Activity UI endpoints excluded from EasyAuth.
+"""App-layer authentication for Activity UI endpoints.
 
 Follows the same architecture as ``code_execution.auth``:
 
@@ -6,13 +6,14 @@ Follows the same architecture as ``code_execution.auth``:
 - ``EntraTokenValidator`` for production (PyJWT + JWKS, RS256, issuer/audience).
 - ``NoOpTokenValidator`` for local development (accepts any token).
 
-POST /events is excluded from EasyAuth to allow managed-identity bearer tokens.
+POST /events accepts managed-identity bearer tokens.
 The validator checks signature, issuer, audience, expiry, and the ``roles``
 claim containing ``ActivityEventWriter``.
 
 GET /stream and /events/recent use a short-lived stream token (HMAC-SHA256)
-delivered as an HttpOnly cookie. The token is minted by POST /stream-token,
-which is protected by EasyAuth (not in excludedPaths).
+delivered as an HttpOnly cookie. POST /stream-token requires an independently
+validated Entra access token with the delegated ``Activity.Read`` scope and
+the administrator-assigned ``ActivityEventReader`` role.
 """
 
 from __future__ import annotations
@@ -39,6 +40,8 @@ _ENTRA_ISSUER_TEMPLATES = [
 ]
 
 _REQUIRED_ROLE = "ActivityEventWriter"
+_REQUIRED_SCOPE = "Activity.Read"
+_REQUIRED_READER_ROLE = "ActivityEventReader"
 
 
 # ── Abstract base ────────────────────────────────────────────────────────────
@@ -89,7 +92,7 @@ class EntraTokenValidator(TokenValidator):
             self._valid_audiences.append(f"api://{client_id}")
         self._valid_issuers = [t.format(tenant_id=tenant_id) for t in _ENTRA_ISSUER_TEMPLATES]
 
-    async def validate(self, token: str) -> dict:
+    async def _validate_token(self, token: str) -> dict:
         try:
             signing_key = await asyncio.to_thread(self._jwks_client.get_signing_key_from_jwt, token)
             payload = jwt.decode(
@@ -98,7 +101,7 @@ class EntraTokenValidator(TokenValidator):
                 algorithms=["RS256"],
                 audience=self._valid_audiences,
                 issuer=self._valid_issuers,
-                options={"verify_exp": True, "verify_aud": True, "verify_iss": True},
+                options={"require": ["exp"], "verify_exp": True, "verify_aud": True, "verify_iss": True},
             )
         except jwt.ExpiredSignatureError:
             raise TokenValidationError("Token is expired", status_code=401)
@@ -113,6 +116,10 @@ class EntraTokenValidator(TokenValidator):
             LOGGER.warning("Token validation failed: %s", exc)
             raise TokenValidationError(str(exc), status_code=401)
 
+        return payload
+
+    async def validate(self, token: str) -> dict:
+        payload = await self._validate_token(token)
         # Check roles claim (normalize to list in case of unexpected type)
         roles = payload.get("roles", [])
         if not isinstance(roles, list):
@@ -121,6 +128,23 @@ class EntraTokenValidator(TokenValidator):
             LOGGER.debug("Token missing required role %r, has: %s", _REQUIRED_ROLE, roles)
             raise TokenValidationError(f"Missing required role: {_REQUIRED_ROLE}", status_code=403)
 
+        return payload
+
+
+class EntraStreamReaderValidator(EntraTokenValidator):
+    """Validate delegated browser access without granting event-writer privileges."""
+
+    async def validate(self, token: str) -> dict:
+        payload = await self._validate_token(token)
+        scopes = payload.get("scp", "")
+        if not isinstance(scopes, str) or _REQUIRED_SCOPE not in scopes.split():
+            raise TokenValidationError(f"Missing required scope: {_REQUIRED_SCOPE}", status_code=403)
+        roles = payload.get("roles", [])
+        if not isinstance(roles, list) or _REQUIRED_READER_ROLE not in roles:
+            raise TokenValidationError(f"Missing required role: {_REQUIRED_READER_ROLE}", status_code=403)
+        subject = payload.get("oid") or payload.get("sub")
+        if not isinstance(subject, str) or not subject.strip():
+            raise TokenValidationError("Token missing user identity", status_code=401)
         return payload
 
 
@@ -145,12 +169,13 @@ class NoOpTokenValidator(TokenValidator):
 # ── Factory ──────────────────────────────────────────────────────────────────
 
 
-def create_token_validator() -> TokenValidator:
+def create_token_validator(*, for_browser: bool = False) -> TokenValidator:
     """Create the appropriate TokenValidator based on environment configuration.
 
     Returns NoOpTokenValidator when ACTIVITY_UI_AUTH_DISABLED=true.
     Returns EntraTokenValidator when the tenant and either the audience or
-    client ID are configured.
+    client ID are configured. Browser validation additionally requires the
+    client ID and uses EntraStreamReaderValidator with only the UI client's audiences.
     Raises RuntimeError if auth is enabled but config is incomplete.
     """
     if os.getenv("ACTIVITY_UI_AUTH_DISABLED", "").lower() == "true":
@@ -161,21 +186,23 @@ def create_token_validator() -> TokenValidator:
     audience = os.getenv("ACTIVITY_UI_AUDIENCE", "")
     client_id = os.getenv("ACTIVITY_UI_CLIENT_ID", "")
 
-    if not tenant_id or not (audience or client_id):
+    if not tenant_id or not (audience or client_id) or (for_browser and not client_id):
         raise RuntimeError(
             "Activity UI auth is enabled but not configured. "
-            "Set ENTRA_TENANT_ID and ACTIVITY_UI_AUDIENCE/ACTIVITY_UI_CLIENT_ID, "
+            "Set ENTRA_TENANT_ID and ACTIVITY_UI_CLIENT_ID "
+            "(ACTIVITY_UI_AUDIENCE alone supports event ingestion only), "
             "or set ACTIVITY_UI_AUTH_DISABLED=true for local development."
         )
 
-    return EntraTokenValidator(client_id=client_id, tenant_id=tenant_id, audience=audience)
+    validator_type = EntraStreamReaderValidator if for_browser else EntraTokenValidator
+    return validator_type(client_id=client_id, tenant_id=tenant_id, audience="" if for_browser else audience)
 
 
 # ── FastAPI dependency ───────────────────────────────────────────────────────
 
-# Singleton validator created at import time. In production this fails fast
-# if auth config is missing; in local dev it returns NoOpTokenValidator.
+# Validators are created lazily and reject incomplete production configuration.
 _validator: TokenValidator | None = None
+_browser_validator: TokenValidator | None = None
 
 
 def _get_validator() -> TokenValidator:
@@ -183,6 +210,42 @@ def _get_validator() -> TokenValidator:
     if _validator is None:
         _validator = create_token_validator()
     return _validator
+
+
+def _get_browser_validator() -> TokenValidator:
+    global _browser_validator
+    if _browser_validator is None:
+        _browser_validator = create_token_validator(for_browser=True)
+    return _browser_validator
+
+
+def browser_auth_config() -> dict:
+    """Return public MSAL configuration; fail closed if browser auth is unconfigured."""
+    if isinstance(_get_browser_validator(), NoOpTokenValidator):
+        return {"enabled": False}
+    client_id = os.environ["ACTIVITY_UI_CLIENT_ID"]
+    return {
+        "enabled": True,
+        "clientId": client_id,
+        "authority": f"https://login.microsoftonline.com/{os.environ['ENTRA_TENANT_ID']}",
+        # Entra self-resource requests must identify the resource by its bare app GUID.
+        "scope": f"{client_id}/{_REQUIRED_SCOPE}",
+    }
+
+
+async def require_browser_user(request: Request) -> str:
+    """Authenticate the browser using a signed delegated token, never proxy identity headers."""
+    validator = _get_browser_validator()
+    if isinstance(validator, NoOpTokenValidator):
+        return "anonymous"
+    scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not token.strip():
+        raise HTTPException(status_code=401, detail="Missing bearer token")
+    try:
+        claims = await validator.validate(token.strip())
+    except TokenValidationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+    return claims.get("oid") or claims["sub"]
 
 
 async def require_event_writer(request: Request) -> None:
@@ -217,11 +280,12 @@ _STREAM_TOKEN_COOKIE = "activity_stream_token"
 _STREAM_TOKEN_ALGORITHM = "HS256"
 
 
-def mint_stream_token(subject: str) -> str:
+def mint_stream_token(subject: str, *, user_identity: str | None = None) -> str:
     """Create a short-lived HMAC stream token for browser SSE access."""
     now = time.time()
     payload = {
         "sub": subject,
+        "user_identity": user_identity if user_identity is not None else subject,
         "purpose": "stream",
         "iat": int(now),
         "exp": int(now) + _STREAM_TOKEN_TTL_SECONDS,
@@ -233,7 +297,10 @@ def validate_stream_token(token: str) -> dict:
     """Validate a stream token. Returns claims or raises TokenValidationError."""
     try:
         claims = jwt.decode(
-            token, _STREAM_TOKEN_SECRET, algorithms=[_STREAM_TOKEN_ALGORITHM], options={"require": ["exp", "iat"]}
+            token,
+            _STREAM_TOKEN_SECRET,
+            algorithms=[_STREAM_TOKEN_ALGORITHM],
+            options={"require": ["exp", "iat", "sub"]},
         )
     except jwt.ExpiredSignatureError:
         raise TokenValidationError("Stream token expired", status_code=401)
@@ -244,6 +311,11 @@ def validate_stream_token(token: str) -> dict:
 
     if claims.get("purpose") != "stream":
         raise TokenValidationError("Token not valid for stream access", status_code=403)
+
+    if not isinstance(claims.get("sub"), str) or not claims["sub"].strip():
+        raise TokenValidationError("Stream token missing subject", status_code=401)
+    if not isinstance(claims.get("user_identity"), str) or not claims["user_identity"].strip():
+        raise TokenValidationError("Stream token missing owner identity; refresh the token", status_code=401)
 
     return claims
 

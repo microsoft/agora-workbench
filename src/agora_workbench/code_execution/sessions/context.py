@@ -13,6 +13,8 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 
+AUTHENTICATED_USER_SCOPE_KEY = "agora.authenticated_user_identity"
+
 
 class SessionNotFound(Exception):
     """Raised when no session is active in the current context."""

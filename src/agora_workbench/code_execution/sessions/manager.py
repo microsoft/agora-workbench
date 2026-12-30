@@ -43,6 +43,7 @@ from .network_isolation import (
     validate_seccomp_kernel_environment,
 )
 from .storage import InMemoryStorage, SessionStorageBackend
+from .regex import install_regex_helper
 
 # Display-data capture: priority of renderable MIME types to extract from
 # Jupyter `display_data` / `execute_result` messages.  Higher priority first.
@@ -440,6 +441,7 @@ class SessionManager:
         self._resource_cleanup_cancellations: list[asyncio.CancelledError] = []
         self._session_generation_seq = 0
         self._session_generations: dict[str, int] = {}
+        self._session_lifecycle_extensions: dict[int, dict[str, Any]] = {}
 
         LOGGER.info(
             f"Initialized SessionManager: max_sessions={self.config.max_sessions}, "
@@ -648,18 +650,49 @@ class SessionManager:
 
             # Update access time
             session.touch()
+            session._lifecycle_generation = self._adopt_session_generation_locked(session_id)
+            session._credential_token_at_lookup = session.user_token
+            session.extensions.update(self._session_lifecycle_extensions.get(session.lifecycle_generation, {}))
             self.storage.store(session_id, session)
 
         return session
 
-    def update_session(self, session_id: str, session: Session) -> None:
-        """Update an existing session."""
+    def update_session(self, session_id: str, session: Session, *, expected_generation: Optional[int] = None) -> None:
+        """Save a snapshot without losing lifecycle resources or a concurrent credential refresh."""
+        if expected_generation is None:
+            expected_generation = session.lifecycle_generation or None
         with self._session_lifecycle_lock:
-            if self.storage.retrieve(session_id) is None:
+            if expected_generation is not None:
+                self.validate_session_generation(session_id, expected_generation)
+            stored = self.storage.retrieve(session_id)
+            if stored is None:
                 raise ValueError(f"Session {session_id} not found")
 
+            # A completed older request must not roll back a concurrently saved credential pair.
+            user_token, token_claims = session.user_token, session.token_claims
+            if (
+                session._credential_token_at_lookup is not None
+                and stored.user_token != session._credential_token_at_lookup
+            ):
+                user_token, token_claims = stored.user_token, stored.token_claims
+            generation = self._session_generations.get(session_id)
+            if generation is not None:
+                session.extensions.update(self._session_lifecycle_extensions.get(generation, {}))
+            session.refresh_credentials(user_token, token_claims)
             session.touch()
             self.storage.store(session_id, session)
+            session._credential_token_at_lookup = session.user_token
+
+    def get_or_create_session_extension(
+        self, session_id: str, name: str, factory: Callable[[], Any], *, expected_generation: int
+    ) -> Any:
+        """Retain a framework-owned extension independently of stored session snapshots."""
+        with self._session_lifecycle_lock:
+            self.validate_session_generation(session_id, expected_generation)
+            extensions = self._session_lifecycle_extensions.setdefault(expected_generation, {})
+            if name not in extensions:
+                extensions[name] = factory()
+            return extensions[name]
 
     def update_status(self, session_id: str, status: str) -> None:
         """Update the status of a session."""
@@ -936,6 +969,8 @@ class SessionManager:
                 return None, None
             session = self.storage.retrieve(session_id)
             if session is not None:
+                if closing_generation is not None:
+                    session.extensions.update(self._session_lifecycle_extensions.get(closing_generation, {}))
                 self._closing_session_ids.add(session_id)
                 self._closing_sessions[session_id] = session
                 try:
@@ -946,6 +981,8 @@ class SessionManager:
                     self._session_lifecycle_condition.notify_all()
                     raise
                 self._session_generations.pop(session_id, None)
+                if closing_generation is not None:
+                    self._session_lifecycle_extensions.pop(closing_generation, None)
                 self._retire_kernel_execute_lock(session_id)
             running_job_id = self._get_running_job_for_session(session_id)
             if running_job_id:
@@ -1413,10 +1450,15 @@ class SessionManager:
                 env["JUPYTER_CONFIG_DIR"] = str(ipc_dir / "jupyter")
 
             kernel_start_attempted = True
-            await kernel_manager.start_kernel(env=env, cwd=launch_working_dir)
+            await kernel_manager.start_kernel(
+                env=env,
+                cwd=launch_working_dir,
+                extra_arguments=["--HistoryManager.enabled=False"],
+            )
             kernel_client = kernel_manager.client()
             kernel_client.start_channels()
             await kernel_client.wait_for_ready()
+            await install_regex_helper(kernel_client)
             if seccomp_working_dir is not None:
                 await install_seccomp_network_filter(kernel_client, seccomp_working_dir)
 
@@ -2032,7 +2074,7 @@ class SessionManager:
         kernel_generation = self.get_kernel_generation(session_id)
         code = self._prepare_outputs_preamble(session_id) + code
         outputs_before = self._snapshot_outputs_dir(session_id)
-        msg_id = kc.execute(code)
+        msg_id = kc.execute(code, store_history=False)
 
         job_id = f"j_{uuid.uuid4().hex[:12]}"
         job = _BackgroundJob(
@@ -2076,8 +2118,8 @@ class SessionManager:
 
         Args:
             session_id: Session identifier.
-            code: Python code to execute.  This method applies the outputs and
-                token preambles internally (same as the foreground path), so
+            code: Python code to execute.  This method applies the outputs
+                preamble internally (same as the foreground path), so
                 callers should pass the raw user code — **not** pre-preambled.
             timeout: Total execution timeout in seconds.
             promotion_threshold_s: Seconds to wait before promoting.
@@ -2136,7 +2178,7 @@ class SessionManager:
             kernel_generation = self.get_kernel_generation(session_id)
             code = self._prepare_outputs_preamble(session_id) + code
             outputs_before = self._snapshot_outputs_dir(session_id)
-            msg_id = kc.execute(code)
+            msg_id = kc.execute(code, store_history=False)
 
             # --- Collect iopub messages for up to promotion_threshold_s ---
             stdout_parts: list[str] = []
@@ -2357,6 +2399,37 @@ class SessionManager:
         result["artifacts"] = list(job.artifacts)
         return result
 
+    def get_background_job_owner(self, job_id: str, *, session_id: str) -> Optional[str]:
+        """Return the retained submitter identity only for the job's own session."""
+        job = self._background_jobs.get(job_id)
+        if job is None or job.session_id != session_id:
+            return None
+        return job.user_identity or None
+
+    async def execute_code_for_job_kernel(
+        self, job_id: str, *, session_id: str, code: str, timeout: float
+    ) -> Optional[Tuple[str, str, bool, list[dict], list[dict]]]:
+        """Execute only in a retained job's live kernel, never starting a replacement."""
+        job = self._background_jobs.get(job_id)
+        if job is None or job.session_id != session_id or job.kernel_generation is None:
+            return None
+        generation = job.kernel_generation
+        try:
+            async with self.session_resource_operation(session_id):
+                async with self._kernel_execution_lock(session_id):
+                    if self._get_running_job_for_session(session_id):
+                        return None
+                    return await self._execute_code_locked(
+                        session_id=session_id,
+                        code=code,
+                        timeout=timeout,
+                        working_dir=None,
+                        user_identity=job.user_identity,
+                        expected_kernel_generation=generation,
+                    )
+        except ValueError:
+            return None
+
     async def await_background_job(self, job_id: str) -> Optional[dict[str, Any]]:
         """Wait for a background job's task to reach a terminal state, then return its status.
 
@@ -2435,27 +2508,36 @@ class SessionManager:
                 self._schedule_session_cleanup_after_operations(pending_cleanup)
             self._finalize_closed_session(session_id)
 
-    def session_resource_operation(self, session_id: str) -> AsyncContextManager[None]:
-        """Keep session-owned data resources alive for one admitted operation."""
+    def validate_session_generation(self, session_id: str, expected_generation: Optional[int]) -> None:
+        """Reject admission if a captured lookup no longer belongs to this lifecycle."""
         with self._session_lifecycle_lock:
-            session_generation = self._session_generations.get(session_id)
             if (
-                session_generation is None
-                and session_id not in self._closing_session_ids
-                and self.storage.retrieve(session_id) is not None
+                expected_generation is None
+                or self._session_generations.get(session_id) != expected_generation
+                or session_id in self._closing_session_ids
+                or self.storage.retrieve(session_id) is None
             ):
-                session_generation = self._adopt_session_generation_locked(session_id)
+                raise ValueError(f"Session {session_id} not found or is closing")
+
+    def session_resource_operation(
+        self, session_id: str, *, expected_generation: Optional[int] = None
+    ) -> AsyncContextManager[None]:
+        """Keep resources alive, optionally pinning a generation captured before authorization."""
+        session_generation = expected_generation
+        if session_generation is None:
+            with self._session_lifecycle_lock:
+                session_generation = self._session_generations.get(session_id)
+                if (
+                    session_generation is None
+                    and session_id not in self._closing_session_ids
+                    and self.storage.retrieve(session_id) is not None
+                ):
+                    session_generation = self._adopt_session_generation_locked(session_id)
 
         @asynccontextmanager
         async def operation() -> AsyncIterator[None]:
             with self._session_lifecycle_lock:
-                if (
-                    session_generation is None
-                    or self._session_generations.get(session_id) != session_generation
-                    or session_id in self._closing_session_ids
-                    or self.storage.retrieve(session_id) is None
-                ):
-                    raise ValueError(f"Session {session_id} not found or is closing")
+                self.validate_session_generation(session_id, session_generation)
                 event = self._session_resources_drained.get(session_id)
                 if event is None:
                     event = asyncio.Event()
@@ -2518,6 +2600,56 @@ class SessionManager:
         finally:
             await resource_operation.__aexit__(None, None, None)
 
+    async def get_compiler_flags_for_session(self, session_id: str) -> int:
+        """Read an idle kernel's compiler state without running submitted code."""
+        async with self.session_resource_operation(session_id):
+            async with self._kernel_execution_lock(session_id):
+                running_job_id = self._get_running_job_for_session(session_id)
+                if running_job_id:
+                    raise ValueError(f"Session busy — job {running_job_id} is still running")
+                kernel = self._kernels.get(session_id)
+                if kernel is None or not await self._kernel_process_is_alive(kernel[0]):
+                    return 0
+                _, kc = kernel
+                # Import statements ignore user-global __import__; discard the temporary alias during evaluation.
+                probe_name = f"__agora_compiler_flags_{uuid.uuid4().hex}"
+                expression = f"{probe_name}.get_ipython().user_ns.pop({probe_name!r}).get_ipython().compile.flags"
+                msg_id = kc.execute(
+                    f"import IPython as {probe_name}",
+                    silent=True,
+                    store_history=False,
+                    allow_stdin=False,
+                    user_expressions={"compiler_flags": expression},
+                )
+                try:
+                    async with asyncio.timeout(_EXECUTE_REPLY_TIMEOUT_S):
+                        while True:
+                            message = await kc.get_iopub_msg(timeout=_EXECUTE_REPLY_TIMEOUT_S)
+                            if (
+                                message.get("parent_header", {}).get("msg_id") == msg_id
+                                and message.get("msg_type") == "status"
+                                and message.get("content", {}).get("execution_state") == "idle"
+                            ):
+                                break
+                        reply = await _get_execute_reply(kc, msg_id)
+                except (queue.Empty, TimeoutError) as exc:
+                    raise ValueError("Unable to read the execution kernel's compiler state.") from exc
+                if reply is None or _execute_reply_failure(reply) is not None:
+                    raise ValueError("Unable to read the execution kernel's compiler state.")
+                expression = reply.get("user_expressions", {}).get("compiler_flags", {})
+                text = expression.get("data", {}).get("text/plain", "")
+                if (
+                    expression.get("status") != "ok"
+                    or not isinstance(text, str)
+                    or len(text) > 10
+                    or not text.isdecimal()
+                ):
+                    raise ValueError("Invalid execution kernel compiler state.")
+                flags = int(text)
+                if flags > 0x7FFFFFFF:
+                    raise ValueError("Invalid execution kernel compiler state.")
+                return flags
+
     async def execute_code_for_session(
         self, session_id: str, code: str, timeout: float, working_dir: Optional[str] = None
     ) -> Tuple[str, str, bool, list[dict], list[dict]]:
@@ -2565,7 +2697,7 @@ class SessionManager:
         self, session_id: str, code: str, timeout: float, working_dir: Optional[str]
     ) -> Tuple[str, str, bool, list[dict], list[dict]]:
         """Execute after admitting a session resource lease."""
-        # Look up session to get current user credentials, ensuring session
+        # Look up session to get the user identity, ensuring session
         # access goes through the manager (cleanup, expiry check, touch).
         try:
             session = self.get_session(session_id)
@@ -2606,10 +2738,23 @@ class SessionManager:
         timeout: float,
         working_dir: Optional[str],
         user_identity: Optional[str],
+        expected_kernel_generation: Optional[int] = None,
     ) -> Tuple[str, str, bool, list[dict], list[dict]]:
         """Inner kernel-execution body; runs under :meth:`_get_kernel_execute_lock`."""
-        km, kc = await self._get_or_create_kernel(session_id, working_dir, user_identity=user_identity)
-        kernel_generation = self.get_kernel_generation(session_id)
+        if expected_kernel_generation is None:
+            km, kc = await self._get_or_create_kernel(session_id, working_dir, user_identity=user_identity)
+            kernel_generation = self.get_kernel_generation(session_id)
+        else:
+            with self._session_lifecycle_lock:
+                if (
+                    self.get_kernel_generation(session_id) != expected_kernel_generation
+                    or session_id not in self._kernels
+                    or session_id in self._closing_session_ids
+                    or self._kernel_session_generations.get(session_id) != self._session_generations.get(session_id)
+                ):
+                    return "", "Original background-job kernel is no longer available.", False, [], []
+                km, kc = self._kernels[session_id]
+                kernel_generation = expected_kernel_generation
         code = self._prepare_outputs_preamble(session_id) + code
 
         # Snapshot the outputs dir before executing so we can diff against
@@ -2618,7 +2763,7 @@ class SessionManager:
         outputs_before = self._snapshot_outputs_dir(session_id)
 
         # Execute code
-        msg_id = kc.execute(code)
+        msg_id = kc.execute(code, store_history=False)
 
         stdout_parts = []
         stderr_parts = []
