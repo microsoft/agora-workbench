@@ -1,17 +1,26 @@
 """Tests for code validation / filesystem screening in CodeExecutionServer."""
 
+import __future__
 import ast
+import asyncio
+import json
+import shutil
+import sys
+import threading
+import tracemalloc
+from contextvars import ContextVar
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
 
-from .. import CodeExecutionServer, code_execution
+from .. import CodeExecutionServer, code_execution, syntax_validation
 from ..auth import create_noop_auth_config
 from ..code_execution_models import ServerConfig
 
 
-@pytest.fixture
-def server():
+@pytest.fixture(params=["host", "configured"])
+def server(request, tmp_path):
     """Create a minimal CodeExecutionServer for validation tests (no env build)."""
     config = ServerConfig(
         name="test",
@@ -19,7 +28,12 @@ def server():
         description="Test environment",
         dependency_file="# empty",
     )
-    return CodeExecutionServer(server_config=config, auth_config=create_noop_auth_config())
+    server = CodeExecutionServer(server_config=config, auth_config=create_noop_auth_config())
+    if request.param == "configured":
+        python = tmp_path / "python"
+        python.symlink_to(sys.executable)
+        server._python_executable = python
+    return server
 
 
 # =====================================================================
@@ -42,10 +56,621 @@ class TestBasicValidation:
         assert ok is True
         assert msg is None
 
-    def test_syntax_error_passes_through(self, server):
-        """Syntax errors should be left for the kernel to report."""
+    def test_future_flags_do_not_skip_compilation(self):
+        flags = __future__.barry_as_FLUFL.compiler_flag | ast.PyCF_ONLY_AST
+        tree = syntax_validation.parse_code("assert 1 <> 2", future_flags=flags)
+        assert isinstance(tree, ast.Module)
+        with pytest.raises(SyntaxError, match="outside function"):
+            syntax_validation.parse_code("return 1", future_flags=flags)
+
+    def test_future_flags_preserve_target_version(self):
+        python = shutil.which("python3.11")
+        if python is None:
+            pytest.skip("Python 3.11 is not installed")
+        with pytest.raises(SyntaxError):
+            syntax_validation.parse_code(
+                "type Alias = int\nassert 1 <> 2", python, __future__.barry_as_FLUFL.compiler_flag
+            )
+
+    def test_large_hex_integer_accepted(self, server):
+        code = "value = 0x" + "f" * 4096
+        compile(code, "<test>", "exec")
+        assert server.validate_code(code) == (True, None)
+
+    def test_integer_transport_preserves_values_and_booleans(self):
+        large = int("f" * 4096, 16)
+        values = [True, False, 0, large, -large]
+        tree = ast.Expression(body=ast.List(elts=[ast.Constant(value=value) for value in values], ctx=ast.Load()))
+        payload = json.dumps(syntax_validation._encode_tree(tree))
+        restored = syntax_validation._decode_tree(json.loads(payload))
+        assert isinstance(restored, ast.Expression)
+        actual = [node.value for node in ast.walk(restored) if isinstance(node, ast.Constant)]
+
+        assert actual == values
+        assert [type(value) for value in actual] == [type(value) for value in values]
+
+    def test_unknown_node_kinds_reuse_decode_local_classes(self):
+        future_type = type("FutureExpression", (ast.expr,), {"_fields": ("value",)})
+        future_statement = type("FutureStatement", (ast.stmt,), {"_fields": ("value",)})
+        tree = ast.Module(body=[], type_ignores=[])
+        for value in range(64):
+            tree.body.append(future_statement(value=future_type(value=ast.Constant(value=value))))
+        payload = syntax_validation._encode_tree(tree)
+
+        restored = syntax_validation._decode_tree(payload)
+        assert isinstance(restored, ast.Module)
+        nodes = [node for node in ast.walk(restored) if type(node).__name__ == "FutureExpression"]
+
+        assert len(nodes) == 64
+        assert len({type(node) for node in nodes}) == 1
+        assert isinstance(nodes[0], ast.expr)
+        assert len({type(node) for node in restored.body}) == 1
+        assert isinstance(restored.body[0], ast.stmt)
+        assert type(restored.body[0]) is not type(nodes[0])
+        assert [node.value.value for node in nodes] == list(range(64))
+        repeated = syntax_validation._decode_tree(payload)
+        assert isinstance(repeated, ast.Module)
+        other = next(node for node in ast.walk(repeated) if type(node).__name__ == "FutureExpression")
+        assert type(other) is not type(nodes[0])
+
+    def test_deep_valid_expression_accepted(self, server):
+        code = "value = " + " - ".join(["1"] * 600)
+        assert server.validate_code(code) == (True, None)
+
+    def test_deep_expression_preserves_policy_screening(self, server):
+        code = "value = " + " - ".join(["1"] * 599 + ["'/etc/data.csv'"])
+        ok, msg = server.validate_code(code)
+        assert ok is False
+        assert "outside the allowed" in msg
+
+    def test_static_string_cache_retains_shared_fragments(self):
+        parts = [f"{index:04d}" + "x" * 4092 for index in range(128)]
+        code = "value = " + " + ".join(repr(part) for part in parts)
+        expected = "".join(parts)
+        expression = ast.parse(code).body[0].value
+        cache = {}
+        was_tracing = tracemalloc.is_tracing()
+        if not was_tracing:
+            tracemalloc.start()
+        try:
+            before = tracemalloc.get_traced_memory()[0]
+            resolved = code_execution._resolve_static_string(expression, cache)
+            retained_bytes = tracemalloc.get_traced_memory()[0] - before
+        finally:
+            if not was_tracing:
+                tracemalloc.stop()
+
+        assert resolved == expected
+        assert retained_bytes < 8 * len(code)
+
+    def test_host_compilation_is_isolated(self, monkeypatch):
+        def unexpected_compile(*args):
+            pytest.fail("Submitted code must not be compiled in the server process")
+
+        monkeypatch.setattr(syntax_validation, "_parse_and_compile", unexpected_compile)
+        monkeypatch.setattr(syntax_validation, "_limit_validation_memory", unexpected_compile)
+        assert isinstance(syntax_validation.parse_code("value = 1"), ast.Module)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            '"λ docs"; from __future__ import annotations; π = "<blob>example</blob>"',
+            (
+                '"""module\ndocs"""\r\nfrom __future__ import (\r\n annotations,\r\n)\r\n'
+                'path = ("<blob>" # comment\r\n "example</blob>")'
+            ),
+            "path = f\"{'<blob>example</blob>'}\"",
+            "π = f\"λ {str('<blob>example</blob>')}\"",
+            'path = f"""{(\n\'<blob>\'\n\'example</blob>\'\n)}"""',
+            'path = f"""{f"{\'<blob>example</blob>\'}"}"""',
+        ],
+    )
+    def test_legacy_source_ranges_preserved(self, monkeypatch, code):
+        tree = ast.parse(code)
+        expected = [
+            (node, node.end_lineno, node.end_col_offset)
+            for node in ast.walk(tree)
+            if (isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)))
+            or (node in tree.body and isinstance(node, (ast.Expr, ast.ImportFrom)))
+        ]
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.expr, ast.stmt)):
+                del node.end_lineno
+                del node.end_col_offset
+                node._attributes = tuple(name for name in node._attributes if not name.startswith("end_"))
+        monkeypatch.setattr(ast, "parse", lambda *_: tree)
+
+        restored = syntax_validation._parse_and_compile(code)
+
+        assert restored is tree
+        for node, end_line, end_column in expected:
+            assert (node.end_lineno, node.end_col_offset) == (end_line, end_column)
+            assert "end_lineno" in node._attributes
+            assert "end_col_offset" in node._attributes
+
+    def test_compilation_memory_budget_rejects_input(self, server, monkeypatch):
+        monkeypatch.setattr(syntax_validation, "_VALIDATION_MEMORY_LIMIT_BYTES", 32 * 1024 * 1024)
+        assert server.validate_code("value = 1") == (True, None)
+
+        code = "value = " + repr("x" * (8 * 1024 * 1024))
+        ok, msg = server.validate_code(code)
+        assert ok is False
+        assert "memory budget" in msg
+        assert "Simplify" in msg
+        assert "operator" not in msg
+        assert server.validate_code("value = 2") == (True, None)
+
+    @pytest.mark.parametrize("operands", [1200, 3000])
+    def test_interpreter_depth_limit_reported_as_input_error(self, server, operands):
+        code = "value = " + " - ".join(["1"] * operands)
+        try:
+            syntax_validation._parse_and_compile(code)
+        except RecursionError:
+            pass
+        else:
+            pytest.skip("This interpreter accepts the probed expression depth")
+
+        ok, msg = server.validate_code(code)
+        assert ok is False
+        assert "too deeply nested" in msg
+        assert "Simplify" in msg
+        assert "operator" not in msg
+
+    def test_syntax_error_rejected(self, server):
         ok, msg = server.validate_code("print('unclosed string")
-        assert ok is True
+        assert ok is False
+        assert "SyntaxError" in msg
+        assert "line 1" in msg
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "return 1",
+            "break",
+            "continue",
+            "nonlocal missing",
+            "def duplicate(value, value):\n    pass",
+            "value = 1\nfrom __future__ import annotations",
+        ],
+    )
+    def test_compilation_errors_rejected(self, server, code):
+        ok, msg = server.validate_code(code)
+        assert ok is False
+        assert "SyntaxError" in msg
+        assert "line " in msg
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "snippet = '''!echo example\n%%bash\n%system echo example'''\nprint(snippet)",
+            "value = 5 % 2  # !echo example; %%bash; %system\nprint(value)",
+            "import asyncio\nawait asyncio.sleep(0)",
+            "assert False, 'validation must not execute submitted code'",
+            "async for value in stream:\n    pass",
+            "async with manager:\n    pass",
+            "values = [b'\\xff', 2j, ..., 1e309]",
+            "label = 'λ é 日本語'",
+        ],
+    )
+    def test_valid_python_remains_allowed(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            pytest.param("!echo example", id="shell-escape"),
+            pytest.param("%%bash\necho example", id="cell-magic"),
+            pytest.param("%system echo example", id="line-magic"),
+            pytest.param("output = !echo example", id="shell-capture"),
+            pytest.param("value = 1\n!echo example", id="mixed-python"),
+            pytest.param("return 1", id="return-outside-function"),
+            pytest.param("break", id="break-outside-loop"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "executor,kernel_executor,kwargs",
+        [
+            pytest.param("_execute_code", "execute_code_for_session", {}, id="foreground"),
+            pytest.param("_execute_code_background", "start_background_execution_for_session", {}, id="background"),
+            pytest.param(
+                "_execute_code_with_promotion",
+                "start_promoted_execution_for_session",
+                {"promotion_threshold_s": 1.0},
+                id="promotion",
+            ),
+        ],
+    )
+    async def test_notebook_syntax_rejected_before_kernel(
+        self, server, monkeypatch, code, executor, kernel_executor, kwargs
+    ):
+        execute = AsyncMock()
+        monkeypatch.setattr(server.session_manager, kernel_executor, execute)
+
+        if executor == "_execute_code_background":
+            with pytest.raises(ValueError, match="valid Python"):
+                await server._execute_code_background(code, timeout=10)
+        else:
+            result = await getattr(server, executor)(code, timeout=10, **kwargs)
+            assert result.success is False
+            assert "valid Python" in result.error
+
+        execute.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        "executor,kernel_executor,kwargs",
+        [
+            pytest.param("_execute_code", "execute_code_for_session", {}, id="foreground"),
+            pytest.param("_execute_code_background", "start_background_execution_for_session", {}, id="background"),
+            pytest.param(
+                "_execute_code_with_promotion",
+                "start_promoted_execution_for_session",
+                {"promotion_threshold_s": 1.0},
+                id="promotion",
+            ),
+        ],
+    )
+    async def test_validation_does_not_block_event_loop(self, server, monkeypatch, executor, kernel_executor, kwargs):
+        started = threading.Event()
+        release = threading.Event()
+        request_context = ContextVar("validation_request_context")
+        request_context.set("request")
+        execute = AsyncMock()
+        monkeypatch.setattr(server.session_manager, kernel_executor, execute)
+
+        def validate(code):
+            assert request_context.get() == "request"
+            started.set()
+            release.wait(timeout=5)
+            return False, "validation rejected"
+
+        monkeypatch.setattr(server, "validate_code", validate)
+
+        async def submit():
+            if executor == "_execute_code_background":
+                with pytest.raises(ValueError, match="validation rejected"):
+                    await server._execute_code_background("pass", timeout=10)
+            else:
+                result = await getattr(server, executor)("pass", timeout=10, **kwargs)
+                assert result.success is False
+                assert result.error == "validation rejected"
+
+        task = asyncio.create_task(submit())
+        try:
+            assert await asyncio.wait_for(asyncio.to_thread(started.wait, 5), timeout=6)
+            assert not task.done(), "The event loop was blocked until validation returned"
+            execute.assert_not_awaited()
+        finally:
+            release.set()
+            await task
+        execute.assert_not_awaited()
+
+
+class TestExecutionInterpreterGrammar:
+    @pytest.fixture
+    def python312(self):
+        python = shutil.which("python3.12")
+        if python is None:
+            pytest.skip("Python 3.12 is not installed")
+        return Path(python)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "type Alias = int",
+            "def identity[T](value: T) -> T:\n    return value",
+            'value = f"{dict(key="value")}"',
+        ],
+    )
+    def test_python312_syntax_accepted(self, server, python312, code):
+        server._python_executable = python312
+        assert server.validate_code(code) == (True, None)
+
+    def test_python312_large_integer_accepted(self, server, python312):
+        server._python_executable = python312
+        code = "type Alias = int\nvalue = 0x" + "f" * 4096
+        assert server.validate_code(code) == (True, None)
+
+    def test_python312_deep_addition_accepted(self, server, python312):
+        server._python_executable = python312
+        code = "value = " + " + ".join(["1"] * 2000)
+        assert server.validate_code(code) == (True, None)
+
+    def test_python312_deep_concatenation_preserves_policy(self, server, python312):
+        server._python_executable = python312
+        code = "path = " + " + ".join(["''"] * 2000 + ["'.'", "'.'"])
+        ok, msg = server.validate_code(code)
+        assert ok is False
+        assert "traversal" in msg
+
+    @pytest.mark.parametrize(
+        "code,expected",
+        [
+            ("import subprocess", "not allowed"),
+            ("import os as operating\nlisting = operating.listdir\nlisting('.')", "not allowed"),
+            ("path = '/etc/data.csv'", "outside the allowed"),
+            ("type Restricted = '/etc/data.csv'", "outside the allowed"),
+            ("def annotated[T: '/etc/data.csv']():\n    pass", "outside the allowed"),
+            ("!echo example", "SyntaxError"),
+            ("return 1", "SyntaxError"),
+        ],
+    )
+    def test_policy_applied_to_python312_syntax(self, server, python312, code, expected):
+        server._python_executable = python312
+        ok, msg = server.validate_code(f"type Alias = int\n{code}")
+        assert ok is False
+        assert expected in msg
+
+    def test_configured_policy_preserved(self, server, python312):
+        server._python_executable = python312
+        server._BLOCKED_MODULES = {"math"}
+        ok, msg = server.validate_code("type Alias = int\nimport math")
+        assert ok is False
+        assert "not allowed" in msg
+        server._ALLOWED_PATH_PREFIXES = ("/custom",)
+        assert server.validate_code("type Alias = int\npath = '/custom/data.csv'") == (True, None)
+
+    def test_older_interpreter_rejects_new_syntax(self, server):
+        python = shutil.which("python3.11")
+        if python is None:
+            pytest.skip("Python 3.11 is not installed")
+        server._python_executable = Path(python)
+        ok, msg = server.validate_code("type Alias = int")
+        assert ok is False
+        assert "SyntaxError" in msg
+
+    def test_unavailable_interpreter_does_not_fall_back(self, server, tmp_path):
+        server._python_executable = tmp_path / "missing-python"
+        ok, msg = server.validate_code("print('hello')")
+        assert ok is False
+        assert "execution interpreter" in msg
+
+    def test_interpreter_timeout_rejected(self, server, monkeypatch, tmp_path):
+        server._python_executable = tmp_path / "python"
+
+        def timed_out(*args, **kwargs):
+            raise syntax_validation.subprocess.TimeoutExpired(cmd="python", timeout=10)
+
+        monkeypatch.setattr(syntax_validation.subprocess, "run", timed_out)
+        ok, msg = server.validate_code("print('hello')")
+        assert ok is False
+        assert "execution interpreter" in msg
+
+    @pytest.mark.parametrize(
+        "node_name,field,value",
+        [
+            ("Str", "s", "λ é 日本語"),
+            ("Bytes", "s", b"\x00\xff"),
+            ("Num", "n", 42),
+            ("Num", "n", 1.25),
+            ("Num", "n", 2j),
+            ("NameConstant", "value", True),
+            ("NameConstant", "value", False),
+            ("NameConstant", "value", None),
+            ("Ellipsis", None, Ellipsis),
+        ],
+    )
+    def test_legacy_literals_normalized_without_aliases(self, monkeypatch, node_name, field, value):
+        fields = {} if field is None else {field: value}
+        legacy_type = type(node_name, (ast.expr,), {"_fields": tuple(fields)})
+        legacy = legacy_type(**fields, lineno=2, col_offset=4)
+        payload = json.loads(json.dumps(syntax_validation._encode_tree(legacy)))
+        monkeypatch.delattr(ast, node_name, raising=False)
+
+        restored = syntax_validation._decode_tree(payload)
+
+        assert isinstance(restored, ast.Constant)
+        assert restored.value == value
+        assert type(restored.value) is type(value)
+        assert restored.lineno == 2
+        assert restored.col_offset == 4
+
+    @pytest.mark.parametrize(
+        "code,expected",
+        [
+            ("open('/etc/data.csv')", "outside the allowed"),
+            ("path = f'/etc/{name}'", "outside the allowed"),
+            ("path = '.' + '.'", "traversal"),
+            ("display = f'{done}/{total}'", None),
+        ],
+    )
+    def test_legacy_strings_preserve_policy_without_aliases(self, server, monkeypatch, code, expected):
+        payload = syntax_validation._encode_tree(ast.parse(code))
+        for record in payload["nodes"]:
+            if record.get("node") == "Constant":
+                record["node"] = "Str"
+                record["fields"] = {"s": record["fields"]["value"]}
+        monkeypatch.delattr(ast, "Str", raising=False)
+        restored = syntax_validation._decode_tree(payload)
+        monkeypatch.setattr(code_execution, "parse_code", lambda *_: restored)
+
+        ok, msg = server.validate_code(code)
+
+        if expected is None:
+            assert (ok, msg) == (True, None)
+        else:
+            assert ok is False
+            assert expected in msg
+
+    def test_legacy_argument_nodes_preserve_policy(self, server, monkeypatch):
+        code = "def helper(value='/etc/data.csv'):\n    return value"
+        tree = ast.parse(code)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.arguments):
+                del node.posonlyargs
+        restored = syntax_validation._decode_tree(syntax_validation._encode_tree(tree))
+        monkeypatch.setattr(code_execution, "parse_code", lambda *_: restored)
+
+        ok, msg = server.validate_code(code)
+        assert ok is False
+        assert "outside the allowed" in msg
+
+
+# =====================================================================
+# Public execution integration
+# =====================================================================
+
+
+class TestPublicExecutionValidation:
+    @pytest.fixture
+    async def public_execution(self, server, monkeypatch):
+        session_id = server.session_manager.create_session(
+            data={}, user_identity="test", user_token="test", token_claims={}
+        )
+        session = server.session_manager.get_session(session_id)
+        kernel = AsyncMock(return_value=("ok", "", True, [], []))
+        monkeypatch.setattr(server, "_get_or_create_session", AsyncMock(return_value=session))
+        monkeypatch.setattr(server, "_inject_tool_proxies", AsyncMock(return_value=None))
+        monkeypatch.setattr(server.session_manager, "execute_code_for_session", kernel)
+        monkeypatch.setattr(
+            session.data_manager, "get_cache_path", AsyncMock(return_value=Path("/tmp/cache/example.csv"))
+        )
+        try:
+            yield code_execution.build_tool(server), session, kernel
+        finally:
+            await server.session_manager.aclose_session(session_id)
+
+    async def test_no_host_parser(self, public_execution, monkeypatch):
+        execute, _, kernel = public_execution
+        code = "value = 1"
+        original_parse = ast.parse
+
+        def unexpected_parse(source, *args, **kwargs):
+            if source == code:
+                raise AssertionError("Submitted code must not be parsed in the server process")
+            return original_parse(source, *args, **kwargs)
+
+        with monkeypatch.context() as host_parser:
+            host_parser.setattr(ast, "parse", unexpected_parse)
+            payload = json.loads(await execute(None, code))
+
+        assert payload["success"] is True
+        kernel.assert_awaited_once()
+
+    async def test_configured_grammar_resolves_assets(self, server, public_execution):
+        python = shutil.which("python3.12")
+        if python is None:
+            pytest.skip("Python 3.12 is not installed")
+        server._python_executable = Path(python)
+        execute, session, kernel = public_execution
+
+        payload = json.loads(await execute(None, "type Alias = int\npath = '<blob>example</blob>'"))
+
+        assert payload["success"] is True
+        session.data_manager.get_cache_path.assert_awaited_once_with("<blob>example</blob>")
+        assert "<blob>example</blob>" not in kernel.await_args.kwargs["code"]
+
+    async def test_session_future_grammar_resolves_assets(self, server, public_execution, monkeypatch):
+        flags = __future__.barry_as_FLUFL.compiler_flag
+        monkeypatch.setattr(server.session_manager, "get_compiler_flags_for_session", AsyncMock(return_value=flags))
+        execute, session, kernel = public_execution
+
+        payload = json.loads(await execute(None, "assert 1 <> 2\npath = '<blob>example</blob>'"))
+
+        assert payload["success"] is True, payload.get("error")
+        session.data_manager.get_cache_path.assert_awaited_once_with("<blob>example</blob>")
+        assert "<blob>example</blob>" not in kernel.await_args.kwargs["code"]
+        assert "1 <> 2" in kernel.await_args.kwargs["code"]
+        ok, error = server.validate_code("assert 1 <> 2")
+        assert ok is False
+        assert "SyntaxError" in error
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "path = f\"{'<blob>example</blob>'}\"",
+            "π = f\"λ {str('<blob>example</blob>')}\"",
+            'path = f"""{(\n\'<blob>\'\n\'example</blob>\'\n)}"""',
+        ],
+    )
+    @pytest.mark.parametrize("python_version", ["python3.6", "python3.7"])
+    async def test_legacy_fstring_assets(self, server, public_execution, code, python_version):
+        python = shutil.which(python_version)
+        if python is None:
+            pytest.skip(f"{python_version} is not installed")
+        server._python_executable = Path(python)
+        execute, session, kernel = public_execution
+
+        payload = json.loads(await execute(None, code))
+
+        assert payload["success"] is True, payload.get("error")
+        session.data_manager.get_cache_path.assert_awaited_once_with("<blob>example</blob>")
+        assert "<blob>" not in kernel.await_args.kwargs["code"]
+
+    @pytest.mark.parametrize("execution_mode", ["sync", "async_only", "adaptive"])
+    async def test_invalid_future_import_does_not_resolve_assets(self, server, public_execution, execution_mode):
+        server.server_config.execution_mode = execution_mode
+        execute, session, kernel = public_execution
+
+        payload = json.loads(await execute(None, "path = '<blob>example</blob>'\nfrom __future__ import annotations"))
+
+        assert payload["success"] is False
+        assert "SyntaxError" in payload["error"]
+        assert "line 2" in payload["error"]
+        session.data_manager.get_cache_path.assert_not_awaited()
+        kernel.assert_not_awaited()
+
+    async def test_public_compilation_memory_budget(self, public_execution, monkeypatch):
+        execute, _, kernel = public_execution
+        monkeypatch.setattr(syntax_validation, "_VALIDATION_MEMORY_LIMIT_BYTES", 32 * 1024 * 1024)
+
+        payload = json.loads(await execute(None, "value = " + repr("x" * (8 * 1024 * 1024))))
+
+        assert payload["success"] is False
+        assert "memory budget" in payload["error"]
+        assert "operator" not in payload["error"]
+        kernel.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        "prologue",
+        [
+            "from __future__ import annotations\n",
+            '"""module docs"""\nfrom __future__ import (annotations,)\nfrom __future__ import division\n',
+            '"module docs"; from __future__ import annotations; ',
+            '"λ\u2028docs"; from __future__ import annotations; ',
+        ],
+    )
+    async def test_asset_preamble_preserves_future_imports(self, public_execution, prologue):
+        execute, _, kernel = public_execution
+
+        payload = json.loads(await execute(None, prologue + "path = '<blob>example</blob>'"))
+
+        assert payload["success"] is True
+        kernel.assert_awaited_once()
+
+    async def test_configured_deep_expression(self, server, public_execution):
+        python = shutil.which("python3.12")
+        if python is None:
+            pytest.skip("Python 3.12 is not installed")
+        server._python_executable = Path(python)
+        execute, _, kernel = public_execution
+
+        payload = json.loads(await execute(None, "value = " + " + ".join(["1"] * 3000)))
+
+        assert payload["success"] is True
+        kernel.assert_awaited_once()
+
+    async def test_extraction_does_not_block_event_loop(self, public_execution, monkeypatch):
+        execute, _, kernel = public_execution
+        started = threading.Event()
+        release = threading.Event()
+        request_context = ContextVar("extraction_request_context")
+        request_context.set("request")
+
+        def extract(*args, **kwargs):
+            assert request_context.get() == "request"
+            started.set()
+            release.wait(timeout=5)
+            raise ValueError("extraction rejected")
+
+        monkeypatch.setattr(code_execution, "extract_references", extract)
+        task = asyncio.create_task(execute(None, "value = 1"))
+        try:
+            assert await asyncio.wait_for(asyncio.to_thread(started.wait, 5), timeout=6)
+            assert not task.done(), "Asset extraction blocked the server event loop"
+            kernel.assert_not_awaited()
+        finally:
+            release.set()
+            await task
 
 
 # =====================================================================

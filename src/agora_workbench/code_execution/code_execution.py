@@ -2,12 +2,15 @@
 
 import ast
 import asyncio
+import io
 import json
 import logging
 import os
+import subprocess
 import sys
 from collections import deque
-from typing import Any, Awaitable, Callable, Optional, TYPE_CHECKING
+from contextvars import ContextVar
+from typing import Any, Awaitable, Callable, Iterable, Optional, TYPE_CHECKING
 
 from fastapi import HTTPException
 from fastmcp import Context
@@ -20,9 +23,11 @@ from .code_extraction import (
     build_asset_preamble,
     extract_references,
     generate_safe_varname,
+    insert_asset_preamble,
     replace_literals_in_source,
 )
-from .sessions import get_current_user_identity, set_current_session
+from .sessions import get_current_session_id, get_current_user_identity, set_current_session
+from .syntax_validation import parse_code
 
 if TYPE_CHECKING:
     from . import CodeExecutionServer
@@ -30,6 +35,7 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 
 _MAX_AGENT_FAILED_TOOL_CALLS = 8
+_VALIDATION_FUTURE_FLAGS: ContextVar[int] = ContextVar("validation_future_flags", default=0)
 
 
 # block file system calls that agent might use to cross session isolation boundary
@@ -186,6 +192,9 @@ _BLOCKED_MODULES: set[str] = {
 # /tmp covers the data-lake temp directories
 _ALLOWED_PATH_PREFIXES: tuple[str, ...] = ("/tmp",)
 
+_VALIDATION_DEPTH_ERROR = "Code is too deeply nested to validate. Simplify the expression and try again."
+_VALIDATION_MEMORY_ERROR = "Code exceeds the validation memory budget. Simplify the code and try again."
+
 
 def _saved_files_for_event(server: "CodeExecutionServer", session_id: str, artifacts: list[dict]) -> list[dict]:
     """Build saved-file metadata (name, mime, direct download URL) for the activity event.
@@ -300,6 +309,52 @@ def _absolute_path_error(val: str, allowed_prefixes: "tuple[str, ...]") -> str:
     )
 
 
+async def _run_validation(server: "CodeExecutionServer", validate: Callable, *args):
+    """Snapshot kernel grammar without changing synchronous subclass hooks."""
+    session_id = get_current_session_id()
+    flags = 0
+    if session_id is not None:
+        try:
+            flags = await server.session_manager.get_compiler_flags_for_session(session_id)
+        except ValueError:
+            raise
+        except Exception as exc:
+            LOGGER.warning("Unable to read kernel compiler state", exc_info=True)
+            raise ValueError("Unable to read the execution kernel's compiler state.") from exc
+    token = _VALIDATION_FUTURE_FLAGS.set(flags)
+    try:
+        return await asyncio.to_thread(validate, *args)
+    finally:
+        _VALIDATION_FUTURE_FLAGS.reset(token)
+
+
+async def validate_code_async(server: "CodeExecutionServer", code: str) -> tuple[bool, Optional[str]]:
+    try:
+        return await _run_validation(server, server.validate_code, code)
+    except ValueError as exc:
+        return False, str(exc)
+
+
+def _parse_code_for_validation(server: "CodeExecutionServer", code: str) -> ast.Module:
+    if not code or not code.strip():
+        raise ValueError("Code cannot be empty")
+    try:
+        return parse_code(code, server._python_executable, _VALIDATION_FUTURE_FLAGS.get())
+    except SyntaxError as exc:
+        raise ValueError(
+            f"Code must be valid Python. SyntaxError: {exc}. IPython magics and shell escapes are not supported."
+        ) from exc
+    except RecursionError as exc:
+        raise ValueError(_VALIDATION_DEPTH_ERROR) from exc
+    except MemoryError as exc:
+        raise ValueError(_VALIDATION_MEMORY_ERROR) from exc
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        LOGGER.warning("Code validation failed with the execution interpreter", exc_info=True)
+        raise ValueError(
+            "Unable to validate code with the execution interpreter. Contact the server operator."
+        ) from exc
+
+
 def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optional[str]]:
     """
     Validate code before execution.
@@ -307,6 +362,9 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
         This is best-effort screening of authorized agent-written Python,
         not a security sandbox for hostile code. Runtime filesystem access
         is governed by the kernel's OS permissions, not these source checks.
+
+        Only Python that compiles with the configured execution interpreter
+        is accepted. IPython magics and shell escapes are not supported.
 
         This implementation performs three layers of screening:
 
@@ -333,16 +391,20 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
             ``(True, None)`` when the code is acceptable, or
             ``(False, error_message)`` describing the violation.
     """
-    if not code or not code.strip():
-        return False, "Code cannot be empty"
+    try:
+        return _validate_code(server, code)
+    except RecursionError:
+        return False, _VALIDATION_DEPTH_ERROR
+    except MemoryError:
+        return False, _VALIDATION_MEMORY_ERROR
 
+
+def _validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optional[str]]:
     # --- AST-based analysis ---
     try:
-        tree = ast.parse(code)
-    except SyntaxError:
-        # Let the kernel report the syntax error with a proper traceback;
-        # do not block execution here.
-        return True, None
+        tree = _parse_code_for_validation(server, code)
+    except ValueError as exc:
+        return False, str(exc)
 
     blocked_calls = server._BLOCKED_FS_CALLS
     blocked_dangerous_calls = getattr(server, "_BLOCKED_DANGEROUS_CALLS", set())
@@ -411,6 +473,7 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
                 if isinstance(n.func.value, ast.Constant) and n.func.value.value == "/":
                     safe_slash_ids.add(id(n.func.value))
 
+    static_strings: _StaticStringCache = {}
     for node in ast.walk(tree):
         if blocked_kernel_accessors and _references_kernel_control(node, tainted_vars, blocked_kernel_accessors):
             return False, agent_guidance.redirect(
@@ -527,7 +590,7 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
             # controls presentation; it is not a standalone path expression.
             if id(node) in fstring_format_spec_ids:
                 continue
-            for candidate in _extract_dynamic_path_candidates(node, module_aliases):
+            for candidate in _extract_dynamic_path_candidates(node, module_aliases, static_strings):
                 val = candidate.strip()
                 if _contains_parent_traversal(val):
                     return False, agent_guidance.redirect(
@@ -1220,49 +1283,87 @@ def _resolve_rhs_sources(node: ast.AST, tainted: dict[str, set[str]]) -> set[str
     return set()
 
 
-def _resolve_static_string(node: ast.AST) -> Optional[str]:
+class _StringFragments:
+    """Share cached concatenation prefixes without copying their contents."""
+
+    __slots__ = ("parts",)
+
+    def __init__(self, parts: "Iterable[str | _StringFragments]") -> None:
+        self.parts = tuple(parts)
+
+
+_StaticStringCache = dict[ast.AST, str | _StringFragments | None]
+
+
+def _resolve_static_string(node: ast.AST, cache: Optional[_StaticStringCache] = None) -> Optional[str]:
     """Best-effort static resolution for common string-construction patterns."""
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value
-
-    if isinstance(node, ast.JoinedStr):
-        # Keep structure while marking unknown runtime fragments.
-        parts: list[str] = []
-        for value in node.values:
-            if isinstance(value, ast.Constant) and isinstance(value.value, str):
-                parts.append(value.value)
-            elif isinstance(value, ast.FormattedValue):
-                parts.append("{expr}")
+    cache = {} if cache is None else cache
+    pending = [(node, False)]
+    while pending:
+        current, ready = pending.pop()
+        if current in cache:
+            continue
+        resolved: str | _StringFragments | None = None
+        children: list[ast.AST] = []
+        if isinstance(current, ast.Constant) and isinstance(current.value, str):
+            resolved = current.value
+        elif isinstance(current, ast.JoinedStr):
+            # Keep structure while marking unknown runtime fragments.
+            parts: list[str] = []
+            for value in current.values:
+                if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                    parts.append(value.value)
+                elif isinstance(value, ast.FormattedValue):
+                    parts.append("{expr}")
+                else:
+                    break
             else:
-                return None
-        return "".join(parts)
+                resolved = _StringFragments(parts)
+        elif isinstance(current, ast.BinOp):
+            if isinstance(current.op, ast.Add):
+                children = [current.left, current.right]
+            elif isinstance(current.op, ast.Mod):
+                children = [current.left]
+        elif (
+            isinstance(current, ast.Call) and isinstance(current.func, ast.Attribute) and current.func.attr == "format"
+        ):
+            children = [current.func.value]
 
-    if isinstance(node, ast.BinOp):
-        if isinstance(node.op, ast.Add):
-            # Handle literal concatenation like '/etc' + '/passwd'.
-            left = _resolve_static_string(node.left)
-            right = _resolve_static_string(node.right)
-            if left is not None and right is not None:
-                return left + right
-        if isinstance(node.op, ast.Mod):
-            # Treat "'/etc/%s' % name" as a path rooted at '/etc/'.
-            left = _resolve_static_string(node.left)
-            if left is not None:
-                return left
+        if children:
+            if not ready:
+                pending.append((current, True))
+                pending.extend((child, False) for child in children)
+                continue
+            values = [cache[child] for child in children]
+            if all(value is not None for value in values):
+                resolved = (
+                    values[0] if len(values) == 1 else _StringFragments(value for value in values if value is not None)
+                )
+        cache[current] = resolved
 
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format":
-        base = _resolve_static_string(node.func.value)
-        if base is not None:
-            return base
+    resolved = cache[node]
+    if not isinstance(resolved, _StringFragments):
+        return resolved
+    chunks: list[str] = []
+    fragments: list[str | _StringFragments] = [resolved]
+    while fragments:
+        fragment = fragments.pop()
+        if isinstance(fragment, str):
+            chunks.append(fragment)
+        else:
+            fragments.extend(reversed(fragment.parts))
+    return "".join(chunks)
 
-    return None
 
-
-def _extract_dynamic_path_candidates(node: ast.AST, module_aliases: dict[str, set[str]]) -> list[str]:
+def _extract_dynamic_path_candidates(
+    node: ast.AST,
+    module_aliases: dict[str, set[str]],
+    cache: Optional[_StaticStringCache] = None,
+) -> list[str]:
     """Extract path-like string candidates from dynamic expressions."""
     candidates: list[str] = []
 
-    resolved = _resolve_static_string(node)
+    resolved = _resolve_static_string(node, cache)
     if resolved is not None:
         candidates.append(resolved)
 
@@ -1273,7 +1374,7 @@ def _extract_dynamic_path_candidates(node: ast.AST, module_aliases: dict[str, se
             if isinstance(base_obj, ast.Name):
                 canonical = module_aliases.get(base_obj.id, {base_obj.id})
                 if "os" in canonical:
-                    part_values = [_resolve_static_string(arg) for arg in node.args]
+                    part_values = [_resolve_static_string(arg, cache) for arg in node.args]
                     if part_values and part_values[0] is not None:
                         joined = part_values[0]
                         for part in part_values[1:]:
@@ -1506,7 +1607,8 @@ def build_tool(server: "CodeExecutionServer") -> "Callable[..., Awaitable[str]]"
             # Single-pass extraction: refs is the deduplicated list,
             # all_occurrences maps each value to every matching AST node,
             # code_names is the set of all identifiers in user code.
-            refs, all_occurrences, code_names = extract_references(code)
+            tree = await _run_validation(server, _parse_code_for_validation, server, code)
+            refs, all_occurrences, code_names = await asyncio.to_thread(extract_references, tree)
 
             preamble_lines: list[str] = []
             all_replacements: list[tuple[ast.Constant, str]] = []
@@ -1534,7 +1636,7 @@ def build_tool(server: "CodeExecutionServer") -> "Callable[..., Awaitable[str]]"
                     all_replacements.append((occ_node, var_name))
 
             if all_replacements:
-                source_lines = code.splitlines(keepends=True)
+                source_lines = io.StringIO(code, newline="").readlines()
                 source_lines = replace_literals_in_source(source_lines, all_replacements)
                 code = "".join(source_lines)
 
@@ -1543,7 +1645,7 @@ def build_tool(server: "CodeExecutionServer") -> "Callable[..., Awaitable[str]]"
                 if has_assets:
                     preamble_lines.insert(0, ASSET_PATHLIB_IMPORT)
                 preamble = "\n".join(preamble_lines) + "\n\n"
-                code = preamble + code
+                code = insert_asset_preamble(code, preamble, tree)
 
             suspend_request_snapshot = getattr(
                 getattr(catalog_binding, "resolver", None),
