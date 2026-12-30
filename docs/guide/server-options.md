@@ -389,7 +389,7 @@ Supported proofs include builtin literals, preceding unconditional lexical
 bindings (including fixed literal tuple/list unpacking), unambiguous absolute
 module imports, and a small catalog of known string and
 Path results (including string-valued `name`, `stem`, `suffix`, `drive`, `root`,
-and `anchor` properties). Unrelated scopes do not shadow these bindings.
+and `anchor` properties). Unrelated scopes do not shadow these receiver bindings.
 Conflicting reference writes or bindings invalidate a proof; a later explicit
 builtin value can establish a fresh data proof after a wildcard import.
 Attribute writes also invalidate aliases of the changed module or object.
@@ -402,6 +402,22 @@ validation only reads the prepared table and remains conservative when it is
 unavailable. Concurrent warm/startup calls share serialized initialization;
 readiness is published only after metadata probing and asset provisioning
 finish. Cancelled or failed attempts leave initialization retryable.
+
+Receiver and local-helper proofs are lexical, but restricted-callable provenance
+is accumulated conservatively across the submitted cell. Reusing an alias from
+an unrelated scope can still reject an imported callable that has no supported
+positive proof. Use distinct alias names for independent imported callables;
+proven builtin receivers and scope-proven local helpers retain their supported
+exemptions. This does not exempt calls inside a helper's body.
+
+If interpreter export discovery fails, initialization can still finish, but
+wildcard imports cannot establish which previous helpers or receiver bindings
+they leave unchanged. Valid cells relying on those exemptions may be rejected.
+Prefer explicit imports and fresh stable bindings instead of wildcard imports.
+Check that the configured interpreter starts in isolated, stdlib-only mode;
+after repairing its startup, restart the Workbench server to refresh cached
+export metadata. Missing metadata never grants a screening exemption.
+
 Relative imports do not earn standard-library proofs. Same-cell
 scope-proven local functions and lambdas retain their bare-call compatibility.
 
