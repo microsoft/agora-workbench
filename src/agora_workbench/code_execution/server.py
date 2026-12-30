@@ -3752,8 +3752,9 @@ else:
         async def object_transfer_receive(request: Request):
             """Receive a serialized object from another MCP server.
 
-            Requires protocol v2 headers with the transfer metadata, decoded size,
-            and checksum, plus a compact streaming JSON body with:
+            Requires Content-Type: application/json and protocol v2 headers with
+            the transfer metadata, decoded size, and checksum, plus a compact
+            streaming JSON body with:
                 - variable_name (str): Python variable name to assign in the kernel namespace
                 - data (str): Base64-encoded serialized object bytes
                 - session_id (str, optional): Target session ID (uses first active
@@ -3830,6 +3831,12 @@ else:
                 return JSONResponse(
                     {"success": False, "error": str(exc)},
                     status_code=400,
+                )
+            content_types = request.headers.getlist("content-type")
+            if len(content_types) != 1 or content_types[0].split(";", 1)[0].strip().lower() != "application/json":
+                return JSONResponse(
+                    {"success": False, "error": "Object transfer requires Content-Type: application/json."},
+                    status_code=415,
                 )
             stage_directory: Path | None = None
             stage_directory_fd: int | None = None
