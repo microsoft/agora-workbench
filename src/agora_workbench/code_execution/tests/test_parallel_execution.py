@@ -267,6 +267,110 @@ async def test_parallel_execute_for_session_returns_results(test_server):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("parent_future", [False, True])
+@pytest.mark.parametrize(
+    "prologue",
+    [
+        '"""module docs"""\nfrom __future__ import annotations\n',
+        '"λ docs"; from __future__ import (annotations,);\n',
+    ],
+)
+async def test_parallel_inputs_preserve_future_imports(test_server, parent_future, prologue):
+    parent_id = test_server.session_manager.create_session(
+        data={}, user_identity="test_user", user_token="test-token", token_claims={}
+    )
+    parent = test_server.session_manager.get_session(parent_id)
+    code = prologue + (
+        "try:\n    current_value = value\nexcept NameError:\n    current_value = 7\n"
+        "def label(argument: Missing): pass\n"
+        "assert current_value != 0\n"
+        "result = {'value': current_value, 'annotation': label.__annotations__['argument']}"
+    )
+    try:
+        if parent_future:
+            initial = await test_server.execute_code_with_session(
+                "from __future__ import barry_as_FLUFL", timeout=10, session_id=parent_id
+            )
+            assert initial.success is True, initial.error
+        launched = await test_server._parallel_execute_for_session(
+            parent_session=parent,
+            code=code,
+            inputs=[{}, {"value": 3}],
+            timeout=20,
+            result_variable="result",
+        )
+        await asyncio.gather(*(test_server._parallel_jobs[job["job_id"]]["task"] for job in launched["jobs"]))
+        status = await test_server._check_batch_payload(launched["batch_id"])
+
+        assert status["jobs"][0]["status"] == "completed", status["jobs"][0].get("execution")
+        assert status["jobs"][0]["result"] == {"value": 7, "annotation": "Missing"}
+        assert status["jobs"][1]["status"] == "completed", status["jobs"][1].get("execution")
+        assert status["jobs"][1]["result"] == {"value": 3, "annotation": "Missing"}
+        assert status["status"] == "completed"
+    finally:
+        await test_server.session_manager.aclose_session(parent_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["", " \n\t"])
+async def test_parallel_inputs_preserve_blank_templates(test_server, code):
+    parent_id = test_server.session_manager.create_session(
+        data={}, user_identity="test_user", user_token="test-token", token_claims={}
+    )
+    parent = test_server.session_manager.get_session(parent_id)
+    try:
+        launched = await test_server._parallel_execute_for_session(
+            parent_session=parent,
+            code=code,
+            inputs=[{"result": 3}],
+            timeout=20,
+            result_variable="result",
+        )
+        await asyncio.gather(*(test_server._parallel_jobs[job["job_id"]]["task"] for job in launched["jobs"]))
+        status = await test_server._check_batch_payload(launched["batch_id"])
+
+        assert status["jobs"][0]["status"] == "completed", status["jobs"][0].get("execution")
+        assert status["jobs"][0]["result"] == 3
+    finally:
+        await test_server.session_manager.aclose_session(parent_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "code,input_values,error",
+    [
+        ("value = 1\nfrom __future__ import annotations\ncandidate = value", {"value": 3}, "SyntaxError"),
+        ("from __future__ import annotations\nimport os\nos.listdir('.')", {"value": 3}, "not allowed"),
+        ("from __future__ import annotations\ncandidate = value", {"value": "/etc/private.csv"}, "outside the allowed"),
+    ],
+)
+async def test_parallel_future_bindings_preserve_validation(test_server, code, input_values, error):
+    parent_id = test_server.session_manager.create_session(
+        data={}, user_identity="test_user", user_token="test-token", token_claims={}
+    )
+    parent = test_server.session_manager.get_session(parent_id)
+    try:
+        launched = await test_server._parallel_execute_for_session(
+            parent_session=parent,
+            code=code,
+            inputs=[input_values],
+            timeout=20,
+            result_variable="candidate",
+            export_variable="candidate",
+        )
+        await asyncio.gather(*(test_server._parallel_jobs[job["job_id"]]["task"] for job in launched["jobs"]))
+        status = await test_server._check_batch_payload(launched["batch_id"])
+
+        assert status["failed"] == 1
+        assert status["completed"] == 0
+        assert status["jobs"][0]["status"] == "failed"
+        assert error in status["jobs"][0]["execution"]["error"]
+        assert status["jobs"][0]["export"] == {"status": "skipped", "reason": "execution_failed"}
+    finally:
+        await test_server.session_manager.aclose_session(parent_id)
+
+
+@pytest.mark.asyncio
 async def test_parallel_execute_cancellation(test_server):
     """Cancel a running batch and assert all jobs are cancelled and sessions closed."""
     parent_session_id = test_server.session_manager.create_session(

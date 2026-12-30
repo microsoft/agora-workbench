@@ -30,6 +30,7 @@ from . import environment_builders
 from . import asset_provisioner
 from . import code_execution as execution_defaults
 from . import batch_exports
+from .code_extraction import insert_asset_preamble
 from .sidecar import SidecarManager
 from .code_execution_models import (
     CodeExecutionResult,
@@ -2392,8 +2393,8 @@ print(__agora_json__.dumps(__agora_ns__, sort_keys=True))
             payload["namespace_error"] = namespace_error
         return payload
 
-    def _build_parallel_code(self, code: str, input_values: dict[str, Any]) -> str:
-        """Inject input values into a code template."""
+    def _build_parallel_input_bindings(self, input_values: dict[str, Any]) -> str:
+        """Prepare input bindings before creating any child sessions."""
         lines: list[str] = []
         for key, value in input_values.items():
             if not isinstance(key, str) or not key.isidentifier() or keyword.iskeyword(key):
@@ -2402,7 +2403,7 @@ print(__agora_json__.dumps(__agora_ns__, sort_keys=True))
                 )
             lines.append(f"{key} = {value!r}")
 
-        return f"{chr(10).join(lines)}\n\n{code}" if lines else code
+        return f"{chr(10).join(lines)}\n\n" if lines else ""
 
     async def _capture_result_variable(self, session_id: str, result_variable: str) -> Any:
         """Capture a result variable from a completed session."""
@@ -2447,6 +2448,7 @@ else:
         job_id: str,
         session_id: str,
         code: str,
+        input_bindings: str,
         timeout: int,
         result_variable: str,
         batch_id: str,
@@ -2469,7 +2471,19 @@ else:
                 session = self.session_manager.get_session(session_id)
                 set_current_session(session)
                 await self._inject_tool_proxies(session_id)
-                result = await self._execute_code_with_tracing(code=code, timeout=timeout)
+                result = None
+                if input_bindings and not code.strip():
+                    code = input_bindings + code
+                elif input_bindings:
+                    try:
+                        tree = await execution_defaults._run_validation(
+                            self, execution_defaults._parse_code_for_validation, self, code
+                        )
+                        code = insert_asset_preamble(code, input_bindings, tree)
+                    except ValueError as exc:
+                        result = CodeExecutionResult(success=False, error=str(exc))
+                if result is None:
+                    result = await self._execute_code_with_tracing(code=code, timeout=timeout)
                 self.session_manager.update_session(session_id, session)
 
                 payload = await self._capture_result_variable(session_id, result_variable) if result.success else None
@@ -2855,10 +2869,10 @@ else:
 
         # Pre-validate all inputs before creating any sessions/tasks to avoid
         # orphaned child sessions and partial batch state on validation failure.
-        built_codes: list[str] = []
+        bindings: list[str] = []
         for input_index, input_values in enumerate(inputs):
             try:
-                built_codes.append(self._build_parallel_code(code, input_values))
+                bindings.append(self._build_parallel_input_bindings(input_values))
             except ValueError as exc:
                 raise ValueError(f"Invalid inputs[{input_index}]: {exc}") from exc
 
@@ -2893,7 +2907,7 @@ else:
                     "lifecycle_lock": asyncio.Lock(),
                 }
 
-                for input_index, full_code in enumerate(built_codes):
+                for input_index, input_bindings in enumerate(bindings):
                     child_session_id = self.session_manager.create_session(
                         data={},
                         user_identity=parent_session.user_identity,
@@ -2935,7 +2949,8 @@ else:
                         self._run_parallel_job(
                             job_id=job_id,
                             session_id=child_session_id,
-                            code=full_code,
+                            code=code,
+                            input_bindings=input_bindings,
                             timeout=timeout,
                             result_variable=result_variable,
                             batch_id=batch_id,

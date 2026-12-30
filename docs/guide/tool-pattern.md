@@ -130,10 +130,13 @@ def parse_molecule(smiles: str) -> dict:
     newer hosts that no longer provide their compatibility aliases.
     Public asset extraction reuses the bounded target-interpreter AST rather
     than parsing submitted code on the host. Generated asset bindings are placed
-    after the module docstring and any future imports. On Python 3.6/3.7, source
-    ranges needed for replacements, including literals inside f-string expressions,
-    are recovered inside the same limited worker. Unknown AST node kinds reuse a
-    fallback class within each decode rather than allocating one class per node.
+    after the module docstring and any future imports. Parallel-input bindings
+    follow the same prologue, using each child's target-interpreter AST; the
+    complete assembled code still passes policy screening before execution.
+    On Python 3.6/3.7, source ranges needed for replacements, including literals
+    inside f-string expressions, are recovered inside the same limited worker.
+    Unknown AST node kinds reuse a fallback class within each decode rather than
+    allocating one class per node.
     Follow-up executions use the current kernel's active `__future__` flags;
     these are read with a bounded, silent request without executing submitted
     code, and do not carry over to another session or a restarted kernel. Only
