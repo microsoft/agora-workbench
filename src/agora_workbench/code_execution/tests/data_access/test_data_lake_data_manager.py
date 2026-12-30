@@ -1007,6 +1007,76 @@ class TestLocalAssetPolicy:
             await manager.aclose()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("artifact_type", ["local", "blob"])
+    @pytest.mark.parametrize("cache_before_replacement", [False, True])
+    @pytest.mark.parametrize("fetcher_kind", ["broad", "narrow", "custom"])
+    async def test_cached_source_provenance_preserves_retained_directory_identities(
+        self, tmp_path, artifact_type, cache_before_replacement, fetcher_kind
+    ):
+        approved = tmp_path / "approved"
+        nested = approved / "nested"
+        nested.mkdir(parents=True)
+        source = nested / "source.bin"
+        source.write_bytes(b"original")
+        moved = tmp_path / "moved"
+        original_owner = LocalFileFetcher(allowed_roots=[str(approved)])
+        replacement_owner = None
+
+        def replace_root():
+            approved.rename(moved)
+            nested.mkdir(parents=True)
+            source.write_bytes(b"replacement")
+
+        if not cache_before_replacement:
+            replace_root()
+        roots = [str(nested if fetcher_kind == "narrow" else tmp_path)]
+        manager = DataLakeDataManager(
+            allowed_local_roots=roots,
+            artifact_resolver=_StubResolver({"asset": source.as_uri(), "uncached": source.as_uri()}),
+        )
+        reference = f"<local>{source.as_uri()}</local>" if artifact_type == "local" else "<blob>asset</blob>"
+
+        async def custom_fetch(qualified_name, dest_path):
+            payload = LocalFileFetcher._parse_local_path(qualified_name).read_bytes()
+            dest_path.write_bytes(payload)
+            return len(payload)
+
+        try:
+            with (
+                patch.object(manager._local_fetcher, "fetch_to_file", new=custom_fetch)
+                if fetcher_kind == "custom"
+                else nullcontext()
+            ):
+                cached = await manager.get_cache_path(reference)
+            expected = b"original" if cache_before_replacement else b"replacement"
+            assert cached.read_bytes() == expected
+            if cache_before_replacement:
+                replace_root()
+                if fetcher_kind == "narrow":
+                    with original_owner._read_policy(allow_reserved=False):
+                        fresh = await manager.get_cache_path("<blob>uncached</blob>")
+                        assert fresh.read_bytes() == b"original"
+            else:
+                with original_owner._read_policy(allow_reserved=False), pytest.raises(PermissionError):
+                    await manager._local_fetcher.fetch(source.as_uri())
+            replacement_owner = LocalFileFetcher(allowed_roots=[str(approved)])
+            source.unlink()
+            (moved / "nested" / "source.bin").unlink()
+            for owner, original in ((original_owner, True), (replacement_owner, False)):
+                with owner._read_policy(allow_reserved=False):
+                    if original == cache_before_replacement:
+                        assert await manager.get_cache_path(reference) == cached
+                        assert cached.read_bytes() == expected
+                    else:
+                        with pytest.raises(PermissionError, match="root"):
+                            await manager.get_cache_path(reference)
+        finally:
+            await original_owner.close()
+            if replacement_owner is not None:
+                await replacement_owner.close()
+            await manager.aclose()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("warm_inner_cache", [False, True])
     @pytest.mark.parametrize("custom_inner_io", [False, True])
     async def test_cached_source_provenance_includes_nested_local_reads(

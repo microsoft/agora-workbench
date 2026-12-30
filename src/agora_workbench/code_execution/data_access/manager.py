@@ -49,7 +49,7 @@ from .. import agent_guidance
 from ..types import AssetId
 from .artifact_resolvers import ArtifactResolver, SearchIndexArtifactResolver
 from .credentials import create_storage_credential
-from .fetchers import AssetFetcher, BlobFetcher, LocalFileFetcher
+from .fetchers import AssetFetcher, BlobFetcher, LocalFileFetcher, _LocalReadSource
 
 LOGGER = logging.getLogger(__name__)
 _CATALOG_INTEGRATION_MANAGER_TOKEN = object()
@@ -281,7 +281,7 @@ class DataLakeDataManager:
 
         self._cache_dir = Path(tempfile.mkdtemp(prefix="data_lake_cache_"))
         self._cache_index: dict[tuple[str, str], Path] = {}
-        self._local_cache_sources: dict[Path, frozenset[Path]] = {}
+        self._local_cache_sources: dict[Path, frozenset[_LocalReadSource]] = {}
         self._cache_generation = 0
         self._full_cache_generation = 0
         self._transfer_options = transfer_options or TransferOptions()
@@ -468,7 +468,7 @@ class DataLakeDataManager:
                     raise PermissionError("Cached local source provenance is unavailable.")
                 for local_source in local_sources:
                     if artifact_type == "local":
-                        self._local_fetcher._validate_resolved_path(local_source, allow_reserved=False)
+                        self._local_fetcher._validate_source_provenance(local_source, allow_reserved=False)
                     LocalFileFetcher._validate_read_policy_provenance(local_source)
 
             if generation_scoped:
@@ -572,12 +572,13 @@ class DataLakeDataManager:
             trusted_catalog_reference = self._catalog_managed_revision_access and generation_scoped
             fallback_source = None
             if LocalFileFetcher.is_local_reference(resource_url):
-                fallback_source = (
+                fallback_path = (
                     LocalFileFetcher._parse_local_path(resource_url).resolve()
                     if trusted_catalog_reference and self._catalog_resolved_local_paths
                     else self._local_fetcher._validate_reference(resource_url, allow_reserved=trusted_catalog_reference)
                 )
-                LocalFileFetcher._validate_read_policy_provenance(fallback_source)
+                LocalFileFetcher._validate_read_policy_references(str(fallback_path))
+                fallback_source = LocalFileFetcher._snapshot_read_source(fallback_path)
 
             # Prefer paths captured by inherited opens; custom I/O remains trusted server code.
             with LocalFileFetcher._capture_read_provenance() as local_sources:
@@ -608,7 +609,7 @@ class DataLakeDataManager:
                     if LocalFileFetcher.is_local_reference(resource_url) and not (
                         trusted_catalog_reference and self._catalog_resolved_local_paths
                     ):
-                        self._local_fetcher._validate_resolved_path(
+                        self._local_fetcher._validate_source_provenance(
                             local_source, allow_reserved=trusted_catalog_reference
                         )
                     LocalFileFetcher._validate_read_policy_provenance(local_source)

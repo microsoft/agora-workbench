@@ -149,8 +149,12 @@ In-flight downloads recheck these restrictions after awaited fetches and before
 publishing their cache entries; a rejected new cache file is removed.
 Cache hits check the same inherited root and owner-lifetime restrictions against
 immutable canonical source paths captured during authorized inherited local
-opens, including local sources resolved through blob tags. Cache authorization
-does not re-resolve those paths after symlink or working-directory changes.
+opens, including local sources resolved through blob tags. Provenance also
+captures ancestor-directory identities and compares them with retained roots,
+so replacing a directory cannot authorize bytes from a different directory
+that later occupies its pathname. Cache authorization does not re-resolve those
+paths or reopen source directories after rename, symlink, or working-directory
+changes.
 Each fetch commits a distinct cache file so concurrent downloads cannot replace
 the bytes associated with an earlier source snapshot.
 These checks do not reopen the source, so an authorized cached copy remains

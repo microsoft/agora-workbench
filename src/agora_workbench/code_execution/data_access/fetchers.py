@@ -62,9 +62,15 @@ _LOCAL_READ_POLICIES: ContextVar[tuple[tuple["LocalFileFetcher", bool], ...]] = 
 )
 
 
+@dataclass(frozen=True)
+class _LocalReadSource:
+    path: Path
+    directories: frozenset[tuple[Path, int, int]]
+
+
 @dataclass
 class _LocalReadCapture:
-    sources: set[Path]
+    sources: set[_LocalReadSource]
     active: bool = True
 
 
@@ -623,7 +629,7 @@ class LocalFileFetcher(AssetFetcher):
 
     @staticmethod
     @contextmanager
-    def _capture_read_provenance() -> Iterator[set[Path]]:
+    def _capture_read_provenance() -> Iterator[set[_LocalReadSource]]:
         capture = _LocalReadCapture(set())
         token = _LOCAL_READ_CAPTURES.set((*_LOCAL_READ_CAPTURES.get(), capture))
         try:
@@ -633,10 +639,47 @@ class LocalFileFetcher(AssetFetcher):
             _LOCAL_READ_CAPTURES.reset(token)
 
     @staticmethod
-    def _record_read_provenance(path: Path) -> None:
+    def _record_read_provenance(source: _LocalReadSource) -> None:
         for capture in _LOCAL_READ_CAPTURES.get():
             if capture.active:
-                capture.sources.add(path)
+                capture.sources.add(source)
+
+    @staticmethod
+    def _snapshot_read_source(path: Path, *, parent_fd: int | None = None) -> _LocalReadSource:
+        """Capture directory ancestry from the opened parent when available."""
+        if os.name != "posix":
+            return _LocalReadSource(path, frozenset())
+        flags = (
+            getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY))
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        directory = path.parent
+        if parent_fd is None:
+            for directory in path.parents:
+                try:
+                    current = os.open(directory, flags)
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+                break
+            else:
+                return _LocalReadSource(path, frozenset())
+        else:
+            current = os.dup(parent_fd)
+        identities = set()
+        try:
+            while True:
+                directory_stat = os.fstat(current)
+                identities.add((directory, directory_stat.st_dev, directory_stat.st_ino))
+                if directory == directory.parent:
+                    break
+                next_fd = os.open("..", flags, dir_fd=current)
+                os.close(current)
+                current = next_fd
+                directory = directory.parent
+        finally:
+            os.close(current)
+        return _LocalReadSource(path, frozenset(identities))
 
     async def fetch(self, qualified_name: str) -> bytes:
         """
@@ -800,9 +843,20 @@ class LocalFileFetcher(AssetFetcher):
             fetcher._validate_reference(qualified_name, allow_reserved=allow_reserved)
 
     @staticmethod
-    def _validate_read_policy_provenance(path: Path) -> None:
+    def _validate_read_policy_provenance(source: _LocalReadSource) -> None:
         for fetcher, allow_reserved in _LOCAL_READ_POLICIES.get():
-            fetcher._validate_resolved_path(path, allow_reserved=allow_reserved)
+            fetcher._validate_source_provenance(source, allow_reserved=allow_reserved)
+
+    def _validate_source_provenance(self, source: _LocalReadSource, *, allow_reserved: bool) -> None:
+        self._validate_resolved_path(source.path, allow_reserved=allow_reserved)
+        if os.name == "posix":
+            root_index = next(
+                index for index, root in enumerate(self._allowed_roots) if self._is_within(source.path, root)
+            )
+            root = self._allowed_roots[root_index]
+            device, inode = self._allowed_root_identities[root_index]
+            if (root, device, inode) not in source.directories:
+                raise PermissionError("Local source provenance does not match the retained allowed root.")
 
     def _validate_reference(self, qualified_name: str, *, allow_reserved: bool) -> Path:
         if self._closed:
@@ -896,6 +950,7 @@ class LocalFileFetcher(AssetFetcher):
                     opened_stat = os.fstat(descriptor)
                     if (opened_stat.st_dev, opened_stat.st_ino) != (entry_stat.st_dev, entry_stat.st_ino):
                         raise PermissionError("Local asset identity changed during traversal.")
+                    source = self._snapshot_read_source(path, parent_fd=current)
                 except BaseException:
                     os.close(descriptor)
                     raise
@@ -905,7 +960,7 @@ class LocalFileFetcher(AssetFetcher):
             if not stat.S_ISREG(os.fstat(descriptor).st_mode):
                 raise PermissionError("Local asset must be a regular file.")
             self._check_read_policies(path, descriptor)
-            self._record_read_provenance(path)
+            self._record_read_provenance(source)
         except BaseException:
             os.close(descriptor)
             raise
