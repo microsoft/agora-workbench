@@ -26,7 +26,8 @@ class AuthConfig:
 
 ### No-op (local development)
 
-Disables token validation — accepted requests use a synthetic identity:
+Disables token validation and uses a synthetic identity. Shared browser-origin
+checks still apply:
 
 ```python
 from agora_workbench.code_execution.auth import create_noop_auth_config
@@ -38,7 +39,9 @@ server = CodeExecutionServer(
 ```
 
 Every request uses the configured development identity (`dev-user@dev-tenant`
-by default). Bearer tokens and their identity claims are ignored. All callers
+by default). Bearer tokens and their identity claims are ignored. Set
+`default_user_id` and `default_tenant_id` on `create_noop_auth_config()` to choose
+that fixed identity; token claims cannot override it. All callers
 therefore share one identity; no-op mode cannot provide multi-user ownership
 isolation. Use a validating `AuthConfig` when callers must be distinguished,
 including deployments behind an authenticated reverse proxy.
@@ -125,9 +128,54 @@ For local development without managed identity, use `create_noop_auth_config()` 
 The `AuthMiddleware` (Starlette level) runs on every request:
 
 - **Protected paths**: `/mcp`, `/object-transfer/*` — require valid bearer token
-- **Bypassed paths**: `/health`, `/.well-known/*` — no auth required
+- **Browser origins**: protected paths reject requests with an `Origin` header unless
+  explicitly listed in `AuthConfig.allowed_origins`, including in no-op mode
+- **Bypassed paths**: `/health`, `/healthz`, `/catalog`, `/.well-known/*` — no auth required
 - **On success**: stores token, claims, and user identity in request context
-- **On failure**: returns 401 with RFC 9728 `WWW-Authenticate` header for OAuth discovery
+- **On failure**: rejects disallowed browser origins with 403 before token validation;
+  authentication failures return 401 with RFC 9728 `WWW-Authenticate` for OAuth discovery
+
+### Browser clients
+
+Both code-execution and connector servers deny requests carrying `Origin` on
+protected endpoints by default. Programmatic MCP and server-to-server clients
+without `Origin` continue to work unchanged. The server does not infer a trusted
+origin from the request's `Host` header.
+
+Server operators can explicitly allow a browser application's origin in their
+auth configuration, using either a custom `AuthConfig` or `dataclasses.replace`
+with a built-in configuration:
+
+```python
+from dataclasses import replace
+
+from agora_workbench.code_execution.auth import create_entra_auth_config
+
+auth_config = replace(
+    create_entra_auth_config(),
+    allowed_origins=("https://workbench.example.com", "http://localhost:3000"),
+)
+```
+
+Entries must match the browser's serialized HTTP(S) origin exactly: scheme, host,
+and non-default port, with no trailing slash or path. Wildcards and opaque
+`Origin: null` are not supported; malformed or duplicate Origin headers are
+rejected. Configure origins before starting the server; middleware takes a
+validated snapshot at initialization. This policy does not enable CORS, relax
+transport-level host/origin checks, or replace authentication. Browser clients
+may also need appropriate CORS configuration at their HTTP hosting boundary.
+
+The allowlist does not override the additional no-op/open-mode Host,
+same-origin, Fetch Metadata, or JSON requirements described above. Even
+same-origin browser requests require an explicitly configured origin.
+Object transfer remains server-to-server only: requests with `Origin` or
+`Sec-Fetch-Site` are rejected even when the origin is configured.
+
+Object-transfer requests additionally require `Content-Type: application/json`
+(parameters such as `charset=utf-8` are accepted), alongside the required v2
+protocol headers. Missing, duplicate, or other media types on v2 requests return
+415 before the body is read or staged. The built-in senders already supply the
+required JSON type.
 
 ## Custom auth implementations
 
