@@ -243,14 +243,16 @@ class DataLakeDataManager:
         additionally requires ``DATA_LAKE_SEARCH_ENDPOINT``.
 
         Args:
-            allowed_local_roots: Optional list of directory paths the local
-                file fetcher is allowed to read from. If ``None`` or empty,
-                all paths are permitted (suitable for sandboxed containers).
+            allowed_local_roots: Directories accessible through caller-supplied
+                ``<local>`` references. If ``None`` or empty, these references
+                are disabled. This policy also applies to cache hits and cannot
+                be overridden by extra fetchers. Resolver-authorized local
+                artifacts use the separate resolver/fetcher path.
             extra_fetchers: Optional list of additional ``AssetFetcher``
                 instances to register. These are checked *before* the
                 built-in fetchers (local file, blob), allowing custom
                 fetchers to override default handling for specific URL
-                schemes or patterns.
+                schemes or patterns, except raw ``<local>`` references.
             credential: Optional async token credential to use for Azure Blob
                 Storage and Azure AI Search access. When omitted, the manager
                 creates the same storage credential chain as before, resolving
@@ -289,7 +291,9 @@ class DataLakeDataManager:
 
         # Initialize fetchers — custom fetchers take priority over built-ins
         self._fetchers: list[AssetFetcher] = list(extra_fetchers or [])
-        self._fetchers.append(LocalFileFetcher(allowed_roots=allowed_local_roots))
+        self._local_assets_enabled = bool(allowed_local_roots)
+        self._local_fetcher = LocalFileFetcher(allowed_roots=allowed_local_roots)
+        self._fetchers.append(self._local_fetcher)
 
         try:
             if credential is not None:
@@ -408,6 +412,7 @@ class DataLakeDataManager:
 
         Raises:
             ValueError: If not in tagged format, unsupported type, or artifact not found
+            PermissionError: If a local reference is disabled or outside allowed roots
         """
         # Extract artifact type and ID from tagged format
         artifact_match = re.match(r"^<(\w+)>([^<>]+)</\1>$", qualified_name.strip())
@@ -422,6 +427,12 @@ class DataLakeDataManager:
 
         artifact_type = artifact_match.group(1)
         artifact_id = artifact_match.group(2)
+        local_path = None
+        if artifact_type == "local":
+            if not self._local_assets_enabled:
+                raise PermissionError("Local asset references require explicit allowed_local_roots.")
+            # Authorize before cache lookup, including IDs shared with blob references.
+            local_path = self._local_fetcher._resolve_and_authorize(artifact_id)
         cache_generation = self._cache_generation
         full_cache_generation = self._full_cache_generation
         generation_scoped = artifact_type == "blob" and artifact_id.startswith("catalog-v1:")
@@ -521,9 +532,8 @@ class DataLakeDataManager:
             # Route to appropriate resolver based on artifact type
             if artifact_type == "blob":
                 resource_url = await self._get_blob_url_from_artifact_id(artifact_id)
-            elif artifact_type == "local":
-                # Local artifacts: the artifact_id is the file path itself
-                resource_url = artifact_id
+            elif local_path is not None:
+                resource_url = str(local_path)
             else:
                 raise ValueError(f"Unsupported artifact type: {artifact_type}. {self._asset_tag_guidance()}")
 
@@ -545,6 +555,7 @@ class DataLakeDataManager:
                 context=context,
                 transfer_options=transfer_options,
                 trusted_catalog_reference=self._catalog_managed_revision_access and generation_scoped,
+                raw_local_asset=artifact_type == "local",
             )
 
             if cache_was_invalidated():
@@ -584,6 +595,7 @@ class DataLakeDataManager:
         context: RequestContext | None = None,
         transfer_options: TransferOptions | None = None,
         trusted_catalog_reference: bool = False,
+        raw_local_asset: bool = False,
     ) -> int:
         """
         Fetch asset and stream directly to file using appropriate fetcher.
@@ -596,7 +608,8 @@ class DataLakeDataManager:
             Number of bytes written
         """
         # Find appropriate fetcher
-        for fetcher in self._fetchers:
+        fetchers = (self._local_fetcher,) if raw_local_asset else self._fetchers
+        for fetcher in fetchers:
             if fetcher.can_handle(qualified_name):
                 LOGGER.info(
                     "Using %s for %s",

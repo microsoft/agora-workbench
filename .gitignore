@@ -68,3 +68,4 @@ facilities_summary.png
 
 # MkDocs build output
 site/
+node_modules/

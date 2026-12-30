@@ -185,6 +185,44 @@ class TestAssetResolutionMiddleware:
         # Verify cleanup was called
         mock_server._clear_auth_context.assert_called_once()
 
+    @pytest.mark.parametrize("closed", [True, False], ids=["closed", "unclosed"])
+    @pytest.mark.parametrize("path_kind", ["absolute", "uri", "traversal", "encoded-uri"])
+    async def test_default_session_rejects_local_assets_without_injection(
+        self, mock_server, mock_context, tmp_path, path_kind, closed
+    ):
+        source = tmp_path / "host.txt"
+        source.write_text("host data")
+        child = tmp_path / "child"
+        child.mkdir()
+        path = {
+            "absolute": str(source),
+            "uri": source.as_uri(),
+            "traversal": str(child / ".." / source.name),
+            "encoded-uri": f"{child.as_uri()}/%2e%2e/{source.name}",
+        }[path_kind]
+        reference = f"<local>{path}" + ("</local>" if closed else "")
+        arguments = {"asset": reference, "note": "ordinary text"}
+        mock_context.message.arguments = arguments.copy()
+        with patch(
+            "agora_workbench.code_execution.data_access.manager.create_storage_credential", side_effect=ImportError
+        ):
+            session = Session("local-test", {}, "test", "user@tenant", "token", {})
+        mock_server._get_or_create_session.return_value = session
+        call_next = AsyncMock()
+        try:
+            with _patch_set_current_session(), patch.object(session.object_store, "store") as store:
+                with pytest.raises(RuntimeError, match="Failed to resolve DataLake asset") as exc:
+                    await AssetResolutionMiddleware(mock_server).on_call_tool(mock_context, call_next)
+            assert isinstance(exc.value.__cause__, PermissionError)
+            call_next.assert_not_awaited()
+            store.assert_not_called()
+            assert mock_context.message.arguments == arguments
+            assert session._asset_counter == 0
+            assert list(session.data_manager._cache_dir.iterdir()) == []
+            mock_server._clear_auth_context.assert_called_once()
+        finally:
+            await session.aclose()
+
     async def test_session_lookup_failure_clears_auth_context(self, mock_server, mock_context):
         mock_context.message.arguments = {"grid_file": "<blob>test</blob>"}
         mock_server._get_or_create_session.side_effect = ValueError("session unavailable")

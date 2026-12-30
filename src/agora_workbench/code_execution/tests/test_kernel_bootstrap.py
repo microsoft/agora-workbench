@@ -11,6 +11,12 @@ These tests pin the generation-keyed scheme that makes every teardown path
 correct without the teardown path having to know about the bootstrap state.
 """
 
+import asyncio
+import queue
+import sys
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
 import pytest
 
 from ..code_execution_models import CodeExecutionResult
@@ -19,7 +25,137 @@ from ..sessions.manager import (
     KERNEL_BOOTSTRAP_TOOL_PROXIES,
     SessionManager,
 )
+from ..sessions import manager as manager_module
 from ..tool_registry import ToolDefinition, ToolParameter, ToolRegistry
+from ..sessions.regex import REGEX_BOOTSTRAP, install_regex_helper
+from ..sessions import regex as regex_module
+
+
+@pytest.fixture
+async def regex_kernel(manager, monkeypatch):
+    from ..sessions import manager as manager_module
+
+    factory = manager_module.AsyncKernelManager
+
+    def local_kernel(**kwargs):
+        kwargs["kernel_name"] = "python3"
+        kernel = factory(**kwargs)
+        kernel.kernel_spec.argv[0] = sys.executable
+        return kernel
+
+    monkeypatch.setattr(manager_module, "AsyncKernelManager", local_kernel)
+    session_id = manager.create_session(data={}, user_identity="regex-test", user_token="test", token_claims={})
+
+    async def execute(code):
+        stdout, stderr, success, _, _ = await manager.execute_code_for_session(session_id, code, timeout=20)
+        return stdout, stderr, success
+
+    try:
+        yield execute
+    finally:
+        await manager.aclose_session(session_id)
+
+
+class TestTrustedRegex:
+    def test_unsupported_runtime_rejected_before_kernel_setup(self, monkeypatch):
+        monkeypatch.setattr(sys, "version_info", (3, 10, 0))
+        with pytest.raises(RuntimeError, match=r"Execution kernels require Python 3\.11 or newer"):
+            exec(REGEX_BOOTSTRAP, {})
+
+    async def test_selector_preserves_callers_frame_without_compiler_warnings(self, regex_kernel):
+        _, stderr, success = await regex_kernel("import warnings\nwarnings.simplefilter('error', SyntaxWarning)")
+        assert success, stderr
+        stdout, stderr, success = await regex_kernel(
+            "def read_local():\n"
+            "    local_value = 23\n"
+            "    return (agora_regex_compile if False else locals)()['local_value']\n"
+            "print(read_local())\n"
+            "print(agora_regex_compile('abc').pattern)"
+        )
+        assert success, stderr
+        assert stdout.splitlines() == ["23", "abc"]
+        assert "SyntaxWarning" not in stderr
+
+    async def test_dispatch_survives_cross_cell_mutation(self, regex_kernel):
+        stdout, stderr, success = await regex_kernel(
+            "import re, _sre\n"
+            "originals = (re.compile, re._compile, re._compiler.compile, re._parser.parse, _sre.compile)\n"
+            "def changed(original):\n"
+            "    def wrapper(pattern, *args, **kwargs):\n"
+            "        if pattern == 'trusted-regex+': return 'not a pattern'\n"
+            "        return original(pattern, *args, **kwargs)\n"
+            "    return wrapper\n"
+            "re.compile, re._compile, re._compiler.compile, re._parser.parse, _sre.compile = tuple(changed(f) for f in originals)\n"
+            "globals()['agora_regex_compile'] = lambda *args: 'rebound'\n"
+            "def persisted():\n"
+            "    return agora_regex_compile('trusted-regex+')\n"
+            "saved = agora_regex_compile\n"
+            "print(agora_regex_compile('trusted-regex+').pattern)\n"
+        )
+        assert success, stderr
+        assert stdout.strip() == "trusted-regex+"
+        stdout, stderr, success = await regex_kernel(
+            "print(re.compile('trusted-regex+'))\n"
+            "print(persisted().fullmatch('trusted-regexxx').group())\n"
+            "print(callable(saved))\n"
+            "print(agora_regex_compile(b'[A-Z]+', flags=2).fullmatch(b'abc').group())"
+        )
+        assert success, stderr
+        assert stdout.splitlines() == ["not a pattern", "trusted-regexxx", "False", "b'abc'"]
+        _, stderr, success = await regex_kernel("type(saved).__call__ = lambda *args: 'changed'")
+        assert not success and "immutable" in stderr
+        stdout, stderr, success = await regex_kernel("print(agora_regex_compile('trusted-regex+').pattern)")
+        assert success, stderr
+        assert stdout.strip() == "trusted-regex+"
+
+    async def test_helper_inputs_and_bindings_are_guarded(self, regex_kernel):
+        for source in [
+            "agora_regex_compile = lambda value: value",
+            "agora_regex_compile.__class__",
+            "agora_regex_compile(bytearray(b'abc'))",
+            "agora_regex_compile('abc', flags='bad')",
+        ]:
+            _, stderr, success = await regex_kernel(source)
+            assert not success
+            assert "agora_regex_compile" in stderr
+        stdout, stderr, success = await regex_kernel("print(agora_regex_compile('abc').pattern)")
+        assert success, stderr
+        assert stdout.strip() == "abc"
+        _, stderr, success = await regex_kernel("agora_regex_compile('[')")
+        assert not success and "ValueError" in stderr
+        stdout, stderr, success = await regex_kernel(
+            "import pickle\nprint(pickle.loads(pickle.dumps(agora_regex_compile('abc'))).pattern)"
+        )
+        assert success, stderr
+        assert stdout.strip() == "abc"
+
+    async def test_failed_installation_fails_closed_without_history(self):
+        client = MagicMock()
+        client.execute.return_value = "regex-bootstrap"
+        client.get_shell_msg = AsyncMock(
+            return_value={
+                "parent_header": {"msg_id": "regex-bootstrap"},
+                "content": {"status": "error", "ename": "ImportError", "evalue": "compiler unavailable"},
+            }
+        )
+        with pytest.raises(RuntimeError, match="trusted regex helper: ImportError: compiler unavailable"):
+            await install_regex_helper(client)
+        assert client.execute.call_args.kwargs == {"silent": True, "store_history": False}
+
+    @pytest.mark.parametrize("reply_timeout", [False, True])
+    async def test_installation_timeouts_identify_bootstrap(self, monkeypatch, reply_timeout):
+        client = MagicMock()
+        client.execute.return_value = "regex-bootstrap"
+
+        async def unresponsive_kernel(**kwargs):
+            if reply_timeout:
+                raise queue.Empty
+            await asyncio.Event().wait()
+
+        client.get_shell_msg = AsyncMock(side_effect=unresponsive_kernel)
+        monkeypatch.setattr(regex_module, "_REGEX_BOOTSTRAP_TIMEOUT_S", 0.01)
+        with pytest.raises(RuntimeError, match="Timed out installing the trusted regex helper"):
+            await install_regex_helper(client)
 
 
 # ---------------------------------------------------------------------------
@@ -80,6 +216,73 @@ def manager(tmp_path, monkeypatch) -> SessionManager:
 # ---------------------------------------------------------------------------
 # Generation bookkeeping
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestCompilerFlags:
+    @pytest.fixture
+    async def compiler_kernel(self, manager):
+        session_id = manager.create_session(data={}, user_identity="test", user_token="test", token_claims={})
+        idle = {
+            "msg_type": "status",
+            "parent_header": {"msg_id": "compiler-state"},
+            "content": {"execution_state": "idle"},
+        }
+        reply = {
+            "msg_type": "execute_reply",
+            "parent_header": {"msg_id": "compiler-state"},
+            "content": {
+                "status": "ok",
+                "user_expressions": {"compiler_flags": {"status": "ok", "data": {"text/plain": "0"}}},
+            },
+        }
+        km = SimpleNamespace(is_alive=AsyncMock(return_value=True))
+        kc = SimpleNamespace(
+            execute=MagicMock(return_value="compiler-state"),
+            get_iopub_msg=AsyncMock(return_value=idle),
+            get_shell_msg=AsyncMock(return_value=reply),
+        )
+        manager._kernels[session_id] = (km, kc)
+        try:
+            yield session_id, km, kc
+        finally:
+            manager._kernels.pop(session_id, None)
+            await manager.aclose_session(session_id)
+
+    @pytest.mark.parametrize("text", ["-1", "9" * 11, "unavailable"])
+    async def test_invalid_state_rejected(self, manager, compiler_kernel, text):
+        session_id, _, kc = compiler_kernel
+        kc.get_shell_msg.return_value["content"]["user_expressions"]["compiler_flags"]["data"]["text/plain"] = text
+
+        with pytest.raises(ValueError, match="compiler state"):
+            await manager.get_compiler_flags_for_session(session_id)
+
+    async def test_state_query_timeout(self, manager, compiler_kernel, monkeypatch):
+        session_id, _, kc = compiler_kernel
+
+        async def unresponsive_kernel(**kwargs):
+            await asyncio.Event().wait()
+
+        kc.get_iopub_msg.side_effect = unresponsive_kernel
+        monkeypatch.setattr(manager_module, "_EXECUTE_REPLY_TIMEOUT_S", 0.01)
+
+        with pytest.raises(ValueError, match="compiler state"):
+            await asyncio.wait_for(manager.get_compiler_flags_for_session(session_id), timeout=1)
+
+    async def test_busy_kernel_not_queried(self, manager, compiler_kernel, monkeypatch):
+        session_id, _, kc = compiler_kernel
+        monkeypatch.setattr(manager, "_get_running_job_for_session", lambda _: "running-job")
+
+        with pytest.raises(ValueError, match="Session busy"):
+            await manager.get_compiler_flags_for_session(session_id)
+        kc.execute.assert_not_called()
+
+    async def test_dead_kernel_not_queried(self, manager, compiler_kernel):
+        session_id, km, kc = compiler_kernel
+        km.is_alive.return_value = False
+
+        assert await manager.get_compiler_flags_for_session(session_id) == 0
+        kc.execute.assert_not_called()
 
 
 @pytest.mark.unit

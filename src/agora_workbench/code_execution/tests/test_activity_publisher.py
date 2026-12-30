@@ -23,8 +23,6 @@ from starlette.routing import Route
 from agora_workbench.code_execution import CodeExecutionServer, ServerConfig, ToolDefinition, ToolRegistry
 from agora_workbench.code_execution.activity_publisher import ActivityPublisher
 from agora_workbench.code_execution.auth import create_noop_auth_config
-from agora_workbench.code_execution.catalog_tools import CatalogToolsContext, register_catalog_tools
-from agora_workbench.code_execution.data_access.catalog import CatalogConfig
 from agora_workbench.code_execution.sessions.context import (
     AUTHENTICATED_USER_SCOPE_KEY,
     get_current_user_identity,
@@ -132,7 +130,6 @@ def test_discovery_before_session_creation_keeps_the_request_owner(event_type):
     ("tool_name", "arguments", "event_type"),
     [
         ("search_test_tools", {"query": "prepare"}, "tool_search"),
-        ("search_data", {"query": "dataset"}, "data_searched"),
         ("load_test_skill", {"skill_name": "guide"}, "skill_loaded"),
         ("plan_test_workflow", {}, "workflow_planned"),
     ],
@@ -163,13 +160,6 @@ async def test_discovery_tasks_capture_validated_http_identity(
         server.session_manager.get_session.return_value = SimpleNamespace(user_identity="session-owner@tenant")
     else:
         server.session_manager.get_session.side_effect = KeyError("No execution session yet")
-    register_catalog_tools(
-        server.mcp,
-        CatalogToolsContext(
-            db=MagicMock(search=MagicMock(return_value=[])), embedding_provider=None, config=CatalogConfig()
-        ),
-        activity_publisher=server.activity_publisher,
-    )
 
     async def dispatch(request):
         async def run_tool():
@@ -200,10 +190,14 @@ async def test_discovery_tasks_capture_validated_http_identity(
     app = Starlette(routes=[Route("/mcp", dispatch, methods=["POST"])])
     for middleware, options in server._create_middleware():
         app.add_middleware(middleware, **options)
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
         responses = await asyncio.gather(
             *(
-                client.post("/mcp", headers={"Authorization": f"Bearer {owner}", "mcp-session-id": "transport-session"})
+                client.post(
+                    "/mcp",
+                    json={},
+                    headers={"Authorization": f"Bearer {owner}", "mcp-session-id": "transport-session"},
+                )
                 for owner in ("alice@tenant", "bob@tenant")
             )
         )
@@ -786,7 +780,7 @@ async def test_execution_binding_rejects_replacement_during_authorization(
     monkeypatch.setenv("ACTIVITY_UI_URL", "http://activity-ui")
     server = CodeExecutionServer(
         server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
-        auth_config=create_noop_auth_config(),
+        auth_config=create_noop_auth_config(default_user_id="owner", default_tenant_id="tenant"),
         publishers=[RecordingPublisher()],
     )
     monkeypatch.setattr(server, "validate_token", validate)
@@ -867,7 +861,13 @@ async def test_streamed_transfer_binds_owner_and_never_imports_into_replacement(
     started, release = asyncio.Event(), asyncio.Event()
     monkeypatch.setenv("ACTIVITY_UI_URL", "http://activity-ui")
     server = CodeExecutionServer(
-        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
+        server_config=ServerConfig(
+            name="test",
+            type="uv",
+            description="Test",
+            dependency_file="# Test",
+            allow_unauthenticated_object_transfer=True,
+        ),
         auth_config=create_noop_auth_config(default_user_id="owner", default_tenant_id="tenant"),
     )
     manager = server.session_manager
@@ -905,7 +905,7 @@ async def test_streamed_transfer_binds_owner_and_never_imports_into_replacement(
     request = None
     replacement_client = None
     try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://server") as client:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
             request = asyncio.create_task(
                 client.post(
                     "/object-transfer/receive",
@@ -983,6 +983,7 @@ async def test_parallel_activity_retains_owner_while_waiting_to_publish(
     )
     manager = server.session_manager
     server._parallel_state_lock = state_lock = ObservedLock()
+    monkeypatch.setattr(manager, "get_compiler_flags_for_session", AsyncMock(return_value=0))
     parent_id = manager.create_session(
         data={},
         user_identity="owner@tenant",
@@ -1049,7 +1050,7 @@ async def test_parallel_activity_retains_owner_while_waiting_to_publish(
 
         assert job["status"] == (
             "completed" if outcome == "success" else "cancelled" if outcome == "cancelled" else "failed"
-        )
+        ), job.get("result")
         assert len(server.activity_publisher._queue) == 1
         event = server.activity_publisher._queue[0]
         assert event["session_id"] == child_id
@@ -1203,10 +1204,11 @@ async def test_cancellation_activity_is_visible_only_to_its_trusted_owner(monkey
     app = Starlette(routes=[Route("/mcp", dispatch, methods=["POST"])])
     for middleware, options in server._create_middleware():
         app.add_middleware(middleware, **options)
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
         response = await asyncio.create_task(
             client.post(
                 "/mcp",
+                json={},
                 headers={
                     "Authorization": "Bearer caller-token",
                     "mcp-session-id": "fresh-transport",

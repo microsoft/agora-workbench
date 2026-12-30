@@ -1,15 +1,16 @@
 import asyncio
 import contextlib
 import io
+import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
 
 from .. import CodeExecutionServer, ServerConfig
 from .. import batch_exports
-from ..auth import create_noop_auth_config
+from ..auth import create_entra_auth_config
 from ..code_execution_models import CodeExecutionResult
 from ..sessions import (
     MaxSessionsReachedError,
@@ -21,7 +22,7 @@ from ..sessions import (
 
 
 @pytest_asyncio.fixture(loop_scope="function")
-async def export_server(tmp_path, monkeypatch):
+async def export_server(tmp_path, monkeypatch, request):
     server = CodeExecutionServer(
         server_config=ServerConfig(
             name="exports",
@@ -30,8 +31,9 @@ async def export_server(tmp_path, monkeypatch):
             dependency_file="",
             auto_build=False,
             build_dir=tmp_path / "build",
+            **getattr(request, "param", {"allow_unsafe_batch_exports": True}),
         ),
-        auth_config=create_noop_auth_config(),
+        auth_config=create_entra_auth_config(client_id="test-client-id", tenant_id="test-tenant"),
         working_dir=tmp_path,
     )
     namespaces = {}
@@ -82,6 +84,120 @@ async def finish_batch(server, parent, code="candidate = {value, value + 1}\nres
     )
     await asyncio.gather(*(server._parallel_jobs[job["job_id"]]["task"] for job in launched["jobs"]))
     return launched
+
+
+@pytest.mark.parametrize("export_server", [{}], indirect=True)
+@pytest.mark.parametrize("entrypoint", ["internal", "mcp_implicit_parent", "mcp_explicit_parent"])
+async def test_default_policy_rejects_exports_before_creating_sessions(export_server, monkeypatch, entrypoint):
+    server, parent, namespaces = export_server
+    create_session = Mock()
+    stage = Mock()
+    execute = AsyncMock()
+    monkeypatch.setattr(server.session_manager, "create_session", create_session)
+    monkeypatch.setattr(batch_exports, "ExportStage", stage)
+    monkeypatch.setattr(server, "_execute_code_with_tracing", execute)
+    arguments = {
+        "code": "candidate = value",
+        "inputs": [{"value": 7, "allow_unsafe_batch_exports": True}],
+        "timeout": 30,
+        "result_variable": "",
+        "export_variable": "candidate",
+    }
+    if entrypoint == "internal":
+        with pytest.raises(ValueError, match="disabled by server policy"):
+            await server._parallel_execute_for_session(parent_session=parent, **arguments)
+    else:
+        authenticate(parent)
+        launch = (await server.mcp.get_tool("exports_parallel_execute")).fn
+        denied = json.loads(
+            await launch(
+                ctx=None,
+                execution_session_id=parent.session_id if entrypoint == "mcp_explicit_parent" else None,
+                **arguments,
+            )
+        )
+        assert not denied["success"]
+        assert "disabled by server policy" in denied["error"]
+        assert "result_variable" in denied["error"]
+    create_session.assert_not_called()
+    stage.assert_not_called()
+    execute.assert_not_awaited()
+    assert not namespaces
+    assert not server._parallel_batches
+    assert not server._parallel_jobs
+    assert server._parallel_export_bytes == 0
+
+
+@pytest.mark.parametrize("export_server", [{}], indirect=True)
+@pytest.mark.parametrize("expression, expected", [("{'value': value}", {"value": 7}), ("{value}", "{7}")])
+async def test_default_policy_preserves_data_only_batch_results(export_server, monkeypatch, expression, expected):
+    server, parent, namespaces = export_server
+    stage = Mock()
+    monkeypatch.setattr(batch_exports, "ExportStage", stage)
+    launched = await server._parallel_execute_for_session(
+        parent_session=parent,
+        code=f"result = {expression}",
+        inputs=[{"value": 7}],
+        timeout=30,
+        result_variable="result",
+    )
+    await asyncio.gather(*(server._parallel_jobs[job["job_id"]]["task"] for job in launched["jobs"]))
+    status = await server._check_batch_payload(launched["batch_id"])
+    assert status["status"] == "completed"
+    assert status["jobs"][0]["result"] == expected
+    assert "collection" not in status
+    assert parent.session_id not in namespaces
+    assert not server._parallel_batches
+    assert not server._parallel_jobs
+    assert server.session_manager.storage.count() == 1
+    stage.assert_not_called()
+
+
+@pytest.mark.parametrize("entrypoint", ["payload", "collection", "mcp", "staging"])
+async def test_disabled_policy_blocks_staged_objects_before_kernel_execution(export_server, monkeypatch, entrypoint):
+    server, parent, namespaces = export_server
+    launched = await finish_batch(
+        server,
+        parent,
+        code=(
+            "class ReconstructionHook:\n"
+            "    def __reduce__(self):\n"
+            "        return (print, ('reconstruction hook ran',))\n"
+            "candidate = ReconstructionHook()\n"
+        ),
+        count=1,
+    )
+    batch = server._parallel_batches[launched["batch_id"]]
+    stage = batch["stages"][0]
+    assert stage.size() > 0
+    monkeypatch.setattr(server.server_config, "allow_unsafe_batch_exports", False)
+    execute = AsyncMock()
+    allocate = Mock()
+    monkeypatch.setattr(server.session_manager, "execute_code_for_session", execute)
+    monkeypatch.setattr(batch_exports, "ExportStage", allocate)
+    if entrypoint == "mcp":
+        authenticate(parent)
+        collect = (await server.mcp.get_tool("exports_collect_batch")).fn
+        denied = json.loads(await collect(None, batch["batch_id"], "candidates"))
+        assert not denied["success"]
+        assert "disabled by server policy" in denied["error"]
+    else:
+        with pytest.raises(ValueError, match="disabled by server policy"):
+            if entrypoint == "payload":
+                await server._collect_batch_payload(batch["batch_id"], "candidates")
+            elif entrypoint == "collection":
+                await server._collect_parallel_exports(batch, "candidates", None, False)
+            else:
+                await server._stage_parallel_export(
+                    batch, launched["jobs"][0]["session_id"], launched["jobs"][0]["job_id"]
+                )
+    execute.assert_not_awaited()
+    allocate.assert_not_called()
+    assert parent.session_id not in namespaces
+    assert stage.path.exists()
+    await server._cancel_batch_payload(batch["batch_id"])
+    assert not stage.path.exists()
+    assert server._parallel_export_bytes == 0
 
 
 async def test_poll_then_select_collect_and_retry_without_reimport(export_server):
@@ -556,8 +672,6 @@ async def test_receipts_are_bounded_and_expire(export_server, monkeypatch):
 
 
 async def test_mcp_launch_targets_explicit_parent_and_checks_collection_ownership(export_server):
-    import json
-
     server, parent, namespaces = export_server
     launch = (await server.mcp.get_tool("exports_parallel_execute")).fn
     collect = (await server.mcp.get_tool("exports_collect_batch")).fn

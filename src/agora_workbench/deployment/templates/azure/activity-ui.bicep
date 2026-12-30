@@ -5,13 +5,12 @@
 // streams them to browsers via SSE. It differs from MCP servers (main.bicep):
 //   - No conda/volumes/heavy compute
 //   - Single replica (in-memory event buffer)
-//   - EasyAuth for all endpoints (browser login + service-to-service Bearer)
+//   - App-layer Entra validation (browser MSAL + service-to-service Bearer)
 //   - MCP servers authenticate via managed identity token acquisition
 //
 // Prerequisites (same as main.bicep — created once via setup.sh):
 //   - Resource group, ACR, ACA Managed Environment, Managed Identity
-//   - Entra ID app registration for the activity UI (browser login + API audience)
-//   - Federated credential on the app registration (managed identity → EasyAuth)
+//   - Entra ID app registration for the activity UI (SPA redirect + Activity.Read scope)
 //   - MCP servers' managed identity assigned the ActivityEventWriter app role
 //
 // Usage:
@@ -42,7 +41,7 @@ param registryServer string = ''
 
 // ── Auth ────────────────────────────────────────────────────────────────────
 
-@description('Entra ID application client ID for browser EasyAuth.')
+@description('Entra ID application client ID for browser MSAL sign-in and API token validation.')
 param entraClientId string = ''
 
 @description('Entra ID tenant ID.')
@@ -153,42 +152,16 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
   }
 }
 
-// ── EasyAuth (Entra ID) ─────────────────────────────────────────────────────
-// Protects all endpoints. Browser users get redirected to Entra login.
-// The OAuth code exchange uses the app's federated credential (linked to the
-// managed identity) — no client secret required.
-// MCP servers authenticate via Bearer token (managed identity → activity UI
-// app registration audience). Health probes are excluded.
+// Authentication is enforced by the application, including on direct requests.
+// Explicitly disable EasyAuth when upgrading an existing deployment so it does
+// not intercept the browser's authorization-code/PKCE flow or SSE connections.
 
 resource authConfig 'Microsoft.App/containerApps/authConfigs@2024-03-01' = {
   parent: app
   name: 'current'
   properties: {
     platform: {
-      enabled: true
-    }
-    globalValidation: {
-      unauthenticatedClientAction: 'RedirectToLoginPage'
-      excludedPaths: [
-        '/health'
-        '/healthz'
-        '/events'
-        '/stream'
-      ]
-    }
-    identityProviders: {
-      azureActiveDirectory: {
-        registration: {
-          clientId: entraClientId
-          openIdIssuer: '${environment().authentication.loginEndpoint}${entraTenantId}/v2.0'
-        }
-        validation: {
-          allowedAudiences: union([
-            'api://${entraClientId}'
-            entraClientId
-          ], empty(entraAudience) ? [] : [entraAudience])
-        }
-      }
+      enabled: false
     }
   }
 }

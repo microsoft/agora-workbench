@@ -29,7 +29,9 @@ from sse_starlette.sse import EventSourceResponse
 from .auth import (
     NoOpTokenValidator,
     _get_validator,
+    browser_auth_config,
     mint_stream_token,
+    require_browser_user,
     require_event_writer,
     require_stream_reader,
     set_stream_token_cookie,
@@ -105,35 +107,16 @@ def create_app() -> FastAPI:
         await bus.publish(event)
         return {"status": "ok"}
 
+    @app.get("/auth/config")
+    async def auth_config() -> JSONResponse:
+        return JSONResponse(browser_auth_config(), headers={"Cache-Control": "no-store"})
+
     @app.post("/stream-token")
-    async def issue_stream_token(request: Request) -> Response:
-        """Mint a short-lived stream token for browser SSE access.
-
-        In production (EasyAuth/proxy), this endpoint is NOT in excludedPaths,
-        so the browser must be logged in via EasyAuth and the identity header
-        ``X-MS-CLIENT-PRINCIPAL-ID`` is set by the proxy.
-
-        In local development, when ``NoOpTokenValidator`` is active, anonymous
-        stream tokens are issued without requiring EasyAuth.
-
-        The token is set as an HttpOnly cookie.
-        """
-        # Trust this header only behind EasyAuth or a proxy that strips
-        # client-supplied identity headers.
-        validator = _get_validator()
-        subject = request.headers.get("X-MS-CLIENT-PRINCIPAL-ID")
-        if not subject:
-            # In local dev (NoOp mode), allow anonymous stream tokens
-            if isinstance(validator, NoOpTokenValidator):
-                subject = "anonymous"
-            else:
-                raise HTTPException(status_code=401, detail="Missing identity header")
+    async def issue_stream_token(subject: str = Depends(require_browser_user)) -> Response:
+        """Exchange a validated browser bearer token for an HttpOnly SSE cookie."""
         user_identity = subject
-        if not isinstance(validator, NoOpTokenValidator):
-            tenant_id = os.getenv("ENTRA_TENANT_ID", "")
-            if not tenant_id:
-                raise HTTPException(status_code=401, detail="Missing identity tenant configuration")
-            user_identity = f"{subject}@{tenant_id}"
+        if not isinstance(_get_validator(), NoOpTokenValidator):
+            user_identity = f"{subject}@{os.environ['ENTRA_TENANT_ID']}"
         token = mint_stream_token(subject, user_identity=user_identity)
         response = Response(content='{"status":"ok"}', media_type="application/json")
         response.headers["Cache-Control"] = "no-store"
@@ -188,6 +171,11 @@ def create_app() -> FastAPI:
 
     # Static browser dashboard.
     if STATIC_DIR.is_dir():
+
+        @app.get("/auth/redirect")
+        async def auth_redirect() -> FileResponse:
+            return FileResponse(STATIC_DIR / "auth-redirect.html", headers={"Cache-Control": "no-store"})
+
         app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
         @app.get("/")

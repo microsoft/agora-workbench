@@ -2269,29 +2269,29 @@ async def test_manager_revalidates_cached_file_against_per_call_transfer_options
     try:
         with pytest.raises(TransferLimitError):
             await manager.get_cache_path(
-                "<local>cached-id</local>",
+                "<blob>cached-id</blob>",
                 transfer_options=TransferOptions(max_bytes=1),
             )
         with pytest.raises(TransferLimitError):
             await manager.get_cache_path(
-                "<local>cached-id</local>",
+                "<blob>cached-id</blob>",
                 transfer_options=TransferOptions(max_bytes=None, quota_bytes=1),
             )
         with pytest.raises(TransferChecksumError):
             await manager.get_cache_path(
-                "<local>cached-id</local>",
+                "<blob>cached-id</blob>",
                 transfer_options=TransferOptions(expected_sha256="0" * 64),
             )
         cancellation = asyncio.Event()
         cancellation.set()
         with pytest.raises(TransferCancelledError):
             await manager.get_cache_path(
-                "<local>cached-id</local>",
+                "<blob>cached-id</blob>",
                 transfer_options=TransferOptions(cancellation_event=cancellation),
             )
 
         result = await manager.get_cache_path(
-            "<local>cached-id</local>",
+            "<blob>cached-id</blob>",
             transfer_options=TransferOptions(expected_sha256=hashlib.sha256(b"content").hexdigest()),
         )
         assert result == cached
@@ -2309,11 +2309,11 @@ async def test_manager_cache_hit_uses_defaults_and_skips_hash_without_checksum(t
     monkeypatch.setattr(manager_module, "hash_file", hash_file)
     try:
         with pytest.raises(TransferLimitError):
-            await manager.get_cache_path("<local>cached-id</local>")
+            await manager.get_cache_path("<blob>cached-id</blob>")
         hash_file.assert_not_awaited()
 
         manager._transfer_options = TransferOptions(max_bytes=100)
-        result = await manager.get_cache_path("<local>cached-id</local>")
+        result = await manager.get_cache_path("<blob>cached-id</blob>")
         assert result == cached
         hash_file.assert_not_awaited()
     finally:
@@ -2347,7 +2347,7 @@ async def test_manager_cache_hit_rejects_symlinked_cache_entry(tmp_path):
     manager._cache_index["cached-id"] = cached
     try:
         with pytest.raises(UnsafePathError, match="opened safely"):
-            await manager.get_cache_path("<local>cached-id</local>")
+            await manager.get_cache_path("<blob>cached-id</blob>")
     finally:
         await manager.aclose()
 

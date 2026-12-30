@@ -54,7 +54,7 @@ def _artifact_app(tmp_path, auth_config, owner="alice@tenant"):
     server._add_custom_endpoints(app)
     for middleware_cls, middleware_kwargs in server._create_middleware():
         app.add_middleware(middleware_cls, **middleware_kwargs)
-    return server, TestClient(app)
+    return server, TestClient(app, base_url="http://localhost")
 
 
 @pytest.fixture

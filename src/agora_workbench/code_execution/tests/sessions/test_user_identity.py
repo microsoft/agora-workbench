@@ -118,6 +118,10 @@ class TestUserTokenKernelPropagation:
         kc.start_channels = MagicMock()
         kc.wait_for_ready = AsyncMock()
         kc.stop_channels = MagicMock()
+        kc.execute.return_value = "bootstrap"
+        kc.get_shell_msg = AsyncMock(
+            return_value={"parent_header": {"msg_id": "bootstrap"}, "content": {"status": "ok"}}
+        )
 
         km.client = MagicMock(return_value=kc)
         return km, kc
@@ -148,7 +152,7 @@ class TestUserTokenKernelPropagation:
         kc.wait_for_ready = AsyncMock()
         kc.stop_channels = MagicMock()
         kc.get_iopub_msg = fake_get_iopub_msg
-        kc.execute = MagicMock(side_effect=lambda code: captured_code.append(code) or "msg-1")
+        kc.execute = MagicMock(side_effect=lambda code, **_kwargs: captured_code.append(code) or "msg-1")
 
         return kc, captured_code
 
@@ -178,6 +182,7 @@ class TestUserTokenKernelPropagation:
             await manager._get_or_create_kernel("sess-1", user_identity="user@example.com")
 
         call_kwargs = km.start_kernel.call_args.kwargs
+        assert call_kwargs["extra_arguments"] == ["--HistoryManager.enabled=False"]
         env = call_kwargs.get("env", {})
         assert "IDENTITY_ENDPOINT" not in env
         assert "IDENTITY_HEADER" not in env
@@ -450,7 +455,7 @@ class TestUserTokenKernelPropagation:
 
         def make_ipc_dir(*_args, **_kwargs):
             ipc_dir.mkdir()
-            return str(ipc_dir)
+            return ipc_dir
 
         with (
             patch(
@@ -466,7 +471,7 @@ class TestUserTokenKernelPropagation:
                 return_value=subprocess.CompletedProcess([], 0, "", ""),
             ),
             patch(
-                "agora_workbench.code_execution.sessions.network_isolation.tempfile.mkdtemp",
+                "agora_workbench.code_execution.sessions.manager.configure_isolated_kernel",
                 side_effect=make_ipc_dir,
             ),
             pytest.raises(RuntimeError, match="kernel failed"),
