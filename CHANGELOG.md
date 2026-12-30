@@ -31,6 +31,10 @@ changes that require action from existing users. Each entry there states who is 
 - Documentation deployment validates inputs before building and verifies
   versioned build and publication behavior
   ([#457](https://github.com/microsoft/agora-workbench/pull/457)).
+- Release package builds and candidate-installation checks no longer reuse a
+  shared dependency cache; candidate refs, approval gates, and artifact handoffs
+  remain unchanged
+  ([#455](https://github.com/microsoft/agora-workbench/pull/455)).
 - Kernel execution avoids recording cell history across supported execution
   modes while retaining in-session state and expression results
   ([#453](https://github.com/microsoft/agora-workbench/pull/453)).
