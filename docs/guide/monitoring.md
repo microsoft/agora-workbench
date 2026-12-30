@@ -125,22 +125,27 @@ Refresh the browser — the event appears in a session block.
 
 ## Design choices
 
-For remote browser access, stream-token issuance requires
-`ACTIVITY_UI_TRUST_PROXY_IDENTITY=true`. Enable it only behind an authenticating
-proxy that authorizes readers on `POST /stream-token`, strips client-supplied
-`X-MS-CLIENT-PRINCIPAL-ID` headers, and supplies the verified identity instead.
-Block direct access to the backend. The setting is disabled by default and is
-not a substitute for proxy authentication; existing proxy deployments must opt
-in explicitly. Bearer-token validation on `POST /events` alone does not provide
-browser authentication.
+For remote browser access, sign in through MSAL. The application validates the
+delegated bearer token before issuing a stream cookie. Proxy identity headers
+and the former `ACTIVITY_UI_TRUST_PROXY_IDENTITY` setting do not grant access;
+existing proxy deployments must migrate to the browser sign-in configuration
+below. Bearer-token validation on `POST /events` remains separate from browser
+authentication.
 
 These are intentional:
 
 - **No persistence** — the buffer is in-memory (200 events by default, configurable via `ACTIVITY_UI_BUFFER`). Restarting the UI clears history.
 - **Local compose disables auth** — the provided compose file binds to
   `127.0.0.1:8030` and sets `ACTIVITY_UI_AUTH_DISABLED=true`. Remote
-  deployments must enable Entra ID authentication or place an authenticating
-  proxy in front; events contain raw agent code and stdout.
+  deployments must configure `ENTRA_TENANT_ID` and `ACTIVITY_UI_CLIENT_ID`, a SPA
+  redirect URI `https://<ui-host>/auth/redirect`, the administrator-consented
+  `Activity.Read` scope, and the `ActivityEventReader` user/group app role.
+  An administrator must assign that role to approved readers; scope consent alone
+  does not grant access. Rerun registration setup when upgrading, assign existing
+  viewers the reader role, and sign in again to obtain updated claims.
+  Browser MSAL sign-in supplies a bearer token that the app validates
+  before issuing its stream cookie; proxy identity headers are not trusted.
+  Readers see the shared feed, including raw agent code and stdout.
 - **No intra-call streaming** — events fire at MCP tool-call boundaries, not while code is running. A long `execute_code` shows nothing until it completes.
 - **No events for poll/housekeeping tools** — `check_job`, `check_batch`, `list_sessions`, `get_session_info` don't publish events. Only lifecycle transitions appear. (Note: `job_finished` events are emitted automatically when a background or promoted job reaches a terminal state — they are not triggered by `check_job` polling.)
 

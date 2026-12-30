@@ -83,6 +83,7 @@ include = ["agora_workbench*", "activity_ui*"]
 exclude = [
     "activity_ui.tests",
     "activity_ui.tests.*",
+    "activity_ui.node_modules*",
     "agora_workbench.code_execution.tests",
     "agora_workbench.code_execution.tests.*",
     "agora_workbench.connector.tests",

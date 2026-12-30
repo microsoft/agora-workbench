@@ -58,6 +58,12 @@ changes that require action from existing users. Each entry there states who is 
 
 ### Breaking
 
+- Activity UI uses browser-based Entra sign-in instead of proxy identities.
+  Existing deployments must rerun app-registration setup, assign the
+  `ActivityEventReader` role to approved readers, and redeploy to configure the
+  SPA callback and `Activity.Read` scope and replace prior EasyAuth interception.
+  The former `ACTIVITY_UI_TRUST_PROXY_IDENTITY` setting no longer grants access
+  ([#446](https://github.com/microsoft/agora-workbench/pull/446)).
 - Execution kernels now require Python 3.11 or newer; rebuild older kernel
   environments before upgrading. Submitted code requires explicit receiver-result
   proofs for screened operations and uses the pre-loaded `agora_regex_compile(pattern, flags=0)`
@@ -74,8 +80,8 @@ changes that require action from existing users. Each entry there states who is 
   `register_catalog_admin_tools()` on a separately authenticated and authorized
   administrative surface
   ([#456](https://github.com/microsoft/agora-workbench/pull/456)).
-- Authenticated-proxy Activity UI deployments must explicitly set
-  `ACTIVITY_UI_TRUST_PROXY_IDENTITY=true` to use proxy-provided identities
+- Activity UI stopped accepting proxy-provided identities by default; the
+  subsequent browser sign-in migration above replaces the proxy opt-in
   ([#437](https://github.com/microsoft/agora-workbench/pull/437)).
 - Batch Python-object export and collection now require explicit server opt-in;
   data-only batch summaries remain available

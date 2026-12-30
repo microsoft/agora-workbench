@@ -24,6 +24,9 @@ Endpoints:
 | Endpoint | Purpose |
 |---|---|
 | `POST /events` | Ingest — MCP servers publish here |
+| `GET /auth/config` | Public Entra browser sign-in configuration |
+| `GET /auth/redirect` | MSAL authorization-code/PKCE callback |
+| `POST /stream-token` | Exchange a validated delegated bearer token for an HttpOnly stream cookie |
 | `GET /events/recent` | JSON snapshot of the 200-event ring buffer (browser fetches on load) |
 | `GET /stream` | Server-Sent Events — browser tails for live updates |
 | `GET /` | Serves `static/index.html` |
@@ -31,18 +34,10 @@ Endpoints:
 
 ### Remote browser authentication
 
-Browser stream-token issuance is disabled by default when authentication is
-enabled. To use it behind an authenticating reverse proxy, set
-`ACTIVITY_UI_TRUST_PROXY_IDENTITY=true` and configure the proxy to:
-
-- Require authenticated, authorized readers on `POST /stream-token`.
-- Remove any client-supplied `X-MS-CLIENT-PRINCIPAL-ID` header and replace it
-  with the authenticated reader's identity.
-- Prevent direct client access to the application backend.
-
-The setting only declares trust in that proxy; it does not authenticate requests
-itself. Existing proxy deployments must explicitly enable it. Bearer-token
-validation on `POST /events` does not authenticate browser token requests.
+Remote readers use the [browser sign-in flow](#remote-authentication) below.
+The application validates their delegated bearer tokens before issuing stream
+cookies; proxy identity headers and the former
+`ACTIVITY_UI_TRUST_PROXY_IDENTITY` setting do not grant browser access.
 Local development with `ACTIVITY_UI_AUTH_DISABLED=true` remains unchanged and
 must be limited to trusted users.
 
@@ -159,7 +154,84 @@ Every event also carries `server` (the MCP server's name) and `timestamp`
 The UI groups events by `session_id` in the feed. Events without a
 `session_id` land in a `(no session)` bucket.
 
+## Remote authentication
+
+For remote deployments, leave `ACTIVITY_UI_AUTH_DISABLED` unset and configure
+`ENTRA_TENANT_ID` and `ACTIVITY_UI_CLIENT_ID`. Optionally set
+`ACTIVITY_UI_AUDIENCE` to an additional API audience for event publishers.
+Browser access accepts only the UI client's audiences (`<client-id>` and
+`api://<client-id>`), not this additional publisher audience.
+Serve the UI over HTTPS: its stream cookie is Secure and HttpOnly.
+
+The browser's **sign in** button uses a locally bundled Microsoft Authentication
+Library (MSAL) and authorization code flow with PKCE. Configure the Entra app with:
+
+- A **Single-page application** redirect URI of `https://<ui-host>/auth/redirect`
+  (not a Web redirect URI).
+- An exposed delegated permission `api://<client-id>/Activity.Read` requiring
+  administrator consent (`type: Admin`) and v2 access tokens
+  (`api.requestedAccessTokenVersion=2`).
+- The `ActivityEventReader` app role with allowed member type **Users/Groups**,
+  assigned only to approved feed readers.
+- The existing `ActivityEventWriter` application role for publisher identities.
+
+The same app registration acts as the SPA client and API resource. The browser
+therefore requests `<client-id>/Activity.Read` using the bare application GUID,
+as required by Entra for self-resource requests. Keep the exposed permission's
+`api://<client-id>` App ID URI unchanged.
+
+The Azure `setup-app-registrations.sh` and `deploy-server.sh` templates configure
+these settings. When upgrading, rerun registration setup and redeploy with the
+updated `activity-ui.bicep`, which disables the old EasyAuth interception. Neither
+an EasyAuth token store nor a client secret is needed.
+
+An administrator must approve `Activity.Read` and assign approved users or groups
+to **Activity Event Reader** (`ActivityEventReader`) under **Enterprise
+applications > Agora Activity UI > Users and groups** (or your chosen app name).
+Setup creates the role but does not grant consent or assign any readers.
+Tenant-wide scope consent alone does not grant feed access.
+
+For existing registrations, setup upgrades `Activity.Read` to administrator
+consent, briefly disabling it before changing its consent type. It preserves
+the scope ID, other scopes, existing redirects, and publisher roles/assignments.
+Existing viewers must receive the reader-role assignment even if they already
+consented to the scope. After assignment, use **sign in** to acquire a fresh
+token. To revoke reader access, remove the role assignment; already issued access
+tokens and stream cookies remain valid until they expire.
+
+If silent token renewal times out, the UI offers the **sign in** button again.
+Interactive sign-in remains user-triggered; transient network failures continue
+to retry without redirecting the browser.
+
+An authorization denial refreshes the access token once. If access remains
+forbidden, the UI stops automatic retries, explains that administrator approval
+is needed, and offers **sign in**. That action starts a new authorization-code
+request rather than reusing the cached token, so newly assigned reader roles
+can take effect after sign-in completes.
+
+`POST /stream-token` independently checks the Entra signature, tenant issuer,
+audience, expiry, user identity, `Activity.Read` scope, and `ActivityEventReader`
+role. It ignores proxy principal headers, including on direct requests.
+`/events` separately requires `ActivityEventWriter`; `/stream` and `/events/recent`
+require the short-lived stream cookie. All authorized readers see the **shared** feed, not a per-user
+partition; assign `ActivityEventReader` only to users allowed to inspect it.
+
 ## Development
+
+### Browser authentication assets
+
+The generated MSAL bundles in `static/` are checked in, so Python and Docker
+deployments do not need Node.js. After changing `browser/` or its dependencies:
+
+```bash
+npm --prefix activity_ui ci
+npm --prefix activity_ui test
+npm --prefix activity_ui run build
+```
+
+Commit the regenerated `static/auth.js` and `static/auth-redirect.js` with the
+source changes. Authentication scripts, including the redirect bridge, are
+served from the UI's own origin rather than a third-party CDN.
 
 ### Iterating on `static/index.html`
 
@@ -207,8 +279,8 @@ These are intentional, not bugs:
   container clears history. Sessions and live publishes are unaffected.
 - **Local compose disables auth.** The provided compose file binds to
   `127.0.0.1:8030` and sets `ACTIVITY_UI_AUTH_DISABLED=true` for single-user
-  development. For remote deployment, enable Entra ID authentication and do
-  not expose the unauthenticated service directly; events contain agent code,
+  development. For remote deployment, configure browser Entra ID authentication;
+  events contain agent code,
   stdout, and tool arguments.
 - **No real-time intra-call streaming.** Events fire at MCP-tool-call
   boundaries, not while code is running. A long `execute_code` shows

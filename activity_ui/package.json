@@ -1,0 +1,15 @@
+{
+  "name": "agora-activity-ui",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "esbuild browser/auth.js browser/auth-redirect.js --bundle --format=esm --minify --outdir=static --legal-comments=inline",
+    "test": "node --test tests/test_browser_auth.js"
+  },
+  "dependencies": {
+    "@azure/msal-browser": "5.32.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

@@ -268,11 +268,13 @@ else
 
     # Update Activity UI app registration redirect URI
     if [[ "$TEMPLATE_FILE" == *"activity-ui"* && -n "$FQDN" && -n "$BICEP_ENTRA_CLIENT_ID" ]]; then
-        REDIRECT_URI="https://${FQDN}/.auth/login/aad/callback"
+        REDIRECT_URI="https://${FQDN}/auth/redirect"
         echo ""
-        echo ">> Updating app registration redirect URI..."
+        echo ">> Updating app registration SPA redirect URI..."
+        EXISTING_URIS=$(az ad app show --id "$BICEP_ENTRA_CLIENT_ID" --query 'spa.redirectUris' -o json)
+        REDIRECT_URIS=$(python3 -c 'import json,sys; print(json.dumps(list(dict.fromkeys((json.loads(sys.argv[1]) or []) + [sys.argv[2]]))))' "$EXISTING_URIS" "$REDIRECT_URI")
         az ad app update --id "$BICEP_ENTRA_CLIENT_ID" \
-            --web-redirect-uris "$REDIRECT_URI" \
+            --set "spa.redirectUris=$REDIRECT_URIS" \
             --output none
         echo "   Set to: $REDIRECT_URI"
     fi
