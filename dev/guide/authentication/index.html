@@ -1719,7 +1719,7 @@
 </table>
 <h2 id="built-in-configurations">Built-in configurations<a class="headerlink" href="#built-in-configurations" title="Permanent link">&para;</a></h2>
 <h3 id="no-op-local-development">No-op (local development)<a class="headerlink" href="#no-op-local-development" title="Permanent link">&para;</a></h3>
-<p>Disables authentication entirely — requests share a synthetic development identity:</p>
+<p>Disables token validation — accepted requests use a synthetic identity:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agora_workbench.code_execution.auth</span><span class="w"> </span><span class="kn">import</span> <span class="n">create_noop_auth_config</span>
 <a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>
 <a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="n">server</span> <span class="o">=</span> <span class="n">CodeExecutionServer</span><span class="p">(</span>
@@ -1739,12 +1739,31 @@ single-user development. This separate acknowledgement does not authenticate
 callers and does not replace the remote-bind acknowledgement below.</p>
 <div class="admonition warning">
 <p class="admonition-title">Warning</p>
-<p>Never use no-op auth in production. It accepts any request without validation.
+<p>Never use no-op auth in production. It does not validate client identity.
 Servers using it default to loopback and refuse non-loopback binds. If a
 loopback-only container port mapping or authenticated reverse proxy provides
 the external security boundary, set <code>AGORA_ALLOW_UNAUTHENTICATED_REMOTE=1</code>
 (or pass <code>allow_unauthenticated_remote=True</code>) to acknowledge that responsibility.</p>
 </div>
+<p>Protected endpoints in no-op/open mode require a trusted <code>Host</code> header, even
+when listening on <code>0.0.0.0</code> or <code>::</code>. Loopback addresses, <code>localhost</code>, and the
+explicit non-wildcard bind hostname/address are trusted. For additional proxy
+or internal service names, set <code>AGORA_ALLOWED_HOSTS</code> to a comma-separated list
+of exact hostnames or IP addresses without ports (for example,
+<code>AGORA_ALLOWED_HOSTS=mcp.internal,dev.example.com</code>). Wildcard hostname patterns
+are not supported. Untrusted or malformed Host headers receive HTTP 421;
+the remote-bind acknowledgement does not disable this check.
+<code>run_http()</code> also includes these exact names in FastMCP's HTTP host allowlist
+when that API is available, preserving any existing FastMCP host entries and
+host/origin protection mode. This keeps loopback reverse-proxy access working
+when FastMCP's own request guard is enabled.</p>
+<p>These endpoints also reject cross-origin browser requests,
+including opaque (<code>null</code>) origins and same-site requests from a different origin.
+POST requests must use <code>Content-Type: application/json</code> (optionally with
+a charset). Native MCP and server-to-server JSON clients can still omit the
+Authorization header. These checks also apply when an arbitrary bearer token is
+supplied; such a token does not authenticate a no-op client. Health, catalog, and
+OAuth discovery endpoints remain available without these restrictions.</p>
 <h3 id="azure-entra-id">Azure Entra ID<a class="headerlink" href="#azure-entra-id" title="Permanent link">&para;</a></h3>
 <p>Full production auth with JWT validation, user identity extraction, and downstream credential provisioning:</p>
 <p>Install the Azure SDK extra first:</p>
