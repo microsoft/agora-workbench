@@ -986,6 +986,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Middleware behavior">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#browser-clients" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Browser clients
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -1608,6 +1625,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Middleware behavior">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#browser-clients" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Browser clients
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -1719,7 +1753,8 @@
 </table>
 <h2 id="built-in-configurations">Built-in configurations<a class="headerlink" href="#built-in-configurations" title="Permanent link">&para;</a></h2>
 <h3 id="no-op-local-development">No-op (local development)<a class="headerlink" href="#no-op-local-development" title="Permanent link">&para;</a></h3>
-<p>Disables token validation — accepted requests use a synthetic identity:</p>
+<p>Disables token validation and uses a synthetic identity. Shared browser-origin
+checks still apply:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agora_workbench.code_execution.auth</span><span class="w"> </span><span class="kn">import</span> <span class="n">create_noop_auth_config</span>
 <a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>
 <a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="n">server</span> <span class="o">=</span> <span class="n">CodeExecutionServer</span><span class="p">(</span>
@@ -1812,67 +1847,104 @@ OAuth discovery endpoints remain available without these restrictions.</p>
 <p>The <code>AuthMiddleware</code> (Starlette level) runs on every request:</p>
 <ul>
 <li><strong>Protected paths</strong>: <code>/mcp</code>, <code>/object-transfer/*</code> — require valid bearer token</li>
-<li><strong>Bypassed paths</strong>: <code>/health</code>, <code>/.well-known/*</code> — no auth required</li>
+<li><strong>Browser origins</strong>: protected paths reject requests with an <code>Origin</code> header unless
+  explicitly listed in <code>AuthConfig.allowed_origins</code>, including in no-op mode</li>
+<li><strong>Bypassed paths</strong>: <code>/health</code>, <code>/healthz</code>, <code>/catalog</code>, <code>/.well-known/*</code> — no auth required</li>
 <li><strong>On success</strong>: stores token, claims, and user identity in request context</li>
-<li><strong>On failure</strong>: returns 401 with RFC 9728 <code>WWW-Authenticate</code> header for OAuth discovery</li>
+<li><strong>On failure</strong>: rejects disallowed browser origins with 403 before token validation;
+  authentication failures return 401 with RFC 9728 <code>WWW-Authenticate</code> for OAuth discovery</li>
 </ul>
+<h3 id="browser-clients">Browser clients<a class="headerlink" href="#browser-clients" title="Permanent link">&para;</a></h3>
+<p>Both code-execution and connector servers deny requests carrying <code>Origin</code> on
+protected endpoints by default. Programmatic MCP and server-to-server clients
+without <code>Origin</code> continue to work unchanged. The server does not infer a trusted
+origin from the request's <code>Host</code> header.</p>
+<p>Server operators can explicitly allow a browser application's origin in their
+auth configuration, using either a custom <code>AuthConfig</code> or <code>dataclasses.replace</code>
+with a built-in configuration:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">dataclasses</span><span class="w"> </span><span class="kn">import</span> <span class="n">replace</span>
+<a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>
+<a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agora_workbench.code_execution.auth</span><span class="w"> </span><span class="kn">import</span> <span class="n">create_entra_auth_config</span>
+<a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a>
+<a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a><span class="n">auth_config</span> <span class="o">=</span> <span class="n">replace</span><span class="p">(</span>
+<a id="__codelineno-5-6" name="__codelineno-5-6" href="#__codelineno-5-6"></a>    <span class="n">create_entra_auth_config</span><span class="p">(),</span>
+<a id="__codelineno-5-7" name="__codelineno-5-7" href="#__codelineno-5-7"></a>    <span class="n">allowed_origins</span><span class="o">=</span><span class="p">(</span><span class="s2">&quot;https://workbench.example.com&quot;</span><span class="p">,</span> <span class="s2">&quot;http://localhost:3000&quot;</span><span class="p">),</span>
+<a id="__codelineno-5-8" name="__codelineno-5-8" href="#__codelineno-5-8"></a><span class="p">)</span>
+</code></pre></div>
+<p>Entries must match the browser's serialized HTTP(S) origin exactly: scheme, host,
+and non-default port, with no trailing slash or path. Wildcards and opaque
+<code>Origin: null</code> are not supported; malformed or duplicate Origin headers are
+rejected. Configure origins before starting the server; middleware takes a
+validated snapshot at initialization. This policy does not enable CORS, relax
+transport-level host/origin checks, or replace authentication. Browser clients
+may also need appropriate CORS configuration at their HTTP hosting boundary.</p>
+<p>The allowlist does not override the additional no-op/open-mode Host,
+same-origin, Fetch Metadata, or JSON requirements described above. Even
+same-origin browser requests require an explicitly configured origin.
+Object transfer remains server-to-server only: requests with <code>Origin</code> or
+<code>Sec-Fetch-Site</code> are rejected even when the origin is configured.</p>
+<p>Object-transfer requests additionally require <code>Content-Type: application/json</code>
+(parameters such as <code>charset=utf-8</code> are accepted), alongside the required v2
+protocol headers. Missing, duplicate, or other media types on v2 requests return
+415 before the body is read or staged. The built-in senders already supply the
+required JSON type.</p>
 <h2 id="custom-auth-implementations">Custom auth implementations<a class="headerlink" href="#custom-auth-implementations" title="Permanent link">&para;</a></h2>
 <p>Implement the three interfaces to integrate with any identity provider:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agora_workbench.code_execution.auth.base</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
-<a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>    <span class="n">AccessToken</span><span class="p">,</span>
-<a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>    <span class="n">AuthConfig</span><span class="p">,</span>
-<a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a>    <span class="n">CredentialProvider</span><span class="p">,</span>
-<a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a>    <span class="n">IdentityExtractor</span><span class="p">,</span>
-<a id="__codelineno-5-6" name="__codelineno-5-6" href="#__codelineno-5-6"></a>    <span class="n">TokenValidator</span><span class="p">,</span>
-<a id="__codelineno-5-7" name="__codelineno-5-7" href="#__codelineno-5-7"></a><span class="p">)</span>
-<a id="__codelineno-5-8" name="__codelineno-5-8" href="#__codelineno-5-8"></a>
-<a id="__codelineno-5-9" name="__codelineno-5-9" href="#__codelineno-5-9"></a><span class="k">class</span><span class="w"> </span><span class="nc">MyTokenValidator</span><span class="p">(</span><span class="n">TokenValidator</span><span class="p">):</span>
-<a id="__codelineno-5-10" name="__codelineno-5-10" href="#__codelineno-5-10"></a>    <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">validate</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">token</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">:</span>
-<a id="__codelineno-5-11" name="__codelineno-5-11" href="#__codelineno-5-11"></a>        <span class="c1"># Validate JWT signature, expiry, audience</span>
-<a id="__codelineno-5-12" name="__codelineno-5-12" href="#__codelineno-5-12"></a>        <span class="n">claims</span> <span class="o">=</span> <span class="n">verify_token</span><span class="p">(</span><span class="n">token</span><span class="p">)</span>
-<a id="__codelineno-5-13" name="__codelineno-5-13" href="#__codelineno-5-13"></a>        <span class="k">return</span> <span class="n">claims</span>
-<a id="__codelineno-5-14" name="__codelineno-5-14" href="#__codelineno-5-14"></a>
-<a id="__codelineno-5-15" name="__codelineno-5-15" href="#__codelineno-5-15"></a><span class="k">class</span><span class="w"> </span><span class="nc">MyIdentityExtractor</span><span class="p">(</span><span class="n">IdentityExtractor</span><span class="p">):</span>
-<a id="__codelineno-5-16" name="__codelineno-5-16" href="#__codelineno-5-16"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">extract</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">claims</span><span class="p">:</span> <span class="nb">dict</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
-<a id="__codelineno-5-17" name="__codelineno-5-17" href="#__codelineno-5-17"></a>        <span class="c1"># Return a unique user identifier</span>
-<a id="__codelineno-5-18" name="__codelineno-5-18" href="#__codelineno-5-18"></a>        <span class="k">return</span> <span class="n">claims</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">&quot;sub&quot;</span><span class="p">)</span>
-<a id="__codelineno-5-19" name="__codelineno-5-19" href="#__codelineno-5-19"></a>
-<a id="__codelineno-5-20" name="__codelineno-5-20" href="#__codelineno-5-20"></a><span class="k">class</span><span class="w"> </span><span class="nc">MyCredentialProvider</span><span class="p">(</span><span class="n">CredentialProvider</span><span class="p">):</span>
-<a id="__codelineno-5-21" name="__codelineno-5-21" href="#__codelineno-5-21"></a>    <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">get_token</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">scope</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">AccessToken</span><span class="p">:</span>
-<a id="__codelineno-5-22" name="__codelineno-5-22" href="#__codelineno-5-22"></a>        <span class="c1"># Acquire token for downstream resource</span>
-<a id="__codelineno-5-23" name="__codelineno-5-23" href="#__codelineno-5-23"></a>        <span class="n">token</span> <span class="o">=</span> <span class="k">await</span> <span class="n">my_token_source</span><span class="p">(</span><span class="n">scope</span><span class="p">)</span>
-<a id="__codelineno-5-24" name="__codelineno-5-24" href="#__codelineno-5-24"></a>        <span class="k">return</span> <span class="n">AccessToken</span><span class="p">(</span><span class="n">token</span><span class="o">=</span><span class="n">token</span><span class="o">.</span><span class="n">value</span><span class="p">,</span> <span class="n">expires_on</span><span class="o">=</span><span class="n">token</span><span class="o">.</span><span class="n">expires</span><span class="p">)</span>
-<a id="__codelineno-5-25" name="__codelineno-5-25" href="#__codelineno-5-25"></a>
-<a id="__codelineno-5-26" name="__codelineno-5-26" href="#__codelineno-5-26"></a><span class="n">my_auth</span> <span class="o">=</span> <span class="n">AuthConfig</span><span class="p">(</span>
-<a id="__codelineno-5-27" name="__codelineno-5-27" href="#__codelineno-5-27"></a>    <span class="n">token_validator</span><span class="o">=</span><span class="n">MyTokenValidator</span><span class="p">(),</span>
-<a id="__codelineno-5-28" name="__codelineno-5-28" href="#__codelineno-5-28"></a>    <span class="n">identity_extractor</span><span class="o">=</span><span class="n">MyIdentityExtractor</span><span class="p">(),</span>
-<a id="__codelineno-5-29" name="__codelineno-5-29" href="#__codelineno-5-29"></a>    <span class="n">credential_provider_factory</span><span class="o">=</span><span class="k">lambda</span> <span class="n">user_token</span><span class="p">:</span> <span class="n">MyCredentialProvider</span><span class="p">(),</span>
-<a id="__codelineno-5-30" name="__codelineno-5-30" href="#__codelineno-5-30"></a><span class="p">)</span>
-<a id="__codelineno-5-31" name="__codelineno-5-31" href="#__codelineno-5-31"></a>
-<a id="__codelineno-5-32" name="__codelineno-5-32" href="#__codelineno-5-32"></a><span class="n">server</span> <span class="o">=</span> <span class="n">CodeExecutionServer</span><span class="p">(</span><span class="n">server_config</span><span class="o">=</span><span class="n">config</span><span class="p">,</span> <span class="n">auth_config</span><span class="o">=</span><span class="n">my_auth</span><span class="p">)</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agora_workbench.code_execution.auth.base</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
+<a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>    <span class="n">AccessToken</span><span class="p">,</span>
+<a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>    <span class="n">AuthConfig</span><span class="p">,</span>
+<a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a>    <span class="n">CredentialProvider</span><span class="p">,</span>
+<a id="__codelineno-6-5" name="__codelineno-6-5" href="#__codelineno-6-5"></a>    <span class="n">IdentityExtractor</span><span class="p">,</span>
+<a id="__codelineno-6-6" name="__codelineno-6-6" href="#__codelineno-6-6"></a>    <span class="n">TokenValidator</span><span class="p">,</span>
+<a id="__codelineno-6-7" name="__codelineno-6-7" href="#__codelineno-6-7"></a><span class="p">)</span>
+<a id="__codelineno-6-8" name="__codelineno-6-8" href="#__codelineno-6-8"></a>
+<a id="__codelineno-6-9" name="__codelineno-6-9" href="#__codelineno-6-9"></a><span class="k">class</span><span class="w"> </span><span class="nc">MyTokenValidator</span><span class="p">(</span><span class="n">TokenValidator</span><span class="p">):</span>
+<a id="__codelineno-6-10" name="__codelineno-6-10" href="#__codelineno-6-10"></a>    <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">validate</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">token</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">:</span>
+<a id="__codelineno-6-11" name="__codelineno-6-11" href="#__codelineno-6-11"></a>        <span class="c1"># Validate JWT signature, expiry, audience</span>
+<a id="__codelineno-6-12" name="__codelineno-6-12" href="#__codelineno-6-12"></a>        <span class="n">claims</span> <span class="o">=</span> <span class="n">verify_token</span><span class="p">(</span><span class="n">token</span><span class="p">)</span>
+<a id="__codelineno-6-13" name="__codelineno-6-13" href="#__codelineno-6-13"></a>        <span class="k">return</span> <span class="n">claims</span>
+<a id="__codelineno-6-14" name="__codelineno-6-14" href="#__codelineno-6-14"></a>
+<a id="__codelineno-6-15" name="__codelineno-6-15" href="#__codelineno-6-15"></a><span class="k">class</span><span class="w"> </span><span class="nc">MyIdentityExtractor</span><span class="p">(</span><span class="n">IdentityExtractor</span><span class="p">):</span>
+<a id="__codelineno-6-16" name="__codelineno-6-16" href="#__codelineno-6-16"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">extract</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">claims</span><span class="p">:</span> <span class="nb">dict</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
+<a id="__codelineno-6-17" name="__codelineno-6-17" href="#__codelineno-6-17"></a>        <span class="c1"># Return a unique user identifier</span>
+<a id="__codelineno-6-18" name="__codelineno-6-18" href="#__codelineno-6-18"></a>        <span class="k">return</span> <span class="n">claims</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">&quot;sub&quot;</span><span class="p">)</span>
+<a id="__codelineno-6-19" name="__codelineno-6-19" href="#__codelineno-6-19"></a>
+<a id="__codelineno-6-20" name="__codelineno-6-20" href="#__codelineno-6-20"></a><span class="k">class</span><span class="w"> </span><span class="nc">MyCredentialProvider</span><span class="p">(</span><span class="n">CredentialProvider</span><span class="p">):</span>
+<a id="__codelineno-6-21" name="__codelineno-6-21" href="#__codelineno-6-21"></a>    <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">get_token</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">scope</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">AccessToken</span><span class="p">:</span>
+<a id="__codelineno-6-22" name="__codelineno-6-22" href="#__codelineno-6-22"></a>        <span class="c1"># Acquire token for downstream resource</span>
+<a id="__codelineno-6-23" name="__codelineno-6-23" href="#__codelineno-6-23"></a>        <span class="n">token</span> <span class="o">=</span> <span class="k">await</span> <span class="n">my_token_source</span><span class="p">(</span><span class="n">scope</span><span class="p">)</span>
+<a id="__codelineno-6-24" name="__codelineno-6-24" href="#__codelineno-6-24"></a>        <span class="k">return</span> <span class="n">AccessToken</span><span class="p">(</span><span class="n">token</span><span class="o">=</span><span class="n">token</span><span class="o">.</span><span class="n">value</span><span class="p">,</span> <span class="n">expires_on</span><span class="o">=</span><span class="n">token</span><span class="o">.</span><span class="n">expires</span><span class="p">)</span>
+<a id="__codelineno-6-25" name="__codelineno-6-25" href="#__codelineno-6-25"></a>
+<a id="__codelineno-6-26" name="__codelineno-6-26" href="#__codelineno-6-26"></a><span class="n">my_auth</span> <span class="o">=</span> <span class="n">AuthConfig</span><span class="p">(</span>
+<a id="__codelineno-6-27" name="__codelineno-6-27" href="#__codelineno-6-27"></a>    <span class="n">token_validator</span><span class="o">=</span><span class="n">MyTokenValidator</span><span class="p">(),</span>
+<a id="__codelineno-6-28" name="__codelineno-6-28" href="#__codelineno-6-28"></a>    <span class="n">identity_extractor</span><span class="o">=</span><span class="n">MyIdentityExtractor</span><span class="p">(),</span>
+<a id="__codelineno-6-29" name="__codelineno-6-29" href="#__codelineno-6-29"></a>    <span class="n">credential_provider_factory</span><span class="o">=</span><span class="k">lambda</span> <span class="n">user_token</span><span class="p">:</span> <span class="n">MyCredentialProvider</span><span class="p">(),</span>
+<a id="__codelineno-6-30" name="__codelineno-6-30" href="#__codelineno-6-30"></a><span class="p">)</span>
+<a id="__codelineno-6-31" name="__codelineno-6-31" href="#__codelineno-6-31"></a>
+<a id="__codelineno-6-32" name="__codelineno-6-32" href="#__codelineno-6-32"></a><span class="n">server</span> <span class="o">=</span> <span class="n">CodeExecutionServer</span><span class="p">(</span><span class="n">server_config</span><span class="o">=</span><span class="n">config</span><span class="p">,</span> <span class="n">auth_config</span><span class="o">=</span><span class="n">my_auth</span><span class="p">)</span>
 </code></pre></div>
 <h3 id="using-a-custom-authconfig-with-the-connector-cli">Using a custom AuthConfig with the connector CLI<a class="headerlink" href="#using-a-custom-authconfig-with-the-connector-cli" title="Permanent link">&para;</a></h3>
 <p>Connector servers (<code>mcp-connector-server</code>) select their backend from the environment, so a custom <code>AuthConfig</code> can be injected without forking the CLI. Point <code>CONNECTOR_AUTH_FACTORY</code> at a <code>"module.path:factory"</code> returning an <code>AuthConfig</code>:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="c1"># my_pkg/auth.py</span>
-<a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agora_workbench.code_execution.auth</span><span class="w"> </span><span class="kn">import</span> <span class="n">AuthConfig</span>
-<a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>
-<a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a><span class="k">def</span><span class="w"> </span><span class="nf">create_auth_config</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="n">AuthConfig</span><span class="p">:</span>
-<a id="__codelineno-6-5" name="__codelineno-6-5" href="#__codelineno-6-5"></a>    <span class="k">return</span> <span class="n">AuthConfig</span><span class="p">(</span>
-<a id="__codelineno-6-6" name="__codelineno-6-6" href="#__codelineno-6-6"></a>        <span class="n">token_validator</span><span class="o">=</span><span class="n">MyTokenValidator</span><span class="p">(),</span>
-<a id="__codelineno-6-7" name="__codelineno-6-7" href="#__codelineno-6-7"></a>        <span class="n">identity_extractor</span><span class="o">=</span><span class="n">MyIdentityExtractor</span><span class="p">(),</span>
-<a id="__codelineno-6-8" name="__codelineno-6-8" href="#__codelineno-6-8"></a>        <span class="n">protected_resource_metadata</span><span class="o">=</span><span class="p">{</span><span class="s2">&quot;resource&quot;</span><span class="p">:</span> <span class="s2">&quot;https://my-connector.example.com&quot;</span><span class="p">},</span>
-<a id="__codelineno-6-9" name="__codelineno-6-9" href="#__codelineno-6-9"></a>    <span class="p">)</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="c1"># my_pkg/auth.py</span>
+<a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agora_workbench.code_execution.auth</span><span class="w"> </span><span class="kn">import</span> <span class="n">AuthConfig</span>
+<a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a>
+<a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a><span class="k">def</span><span class="w"> </span><span class="nf">create_auth_config</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="n">AuthConfig</span><span class="p">:</span>
+<a id="__codelineno-7-5" name="__codelineno-7-5" href="#__codelineno-7-5"></a>    <span class="k">return</span> <span class="n">AuthConfig</span><span class="p">(</span>
+<a id="__codelineno-7-6" name="__codelineno-7-6" href="#__codelineno-7-6"></a>        <span class="n">token_validator</span><span class="o">=</span><span class="n">MyTokenValidator</span><span class="p">(),</span>
+<a id="__codelineno-7-7" name="__codelineno-7-7" href="#__codelineno-7-7"></a>        <span class="n">identity_extractor</span><span class="o">=</span><span class="n">MyIdentityExtractor</span><span class="p">(),</span>
+<a id="__codelineno-7-8" name="__codelineno-7-8" href="#__codelineno-7-8"></a>        <span class="n">protected_resource_metadata</span><span class="o">=</span><span class="p">{</span><span class="s2">&quot;resource&quot;</span><span class="p">:</span> <span class="s2">&quot;https://my-connector.example.com&quot;</span><span class="p">},</span>
+<a id="__codelineno-7-9" name="__codelineno-7-9" href="#__codelineno-7-9"></a>    <span class="p">)</span>
 </code></pre></div>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="nb">export</span><span class="w"> </span><span class="nv">CONNECTOR_AUTH_FACTORY</span><span class="o">=</span><span class="s2">&quot;my_pkg.auth:create_auth_config&quot;</span>
-<a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>mcp-connector-server
+<div class="highlight"><pre><span></span><code><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="nb">export</span><span class="w"> </span><span class="nv">CONNECTOR_AUTH_FACTORY</span><span class="o">=</span><span class="s2">&quot;my_pkg.auth:create_auth_config&quot;</span>
+<a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a>mcp-connector-server
 </code></pre></div>
 <p>The attribute may be dotted (<code>my_pkg.auth:Backend.create</code>) to reach a classmethod. The package providing it must be installed in the connector's environment; if it can't be imported, the resolved attribute is missing, or the factory returns something other than an <code>AuthConfig</code>, the connector fails to start with an explicit error rather than falling back to another backend.</p>
 <p>Alternatively, a downstream package can ship its own console script that reuses all of the CLI's environment parsing and server selection:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="c1"># my_pkg/console.py</span>
-<a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agora_workbench.connector.cli</span><span class="w"> </span><span class="kn">import</span> <span class="n">main</span>
-<a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a>
-<a id="__codelineno-8-4" name="__codelineno-8-4" href="#__codelineno-8-4"></a><span class="k">def</span><span class="w"> </span><span class="nf">run</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-<a id="__codelineno-8-5" name="__codelineno-8-5" href="#__codelineno-8-5"></a>    <span class="n">main</span><span class="p">(</span><span class="n">auth_config_factory</span><span class="o">=</span><span class="n">create_auth_config</span><span class="p">)</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="c1"># my_pkg/console.py</span>
+<a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agora_workbench.connector.cli</span><span class="w"> </span><span class="kn">import</span> <span class="n">main</span>
+<a id="__codelineno-9-3" name="__codelineno-9-3" href="#__codelineno-9-3"></a>
+<a id="__codelineno-9-4" name="__codelineno-9-4" href="#__codelineno-9-4"></a><span class="k">def</span><span class="w"> </span><span class="nf">run</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<a id="__codelineno-9-5" name="__codelineno-9-5" href="#__codelineno-9-5"></a>    <span class="n">main</span><span class="p">(</span><span class="n">auth_config_factory</span><span class="o">=</span><span class="n">create_auth_config</span><span class="p">)</span>
 </code></pre></div>
 <p>An explicitly passed <code>auth_config_factory</code> takes precedence over <code>CONNECTOR_AUTH_FACTORY</code>, which takes precedence over the Entra ID variables.</p>
 <h3 id="connector-auth-resolution-order">Connector auth resolution order<a class="headerlink" href="#connector-auth-resolution-order" title="Permanent link">&para;</a></h3>
