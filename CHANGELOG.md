@@ -38,6 +38,9 @@ changes that require action from existing users. Each entry there states who is 
 
 ### Changed
 
+- Documentation builds and publishing run in separate jobs, with repository
+  write permissions limited to the Git-only publishing job
+  ([#454](https://github.com/microsoft/agora-workbench/pull/454)).
 - Documentation deployment validates inputs before building and verifies
   versioned build and publication behavior
   ([#457](https://github.com/microsoft/agora-workbench/pull/457)).

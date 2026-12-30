@@ -106,6 +106,8 @@ def test_ref_controlled_build_has_no_publishing_authority(workflow):
     jobs = workflow["jobs"]
     assert workflow["permissions"] == {}
     assert jobs["build"]["permissions"] == {"contents": "read"}
+    assert "github.token" not in json.dumps(jobs["build"])
+    assert "secrets.GITHUB_TOKEN" not in json.dumps(jobs["build"])
     assert [name for name, job in jobs.items() if job.get("permissions", {}).get("contents") == "write"] == ["deploy"]
     assert jobs["deploy"]["needs"] == "build"
     assert jobs["build"]["outputs"]["artifact_name"] == "${{ steps.deployment.outputs.artifact_name }}"
@@ -132,6 +134,8 @@ def test_ref_controlled_build_has_no_publishing_authority(workflow):
     assert len(publisher_steps) == 2
     assert publisher_steps[0]["uses"].startswith("actions/download-artifact@")
     assert publisher_steps[1]["name"] == "Publish documentation"
+    assert "uv " not in publisher_steps[1]["run"]
+    assert "mike " not in publisher_steps[1]["run"]
     assert not any(step.get("uses", "").startswith("actions/checkout@") for step in publisher_steps)
 
 
@@ -275,6 +279,10 @@ def test_publisher_treats_bundle_as_data_and_only_fast_forwards_pages(
     assert _git(remote, "rev-parse", "refs/heads/main") == main_sha
     assert not sentinel.exists()
     assert _git(runner_temp / "docs-publish.git", "rev-parse", "--is-bare-repository") == "true"
+    publisher_config = (runner_temp / "docs-publish.git" / "config").read_text()
+    assert "unused-for-local-remote" not in publisher_config
+    assert "extraheader" not in publisher_config.lower()
+    assert "credential" not in publisher_config.lower()
 
 
 @pytest.mark.parametrize("artifact_kind", ["directory", "symlink", "invalid-bundle"])
