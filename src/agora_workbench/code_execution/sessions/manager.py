@@ -43,6 +43,7 @@ from .network_isolation import (
     validate_seccomp_kernel_environment,
 )
 from .storage import InMemoryStorage, SessionStorageBackend
+from .regex import install_regex_helper
 
 # Display-data capture: priority of renderable MIME types to extract from
 # Jupyter `display_data` / `execute_result` messages.  Higher priority first.
@@ -1421,6 +1422,7 @@ class SessionManager:
             kernel_client = kernel_manager.client()
             kernel_client.start_channels()
             await kernel_client.wait_for_ready()
+            await install_regex_helper(kernel_client)
             if seccomp_working_dir is not None:
                 await install_seccomp_network_filter(kernel_client, seccomp_working_dir)
 

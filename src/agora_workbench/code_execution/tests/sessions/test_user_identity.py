@@ -118,6 +118,10 @@ class TestUserTokenKernelPropagation:
         kc.start_channels = MagicMock()
         kc.wait_for_ready = AsyncMock()
         kc.stop_channels = MagicMock()
+        kc.execute.return_value = "bootstrap"
+        kc.get_shell_msg = AsyncMock(
+            return_value={"parent_header": {"msg_id": "bootstrap"}, "content": {"status": "ok"}}
+        )
 
         km.client = MagicMock(return_value=kc)
         return km, kc
@@ -451,7 +455,7 @@ class TestUserTokenKernelPropagation:
 
         def make_ipc_dir(*_args, **_kwargs):
             ipc_dir.mkdir()
-            return str(ipc_dir)
+            return ipc_dir
 
         with (
             patch(
@@ -467,7 +471,7 @@ class TestUserTokenKernelPropagation:
                 return_value=subprocess.CompletedProcess([], 0, "", ""),
             ),
             patch(
-                "agora_workbench.code_execution.sessions.network_isolation.tempfile.mkdtemp",
+                "agora_workbench.code_execution.sessions.manager.configure_isolated_kernel",
                 side_effect=make_ipc_dir,
             ),
             pytest.raises(RuntimeError, match="kernel failed"),

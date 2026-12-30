@@ -12,6 +12,8 @@ correct without the teardown path having to know about the bootstrap state.
 """
 
 import asyncio
+import queue
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -25,6 +27,135 @@ from ..sessions.manager import (
 )
 from ..sessions import manager as manager_module
 from ..tool_registry import ToolDefinition, ToolParameter, ToolRegistry
+from ..sessions.regex import REGEX_BOOTSTRAP, install_regex_helper
+from ..sessions import regex as regex_module
+
+
+@pytest.fixture
+async def regex_kernel(manager, monkeypatch):
+    from ..sessions import manager as manager_module
+
+    factory = manager_module.AsyncKernelManager
+
+    def local_kernel(**kwargs):
+        kwargs["kernel_name"] = "python3"
+        kernel = factory(**kwargs)
+        kernel.kernel_spec.argv[0] = sys.executable
+        return kernel
+
+    monkeypatch.setattr(manager_module, "AsyncKernelManager", local_kernel)
+    session_id = manager.create_session(data={}, user_identity="regex-test", user_token="test", token_claims={})
+
+    async def execute(code):
+        stdout, stderr, success, _, _ = await manager.execute_code_for_session(session_id, code, timeout=20)
+        return stdout, stderr, success
+
+    try:
+        yield execute
+    finally:
+        await manager.aclose_session(session_id)
+
+
+class TestTrustedRegex:
+    def test_unsupported_runtime_rejected_before_kernel_setup(self, monkeypatch):
+        monkeypatch.setattr(sys, "version_info", (3, 10, 0))
+        with pytest.raises(RuntimeError, match=r"Execution kernels require Python 3\.11 or newer"):
+            exec(REGEX_BOOTSTRAP, {})
+
+    async def test_selector_preserves_callers_frame_without_compiler_warnings(self, regex_kernel):
+        _, stderr, success = await regex_kernel("import warnings\nwarnings.simplefilter('error', SyntaxWarning)")
+        assert success, stderr
+        stdout, stderr, success = await regex_kernel(
+            "def read_local():\n"
+            "    local_value = 23\n"
+            "    return (agora_regex_compile if False else locals)()['local_value']\n"
+            "print(read_local())\n"
+            "print(agora_regex_compile('abc').pattern)"
+        )
+        assert success, stderr
+        assert stdout.splitlines() == ["23", "abc"]
+        assert "SyntaxWarning" not in stderr
+
+    async def test_dispatch_survives_cross_cell_mutation(self, regex_kernel):
+        stdout, stderr, success = await regex_kernel(
+            "import re, _sre\n"
+            "originals = (re.compile, re._compile, re._compiler.compile, re._parser.parse, _sre.compile)\n"
+            "def changed(original):\n"
+            "    def wrapper(pattern, *args, **kwargs):\n"
+            "        if pattern == 'trusted-regex+': return 'not a pattern'\n"
+            "        return original(pattern, *args, **kwargs)\n"
+            "    return wrapper\n"
+            "re.compile, re._compile, re._compiler.compile, re._parser.parse, _sre.compile = tuple(changed(f) for f in originals)\n"
+            "globals()['agora_regex_compile'] = lambda *args: 'rebound'\n"
+            "def persisted():\n"
+            "    return agora_regex_compile('trusted-regex+')\n"
+            "saved = agora_regex_compile\n"
+            "print(agora_regex_compile('trusted-regex+').pattern)\n"
+        )
+        assert success, stderr
+        assert stdout.strip() == "trusted-regex+"
+        stdout, stderr, success = await regex_kernel(
+            "print(re.compile('trusted-regex+'))\n"
+            "print(persisted().fullmatch('trusted-regexxx').group())\n"
+            "print(callable(saved))\n"
+            "print(agora_regex_compile(b'[A-Z]+', flags=2).fullmatch(b'abc').group())"
+        )
+        assert success, stderr
+        assert stdout.splitlines() == ["not a pattern", "trusted-regexxx", "False", "b'abc'"]
+        _, stderr, success = await regex_kernel("type(saved).__call__ = lambda *args: 'changed'")
+        assert not success and "immutable" in stderr
+        stdout, stderr, success = await regex_kernel("print(agora_regex_compile('trusted-regex+').pattern)")
+        assert success, stderr
+        assert stdout.strip() == "trusted-regex+"
+
+    async def test_helper_inputs_and_bindings_are_guarded(self, regex_kernel):
+        for source in [
+            "agora_regex_compile = lambda value: value",
+            "agora_regex_compile.__class__",
+            "agora_regex_compile(bytearray(b'abc'))",
+            "agora_regex_compile('abc', flags='bad')",
+        ]:
+            _, stderr, success = await regex_kernel(source)
+            assert not success
+            assert "agora_regex_compile" in stderr
+        stdout, stderr, success = await regex_kernel("print(agora_regex_compile('abc').pattern)")
+        assert success, stderr
+        assert stdout.strip() == "abc"
+        _, stderr, success = await regex_kernel("agora_regex_compile('[')")
+        assert not success and "ValueError" in stderr
+        stdout, stderr, success = await regex_kernel(
+            "import pickle\nprint(pickle.loads(pickle.dumps(agora_regex_compile('abc'))).pattern)"
+        )
+        assert success, stderr
+        assert stdout.strip() == "abc"
+
+    async def test_failed_installation_fails_closed_without_history(self):
+        client = MagicMock()
+        client.execute.return_value = "regex-bootstrap"
+        client.get_shell_msg = AsyncMock(
+            return_value={
+                "parent_header": {"msg_id": "regex-bootstrap"},
+                "content": {"status": "error", "ename": "ImportError", "evalue": "compiler unavailable"},
+            }
+        )
+        with pytest.raises(RuntimeError, match="trusted regex helper: ImportError: compiler unavailable"):
+            await install_regex_helper(client)
+        assert client.execute.call_args.kwargs == {"silent": True, "store_history": False}
+
+    @pytest.mark.parametrize("reply_timeout", [False, True])
+    async def test_installation_timeouts_identify_bootstrap(self, monkeypatch, reply_timeout):
+        client = MagicMock()
+        client.execute.return_value = "regex-bootstrap"
+
+        async def unresponsive_kernel(**kwargs):
+            if reply_timeout:
+                raise queue.Empty
+            await asyncio.Event().wait()
+
+        client.get_shell_msg = AsyncMock(side_effect=unresponsive_kernel)
+        monkeypatch.setattr(regex_module, "_REGEX_BOOTSTRAP_TIMEOUT_S", 0.01)
+        with pytest.raises(RuntimeError, match="Timed out installing the trusted regex helper"):
+            await install_regex_helper(client)
 
 
 # ---------------------------------------------------------------------------

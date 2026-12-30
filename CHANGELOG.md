@@ -12,6 +12,16 @@ changes that require action from existing users. Each entry there states who is 
 
 ### Fixed
 
+- Code validation now applies filesystem and process-call policies more consistently
+  while preserving supported local helpers, lexical receiver bindings,
+  fixed literal unpacking, and non-filesystem operations.
+  Configured-interpreter metadata is prepared without blocking validation,
+  concurrent initialization waits for metadata and assets to finish and can
+  retry interrupted attempts, and startup failures retain their diagnostic details.
+  Attribute updates invalidate shared receiver aliases conservatively. Migration
+  guidance explains conservative provenance, data-derived receiver proofs,
+  and unavailable-metadata handling
+  ([#442](https://github.com/microsoft/agora-workbench/pull/442)).
 - Submitted Python is validated against the target interpreter before execution,
   with consistent syntax diagnostics across foreground, background, and parallel
   execution modes
@@ -48,6 +58,13 @@ changes that require action from existing users. Each entry there states who is 
 
 ### Breaking
 
+- Execution kernels now require Python 3.11 or newer; rebuild older kernel
+  environments before upgrading. Submitted code requires explicit receiver-result
+  proofs for screened operations and uses the pre-loaded `agora_regex_compile(pattern, flags=0)`
+  helper instead of `re.compile`. Migrate opaque domain operations to trusted
+  tools or explicit server policies; see the
+  [migration guide](docs/guide/server-options.md#submitted-code-screening-and-regex-migration)
+  ([#442](https://github.com/microsoft/agora-workbench/pull/442)).
 - Raw local asset references require explicit `allowed_local_roots`
   configuration in the session data-manager factory. Catalog-backed loading and
   configured startup assets remain available

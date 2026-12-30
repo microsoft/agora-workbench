@@ -23,6 +23,7 @@ import time
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -71,6 +72,7 @@ def manager(tmp_path, monkeypatch) -> SessionManager:
     from .. import sessions as sessions_pkg
 
     monkeypatch.setattr(sessions_pkg.manager, "_OUTPUTS_BASE_DIR", tmp_path)
+    monkeypatch.setattr(sessions_pkg.manager, "install_regex_helper", AsyncMock())
     return sessions_pkg.SessionManager()
 
 
@@ -1590,9 +1592,12 @@ class TestKernelRebuildWaits:
 
         monkeypatch.setattr(sessions_pkg.manager, "AsyncKernelManager", FakeKernelManager)
 
+        install_regex = AsyncMock()
+        monkeypatch.setattr(sessions_pkg.manager, "install_regex_helper", install_regex)
         kernel = await manager._get_or_create_kernel("restored")
 
         assert kernel == manager._kernels["restored"]
+        install_regex.assert_awaited_once_with(kernel[1])
         assert manager._session_generations["restored"] == manager._kernel_session_generations["restored"]
         await manager.aclose_session("restored")
 

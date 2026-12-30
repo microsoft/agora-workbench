@@ -79,6 +79,8 @@ The `type` field on `ServerConfig` controls how the Python environment is manage
 
 `CodeExecutionServer` runs code in a session-backed kernel using an environment built from `ServerConfig.dependency_file`, regardless of `type` (`uv`, `conda`, or `pip`).
 
+Execution kernels require Python 3.11 or newer, including custom kernelspecs.
+
 - For `type="uv"` and `type="pip"`, `dependency_file` contains `requirements.txt` content
 - For `type="conda"`, `dependency_file` contains `environment.yml` content
 - For native/compiled dependencies in conda environments (for example `ngspice`, `gdal`, `netcdf4`), use **`conda-forge`** rather than system package managers like `apt-get`
@@ -418,6 +420,92 @@ materialized before execution remain available to the kernel.
     expose host-control or network-proxy Unix sockets (for example, a container
     runtime socket) to kernel code. Hostile multi-user workloads additionally
     require per-kernel OS identities or separate worker isolation.
+
+### Submitted-code screening and regex migration
+
+Code screening is a per-cell, best-effort AST policy, **not an OS sandbox**.
+It does not replace worker isolation for hostile Python workloads.
+
+Screened filesystem/process method names now require a positive receiver proof.
+Unknown variables, factory results, unresolved attributes, mixed known/unknown
+branches, overridable parameter defaults, and values inherited from earlier
+cells no longer receive an exemption merely because no restricted source was
+found. Known restricted families retain their method-specific restrictions.
+Supported proofs include builtin literals, preceding unconditional lexical
+bindings (including fixed literal tuple/list unpacking), unambiguous absolute
+module imports, and a small catalog of known string and
+Path results (including string-valued `name`, `stem`, `suffix`, `drive`, `root`,
+and `anchor` properties). Unrelated scopes do not shadow these receiver bindings.
+Uncatalogued metadata attributes, namespace/environment lookups, and
+mapping-iteration variables do not by themselves establish receiver proofs,
+even when their values are commonly strings.
+Conflicting reference writes or bindings invalidate a proof; a later explicit
+builtin value can establish a fresh data proof after a wildcard import.
+Attribute writes also invalidate aliases of the changed module or object.
+When object identity is unclear, existing reference proofs are dropped
+conservatively. Resolved writes do not conflate distinct known modules, and
+later literal bindings can establish fresh proofs. Wildcard
+exports come from the configured kernel interpreter, not the server's Python.
+They are prepared off the event loop during environment initialization;
+validation only reads the prepared table and remains conservative when it is
+unavailable. Concurrent warm/startup calls share serialized initialization;
+readiness is published only after metadata probing and asset provisioning
+finish. Cancelled or failed attempts leave initialization retryable.
+
+Receiver and local-helper proofs are lexical, but restricted-callable provenance
+is accumulated conservatively across the submitted cell. Reusing an alias from
+an unrelated scope can still reject an imported callable that has no supported
+positive proof. Use distinct alias names for independent imported callables;
+proven builtin receivers and scope-proven local helpers retain their supported
+exemptions. This does not exempt calls inside a helper's body.
+
+If interpreter export discovery fails, initialization can still finish, but
+wildcard imports cannot establish which previous helpers or receiver bindings
+they leave unchanged. Valid cells relying on those exemptions may be rejected.
+Prefer explicit imports and fresh stable bindings instead of wildcard imports.
+Check that the configured interpreter starts in isolated, stdlib-only mode;
+after repairing its startup, restart the Workbench server to refresh cached
+export metadata. Missing metadata never grants a screening exemption.
+
+Relative imports do not earn standard-library proofs. Same-cell
+scope-proven local functions and lambdas retain their bare-call compatibility.
+
+For domain operations such as `frame.rename(...)` whose receiver cannot be
+proved, move the operation into a trusted registered domain tool and call its
+proxy, or explicitly customize the server's `validate_code` policy. Merely
+wrapping the same unresolved member call in a submitted helper does not exempt
+its body. Resubmit necessary imports and stable bindings with each cell.
+
+Direct `compile(...)`, `re.compile(...)`, and their tracked aliases are screened,
+including after a same-cell import. Replace submitted regex compilation with:
+
+```python
+pattern = agora_regex_compile(r"[A-Z]+", flags=2)  # integer IGNORECASE flag
+matches = pattern.findall("one TWO three")
+```
+
+`agora_regex_compile` is pre-loaded on every new kernel. It accepts a plain
+`str` or `bytes` pattern and plain integer flags (use `int(re.IGNORECASE)` when
+working with `re` flag constants), and returns a native compiled regex pattern.
+Invalid patterns raise `ValueError`; invalid argument types raise `TypeError`.
+This reserved intrinsic supports direct calls (including function bodies and
+comprehensions), not first-class callable use: replace `map(re.compile, patterns)`
+with `[agora_regex_compile(p) for p in patterns]`. Do not alias, assign, import
+over, shadow, or introspect it. Transparent callable selectors containing it
+are supported, but their helper-valued results are not reusable callable aliases.
+Kernel dispatch binds it independently of the mutable user namespace, including
+inside persisted function bodies. Its compiler uses private stdlib module state
+initialized before submitted cells, rather than a mutable `re.compile` alias.
+Execution kernels, including custom kernelspecs, require Python 3.11 or newer,
+matching the server's minimum Python version. Older kernels are rejected at
+startup; rebuild their environments with Python 3.11+ before upgrading. The
+server and kernel may use different supported Python versions.
+This does not harden arbitrary Python introspection or kernel internals into a
+security boundary. Regex evaluation remains subject to normal execution limits.
+
+Restart the Workbench server/kernels when upgrading. Existing kernels do not
+gain a new bootstrap retroactively. Trusted host and domain-tool code can keep
+using `re.compile`; this migration applies to submitted code only.
 
 ### Features
 

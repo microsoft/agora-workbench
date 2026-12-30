@@ -3,14 +3,17 @@
 import __future__
 import ast
 import asyncio
+import importlib
 import json
+import os
 import shutil
 import sys
 import threading
 import tracemalloc
 from contextvars import ContextVar
 from pathlib import Path
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -28,12 +31,22 @@ def server(request, tmp_path):
         description="Test environment",
         dependency_file="# empty",
     )
-    server = CodeExecutionServer(server_config=config, auth_config=create_noop_auth_config())
+    instance = CodeExecutionServer(server_config=config, auth_config=create_noop_auth_config())
+    instance._kernel_wildcard_exports = {}
+    for name in ("os", "posix", "nt", "glob", "pathlib", "re"):
+        try:
+            module = importlib.import_module(name)
+        except ImportError:
+            instance._kernel_wildcard_exports[name] = set()
+            continue
+        instance._kernel_wildcard_exports[name] = set(
+            getattr(module, "__all__", [name for name in vars(module) if not name.startswith("_")])
+        )
     if request.param == "configured":
         python = tmp_path / "python"
         python.symlink_to(sys.executable)
-        server._python_executable = python
-    return server
+        instance._python_executable = python
+    return instance
 
 
 # =====================================================================
@@ -55,6 +68,13 @@ class TestBasicValidation:
         ok, msg = server.validate_code('print("hello")')
         assert ok is True
         assert msg is None
+
+    @pytest.mark.parametrize("prior_cell", ["import re", "re = provider"])
+    def test_prior_cell_regex_binding_does_not_establish_exemption(self, server, prior_cell):
+        assert server.validate_code(prior_cell) == (True, None)
+        ok, message = server.validate_code("re.compile('example')")
+        assert ok is False
+        assert "not allowed" in message.lower()
 
     def test_future_flags_do_not_skip_compilation(self):
         flags = __future__.barry_as_FLUFL.compiler_flag | ast.PyCF_ONLY_AST
@@ -150,6 +170,31 @@ class TestBasicValidation:
         monkeypatch.setattr(syntax_validation, "_parse_and_compile", unexpected_compile)
         monkeypatch.setattr(syntax_validation, "_limit_validation_memory", unexpected_compile)
         assert isinstance(syntax_validation.parse_code("value = 1"), ast.Module)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "re.compile('example')\nimport re",
+            "if enabled:\n    import re\nre.compile('example')",
+            "def load_regex():\n    import re\nre.compile('example')",
+        ],
+    )
+    def test_regex_exception_requires_preceding_unconditional_import(self, server, code):
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "code", ["import re\nre.compile('example')", "import re as regex\nregex.compile('example')"]
+    )
+    def test_imported_regex_compilation_requires_migration(self, server, code):
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "agora_regex_compile" in message
+
+    @pytest.mark.parametrize("code", ["agora_regex_compile('example')", "agora_regex_compile(b'example', flags=2)"])
+    def test_trusted_regex_helper_allowed(self, server, code):
+        assert server.validate_code(code) == (True, None)
 
     @pytest.mark.parametrize(
         "code",
@@ -722,6 +767,610 @@ class TestBlockedModules:
 
 
 # =====================================================================
+# Compound call targets
+# =====================================================================
+
+
+class TestReceiverAndRegexPolicy:
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import os\nimport os\nos.sep.replace('a', 'b')",
+            "from os import sep\nfrom os import sep\nsep.replace('a', 'b')",
+            "from pathlib import Path\nfrom pathlib import Path\nPath('report.csv').stem.replace('a', 'b')",
+        ],
+    )
+    def test_identical_repeated_imports_preserve_proofs(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import os\nos = unknown\nimport os\nos.sep.replace('a', 'b')",
+            "import os\nimport other as os\nimport os\nos.sep.replace('a', 'b')",
+            "import os\nimport os\nfrom unknown import *\nos.sep.replace('a', 'b')",
+        ],
+    )
+    def test_repeated_imports_with_conflicting_bindings_remain_screened(self, server, code):
+        assert server.validate_code(code)[0] is False
+
+    @pytest.mark.parametrize("kind", ["list", "generator", "set", "dict"])
+    def test_attribute_comprehension_targets_are_screened(self, server, kind):
+        expression = {
+            "list": "[item for module.changed in values]",
+            "generator": "(item for module.changed in values)",
+            "set": "{item for module.changed in values}",
+            "dict": "{item: item for module.changed in values}",
+        }[kind]
+        code = f"import workflow as module\n{expression}\nmodule.rename('a', 'b')"
+        assert server.validate_code(code)[0] is False
+
+    @pytest.mark.timeout(5)
+    def test_cyclic_receiver_proofs_are_discarded(self):
+        tree = ast.parse("value = value.strip()\nvalue.replace('a', 'b')")
+        tree.body[0].end_lineno = None
+        tree.body[0].end_col_offset = None
+        proofs = code_execution._safe_receiver_types(tree, {})
+        assert all(node not in proofs for node in ast.walk(tree) if isinstance(node, ast.Name))
+
+    def test_regex_helper_call_wrapper_is_not_a_supported_target(self, server):
+        assert server.validate_code("(agora_regex_compile if enabled else print).__call__('abc')")[0] is False
+
+    def test_export_probe_keeps_loader_path_without_python_startup_overrides(self, monkeypatch):
+        monkeypatch.setenv("LD_LIBRARY_PATH", "/runtime/lib")
+        monkeypatch.setenv("PYTHONPATH", "/untrusted/python")
+        run = MagicMock(return_value=SimpleNamespace(returncode=0, stdout='{"os": []}'))
+        monkeypatch.setattr(code_execution.subprocess, "run", run)
+        code_execution._read_kernel_wildcard_exports.cache_clear()
+        try:
+            assert code_execution._read_kernel_wildcard_exports("/runtime/python") == {"os": set()}
+            env = run.call_args.kwargs["env"]
+            assert env["LD_LIBRARY_PATH"] == "/runtime/lib"
+            assert "PYTHONPATH" not in env
+        finally:
+            code_execution._read_kernel_wildcard_exports.cache_clear()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import workflow as first, workflow as second\nfirst.rename = override\nsecond.rename('a', 'b')",
+            "import workflow as first, workflow as second\ndel first.rename\nsecond.rename('a', 'b')",
+            "import workflow as first, workflow as second\nfirst.rename += override\nsecond.rename('a', 'b')",
+            "import workflow as first\nsecond = first\nthird = second\nsecond.rename = override\nfirst.rename('a', 'b')",
+            "import pathlib as first, pathlib as second\nfirst.Path = unknown\nsecond.Path('tmp').glob('*')",
+            "import pathlib as module\nfrom pathlib import Path\nalias = Path\nalias.glob = unknown\nmodule.Path('tmp').glob('*')",
+            "from pathlib import Path\nfirst = Path('tmp')\nsecond = first\nfirst.glob = unknown\nsecond.glob('*')",
+            "import workflow as first, other_workflow as second\nchosen = first if enabled else second\nfirst.rename = override\nchosen.rename('a', 'b')",
+            "import workflow as module\nfactory().rename = override\nmodule.rename('a', 'b')",
+            "import workflow as module\nmodule.tools.rename = override\nmodule.rename('a', 'b')",
+            "import workflow as first\nalias = first\ndef mutate():\n    alias.rename = override\nmutate()\nfirst.rename('a', 'b')",
+            "import workflow as first, workflow as second\ndef run():\n    return second.rename('a', 'b')\nfirst.rename = override",
+            "import workflow as first, workflow as second\nfor item in items:\n    second.rename('a', 'b')\n    first.rename = override",
+            "import os as first\nalias = first\nalias.sep = unknown\nfrom os import sep\nsep.replace('a', 'b')",
+        ],
+    )
+    def test_attribute_mutations_invalidate_shared_or_uncertain_receivers(self, server, code):
+        assert server.validate_code(code)[0] is False
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import workflow as first, workflow as second\nsecond.rename('a', 'b')\nfirst.rename = override",
+            "import workflow as first, other_workflow as second\nfirst.rename = override\nsecond.rename('a', 'b')",
+            "import workflow as shared\ndef mutate():\n    import other_workflow as shared\n    shared.rename = override\nshared.rename('a', 'b')",
+            "factory().changed = unknown\ntext = 'abc'\ncopied = text\ncopied.replace('a', 'b')",
+            "text = 'abc'\nfactory().changed = unknown\ntext = 'def'\ncopied = text\ncopied.replace('d', 'e')",
+            "text = 'abc'\ncopied = text\nimport workflow as module\nmodule.rename = override\ncopied.replace('a', 'b')",
+            "from os import sep\nimport os as module\nmodule.sep = unknown\nsep.replace('a', 'b')",
+            "import pathlib as module\nConstructor = module.Path\nmodule.Path = unknown\nConstructor('tmp').glob('*')",
+        ],
+    )
+    def test_attribute_mutations_preserve_distinct_or_preceding_proofs(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "from .pathlib import Path\nPath('tmp').glob('*')",
+            "from .os import sep\nsep.replace('a', 'b')",
+            "from .pathlib import *\nPath('tmp').glob('*')",
+            "def walk(value):\n    return value\nfrom .pathlib import *\nwalk(1)",
+        ],
+    )
+    def test_relative_imports_do_not_prove_stdlib_receivers(self, server, code):
+        assert server.validate_code(code)[0] is False
+
+    def test_relative_member_alias_has_unknown_not_stdlib_provenance(self, server):
+        assert server.validate_code("from .os import listdir as custom\ncustom('data')") == (True, None)
+
+    @pytest.mark.parametrize(
+        "assignment",
+        [
+            "left, right = ('abc', 'def')",
+            "[left, right] = ['abc', 'def']",
+            "left, [right, third] = ('abc', ['def', 'ghi'])",
+        ],
+    )
+    def test_fixed_literal_unpacking_proves_each_receiver(self, server, assignment):
+        assert server.validate_code(assignment + "\nleft.replace('a', 'b')\nright.replace('d', 'e')") == (True, None)
+
+    @pytest.mark.parametrize(
+        "assignment",
+        [
+            "left, right = factory()",
+            "left, right = ('abc', unknown)",
+            "left, right = (*items, 'def')",
+        ],
+    )
+    def test_unresolved_unpacking_remains_screened(self, server, assignment):
+        assert server.validate_code(assignment + "\nright.replace('d', 'e')")[0] is False
+
+    @pytest.mark.parametrize("with_mutations", [False, True])
+    def test_loaded_name_context_work_is_linear(self, with_mutations):
+        def work(length):
+            source = " + ".join("value" + str(index) for index in range(length))
+            if with_mutations:
+                source = (
+                    "import workflow as shared\n"
+                    + "".join(f"value{index} = shared\n" for index in range(length))
+                    + "shared.changed = unknown\n" * length
+                    + source
+                )
+            tree = ast.parse(source)
+            count = 0
+            previous = sys.gettrace()
+
+            def trace(frame, event, arg):
+                nonlocal count
+                if event == "line" and frame.f_code.co_filename == code_execution.__file__:
+                    count += 1
+                return trace
+
+            try:
+                sys.settrace(trace)
+                code_execution._safe_receiver_types(tree, {})
+            finally:
+                sys.settrace(previous)
+            return count
+
+        assert work(160) <= 2.6 * work(80)
+
+    @pytest.mark.parametrize("receiver", ["os if enabled else Path('tmp')", "Path('tmp') if enabled else os"])
+    @pytest.mark.parametrize("member", ["replace", "remove", "iterdir", "rglob"])
+    def test_mixed_family_method_alias_matches_direct_call(self, server, receiver, member):
+        setup = "import os\nfrom pathlib import Path\n"
+        direct = server.validate_code(f"{setup}({receiver}).{member}('example')")[0]
+        alias = server.validate_code(f"{setup}f = ({receiver}).{member}\nf('example')")[0]
+        assert direct is False
+        assert alias is direct
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import workflow as os\ndef unrelated(os=None):\n    pass\nos.replace('a', 'b')",
+            "import workflow as os\ndef unrelated():\n    os = unknown\nx = os\nx.replace('a', 'b')",
+            "text = 'abc'\ndef unrelated():\n    text = unknown\ntext.replace('a', 'b')",
+            "def run(text):\n    text = 'abc'\n    return text.replace('a', 'b')",
+            "def run():\n    text = 'abc'\n    def nested():\n        return text.replace('a', 'b')\n    return nested()",
+            "from math import *\ntext = 'abc'\ntext.replace('a', 'b')",
+            "text = unknown\ntext = 'abc'\ntext.replace('a', 'b')",
+            "import workflow as os\ndef run():\n    global os\n    return os.replace('a', 'b')",
+            "global text\ntext = 'abc'\ntext.replace('a', 'b')",
+            "def run():\n    text = 'abc'\n    def nested():\n        nonlocal text\n        return text.replace('a', 'b')",
+            "Path = unknown\nfrom math import *\nfrom pathlib import Path\nPath('report.csv').stem.replace('a', 'b')",
+        ],
+    )
+    def test_lexical_and_preceding_receiver_bindings(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "text = 'abc'\ndef run(text):\n    return text.replace('a', 'b')",
+            "text = 'abc'\ndef run():\n    return text.replace('a', 'b')\n    text = unknown",
+            "text = 'abc'\nfrom math import *\ntext.replace('a', 'b')",
+            "text = 'abc'\ndef run():\n    return text.replace('a', 'b')\ntext = unknown",
+            "text = 'abc'\nfor item in items:\n    text.replace('a', 'b')\n    text = unknown",
+            "text = 'abc'\nif enabled:\n    text = unknown\ntext.replace('a', 'b')",
+            "text = 'abc'\nfor item in items:\n    text.replace('a', 'b')\n    from math import *",
+            "text = 'abc'\ndef run():\n    global text\n    text = unknown\nrun()\ntext.replace('a', 'b')",
+        ],
+    )
+    def test_unproven_lexical_or_repeated_bindings_remain_screened(self, server, code):
+        assert server.validate_code(code)[0] is False
+
+    @pytest.mark.parametrize("member", ["name", "stem", "suffix", "drive", "root", "anchor"])
+    def test_proven_path_string_properties(self, server, member):
+        assert server.validate_code(
+            f"from pathlib import Path\nPath('report.csv').{member}.replace('report', 'summary')"
+        ) == (True, None)
+        assert server.validate_code(f"factory().{member}.replace('report', 'summary')")[0] is False
+
+    def test_configured_kernel_wildcard_exports_not_server_exports(self, server):
+        code = "def posix_spawn(value):\n    return value\nfrom os import *\nposix_spawn(1)"
+        server._kernel_wildcard_exports = {"os": {"popen"}}
+        assert server.validate_code(code) == (True, None)
+        server._kernel_wildcard_exports = {"os": {"popen", "posix_spawn"}}
+        assert server.validate_code(code)[0] is False
+        server._kernel_wildcard_exports = {}
+        assert server.validate_code(code)[0] is False
+
+    def test_configured_interpreter_export_probe(self):
+        exports = code_execution._read_kernel_wildcard_exports(sys.executable)
+        assert exports is not None
+        assert set(exports["os"]) == set(os.__all__)
+
+    def test_validation_uses_prepared_exports_without_reprobing(self, server, monkeypatch):
+        server._python_executable = Path(sys.executable)
+        server._kernel_wildcard_exports = {"os": {"popen"}}
+        probe = MagicMock(side_effect=AssertionError("validation must not probe wildcard exports"))
+        monkeypatch.setattr(code_execution, "_read_kernel_wildcard_exports", probe)
+        code = "def posix_spawn(value):\n    return value\nfrom os import *\nposix_spawn(1)"
+        assert server.validate_code(code) == (True, None)
+        probe.assert_not_called()
+        del server._kernel_wildcard_exports
+        assert server.validate_code(code)[0] is False
+        assert server.validate_code("print('ready')") == (True, None)
+        probe.assert_not_called()
+
+    @pytest.mark.parametrize("selector", ["{}", "{} if enabled else print", "{} or print", "chosen := {}"])
+    @pytest.mark.parametrize(
+        "target",
+        [
+            "workflow.fork",
+            "factory().replace",
+            "p.iterdir",
+            "data.joinpath('child').iterdir",
+            "data.from_uri('file:///tmp/x').iterdir",
+        ],
+    )
+    def test_unknown_receivers_have_direct_compound_parity(self, server, selector, target):
+        assert server.validate_code(f"({selector.format(target)})('example')")[0] is False
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "('a' if enabled else 'b').replace('a', 'b')",
+            "text = 'abc'\ntext.strip().replace('a', 'b')",
+            "['a'].copy().remove('a')",
+            "import workflow\nworkflow.fork()",
+            "import os\nos.linesep.strip().replace('a', 'b')",
+            "import os\nos.linesep.replace('a', 'b')",
+            "import os as source\nsource.sep.replace('a', 'b')",
+            "import os\nsource = os\nsource.linesep.replace('a', 'b')",
+            "from pathlib import Path\np = Path('tmp')\np.glob('*')",
+            "f = 'abc'.replace\nf('a', 'b')",
+        ],
+    )
+    def test_explicit_safe_results_remain_supported(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "text = 'abc'\ntext = unknown\ntext.replace('a', 'b')",
+            "text.replace('a', 'b')\ntext = 'abc'",
+            "text = 'abc'\ndef run(text):\n    return text.replace('a', 'b')",
+            "('a' if enabled else unknown).replace('a', 'b')",
+            "import workflow\nworkflow = unknown\nworkflow.fork()",
+            "from pathlib import Path\n(Path('tmp') if enabled else unknown).glob('*')",
+            "from pathlib import Path\nf = (Path('tmp') if enabled else unknown).glob\nf('*')",
+            "f = factory().replace\nf('a', 'b')",
+            "replace = 'abc'.replace\nreplace('a', 'b')",
+        ],
+    )
+    def test_partial_or_conflicting_proofs_do_not_exempt_receivers(self, server, code):
+        assert server.validate_code(code)[0] is False
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import re\n(re.compile if enabled else print)('example')",
+            "import re\nrx = re.compile\nrx('example')",
+            "from re import compile as rx\nrx('example')",
+            "agora_regex_compile = replacement",
+            "def run(agora_regex_compile):\n    pass",
+            "saved = agora_regex_compile",
+            "list(map(agora_regex_compile, patterns))",
+        ],
+    )
+    def test_legacy_compilation_and_reserved_rebinding_rejected(self, server, code):
+        assert server.validate_code(code)[0] is False
+
+
+class TestCompoundCallTargets:
+    @pytest.mark.parametrize("selector", ["{} if enabled else helper", "{} or helper", "chosen := {}"])
+    @pytest.mark.parametrize(
+        "target, policy, blocked_name",
+        [
+            ("eval", None, None),
+            ("compile", None, None),
+            ("popen", None, None),
+            ("walk", None, None),
+            ("open", "_BLOCKED_FS_CALLS", "open"),
+            ("provider.open", "_BLOCKED_FS_CALLS", "open"),
+            ("'abc'.replace", "_BLOCKED_DANGEROUS_CALLS", "replace"),
+        ],
+    )
+    def test_prohibitions_match_direct_calls(self, server, selector, target, policy, blocked_name):
+        if policy:
+            setattr(server, policy, getattr(server, policy) | {blocked_name})
+        assert server.validate_code(f"{target}('example')")[0] is False
+        ok, message = server.validate_code(f"({selector.format(target)})('example')")
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize("selector", ["{} if enabled else print", "{} or print", "chosen := {}"])
+    @pytest.mark.parametrize(
+        "setup, target",
+        [
+            ("from os import *\ndef popen(value):\n    return value", "popen"),
+            (
+                "import os\ndef walk(value):\n    return value\ndef unrelated():\n    walk = os.walk",
+                "walk",
+            ),
+        ],
+    )
+    def test_proven_helpers_match_direct_calls(self, server, selector, setup, target):
+        assert server.validate_code(f"{setup}\n{target}(1)") == (True, None)
+        assert server.validate_code(f"{setup}\n({selector.format(target)})(1)") == (True, None)
+
+    @pytest.mark.parametrize("assigned_lambda", [False, True])
+    def test_recursive_helpers_keep_their_scope_proof(self, server, assigned_lambda):
+        value = "0 if not value else (popen if enabled else print)(value - 1)"
+        definition = f"popen = lambda value: {value}" if assigned_lambda else f"def popen(value):\n    return {value}"
+        assert server.validate_code(f"from os import *\n{definition}\npopen(2)") == (True, None)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "(popen if enabled else print)(1)\ndef popen(value):\n    return value",
+            "def popen(value):\n    return value\ndef run(popen):\n    return (popen if enabled else print)(1)",
+            "def popen(value):\n    return value\n(popen if enabled else walk)(1)",
+            "from os import *\ndef popen(value):\n    return value\n(popen if enabled else os.popen)(1)",
+            "from pathlib import Path\nwalk = Path('tmp').glob\n(walk if enabled else print)('*')",
+        ],
+    )
+    def test_every_callable_requires_its_own_scope_proof(self, server, code):
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "def walk(value):\n    return value\n(walk if enabled else helper)(1)",
+            "('abc'.replace if enabled else helper)('a', 'b')",
+            "(helper if eval else other)(1)",
+            "((lambda: eval) if enabled else helper)()",
+            "(factory(eval) if enabled else helper)()",
+            "(agora_regex_compile if enabled else helper)('example')",
+            "(chosen := agora_regex_compile)('example')",
+        ],
+    )
+    def test_supported_compound_targets_remain_allowed(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize("blocked", [False, True])
+    def test_compound_target_analysis_is_bounded(self, server, monkeypatch, blocked):
+        length = 128
+        names = [f"helper{i}" for i in range(length)] + (["eval"] if blocked else [])
+        resolve = code_execution._resolve_rhs_sources
+        resolutions = 0
+
+        def counted_resolve(node, tainted, *args):
+            nonlocal resolutions
+            resolutions += 1
+            return resolve(node, tainted, *args)
+
+        monkeypatch.setattr(code_execution, "_resolve_rhs_sources", counted_resolve)
+        ok, message = server.validate_code("(" + " or ".join(names) + ")('example')")
+        assert ok is not blocked, message
+        assert resolutions <= 4 * (length + 1)
+
+
+# =====================================================================
+# Blocked OS process calls
+# =====================================================================
+
+
+class TestBlockedOSProcessCalls:
+    @pytest.mark.parametrize(
+        "call",
+        [
+            "popen('echo example')",
+            "execl('echo', 'echo', 'example')",
+            "execle('echo', 'echo', 'example', {})",
+            "execlp('echo', 'echo', 'example')",
+            "execlpe('echo', 'echo', 'example', {})",
+            "execv('echo', ['echo', 'example'])",
+            "execve('echo', ['echo', 'example'], {})",
+            "execvp('echo', ['echo', 'example'])",
+            "execvpe('echo', ['echo', 'example'], {})",
+            "spawnl(0, 'echo', 'echo', 'example')",
+            "spawnle(0, 'echo', 'echo', 'example', {})",
+            "spawnlp(0, 'echo', 'echo', 'example')",
+            "spawnlpe(0, 'echo', 'echo', 'example', {})",
+            "spawnv(0, 'echo', ['echo', 'example'])",
+            "spawnve(0, 'echo', ['echo', 'example'], {})",
+            "spawnvp(0, 'echo', ['echo', 'example'])",
+            "spawnvpe(0, 'echo', ['echo', 'example'], {})",
+            "posix_spawn('echo', ['echo', 'example'], {})",
+            "posix_spawnp('echo', ['echo', 'example'], {})",
+            "fork()",
+            "forkpty()",
+            "startfile('report.txt')",
+            "_execvpe('echo', ['echo', 'example'], {})",
+            "_spawnvef(0, 'echo', ['echo', 'example'], {}, os.execve)",
+        ],
+    )
+    def test_process_call_rejected(self, server, call):
+        ok, message = server.validate_code(f"import os\nos.{call}")
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "popen('echo example')",
+            "from os import popen as launch\nlaunch('echo example')",
+            "import os as operations\nlaunch = operations.popen\nlaunch('echo example')",
+            "from os import *\npopen('echo example')",
+            "import posix\nposix.execve('echo', ['echo'], {})",
+            "from posix import fork as launch\nlaunch()",
+            "from posix import *\nposix_spawnp('echo', ['echo'], {})",
+            "import nt as operations\noperations.spawnve(0, 'echo', ['echo'], {})",
+            "from nt import *\nstartfile('report.txt')",
+            "import os\nlaunch = os._execvpe\nlaunch('echo', ['echo'], {})",
+            "import glob\nlaunch = glob.os.popen\nlaunch('echo example')",
+        ],
+    )
+    def test_aliases_and_native_modules_rejected(self, server, code):
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize("target", ["os.popen if enabled else print", "os.popen or print", "launch := os.popen"])
+    def test_expression_resolved_process_targets_rejected(self, server, target):
+        ok, message = server.validate_code(f"import os\n({target})('example')")
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    def test_expression_target_preserves_callable_family(self, server):
+        code = "from pathlib import Path\n(Path('tmp').glob if enabled else print)('*')"
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize(
+        "receiver",
+        [
+            "os if condition else workflow",
+            "workflow if condition else os",
+            "os or workflow",
+            "operations := os",
+            "glob.os",
+            "pathlib.os",
+        ],
+    )
+    def test_module_receiver_expressions_rejected(self, server, receiver):
+        code = f"import os, glob, pathlib\n({receiver}).popen('example')"
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "receiver",
+        [
+            "workflow if condition else other",
+            "workflow or other",
+            "operations := workflow",
+            "library.os",
+            "os if condition else workflow",
+        ],
+    )
+    def test_unresolved_receiver_expressions_are_screened(self, server, receiver):
+        code = f"import library\nimport library as os\n({receiver}).popen('example')"
+        assert server.validate_code(code)[0] is False
+
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX wildcard exports")
+    @pytest.mark.parametrize("module, name", [("os", "startfile"), ("posix", "spawnv"), ("posix", "spawnve")])
+    def test_wildcard_import_preserves_nonexported_helpers(self, server, module, name):
+        code = f"def {name}(value):\n    return value\nfrom {module} import *\n{name}(1)"
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize("name", ["system", "spawnv"])
+    def test_os_wildcard_import_shadows_exported_helpers(self, server, name):
+        code = f"def {name}(value):\n    return value\nfrom os import *\n{name}(1)"
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "definition",
+        [
+            "def popen(value):\n    return value",
+            "async def popen(value):\n    return value",
+            "popen = lambda value: value",
+            "popen: object = lambda value: value",
+            "def popen(value):\n    return popen(value - 1) if value else value",
+        ],
+    )
+    def test_unconditional_helper_supersedes_earlier_wildcard(self, server, definition):
+        assert server.validate_code(f"from os import *\n{definition}\npopen(1)") == (True, None)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "from os import *\nif enabled:\n    def popen(value):\n        return value\npopen(1)",
+            "from os import *\ndef popen(value):\n    return value\nfrom os import *\npopen(1)",
+            "from os import *\ndef popen(value):\n    return value\npopen = unknown\npopen(1)",
+            "from os import *\ndef popen(value=popen(1)):\n    return value\npopen(1)",
+        ],
+    )
+    def test_wildcard_helper_override_must_be_proven(self, server, code):
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize("loop", ["for iteration in range(2):", "while ready:"])
+    def test_loop_wildcard_cannot_establish_deferred_helper_binding(self, server, loop):
+        code = (
+            "callbacks = []\n"
+            f"{loop}\n"
+            "    from os import *\n"
+            "    if callbacks:\n"
+            "        callbacks[0]()\n"
+            "    def popen(value):\n"
+            "        return value\n"
+            "    callbacks.append(lambda: popen('example'))"
+        )
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize("suite", ["if enabled:", "for item in values:"])
+    def test_module_wildcard_override_can_coexist_with_nested_helpers(self, server, suite):
+        code = (
+            "from os import *\n"
+            "def popen(value):\n"
+            "    return value\n"
+            f"{suite}\n"
+            "    def popen(value):\n"
+            "        return value\n"
+            "popen(1)"
+        )
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import os\nvalue = os.getenv('WORKBENCH_TEST')",
+            "import os\npaths = os.get_exec_path({})",
+            "import os\nname = os.path.basename('data.csv')",
+            "def popen(value):\n    return value\npopen(1)",
+            "import my_module as os\nos.popen('example')",
+            "def popen(value):\n    return value\nfrom posix import *\npopen(1)",
+            "def spawnl(value):\n    return value\nfrom nt import *\nspawnl(1)",
+            "def startfile(value):\n    return value\nfrom posix import *\nstartfile(1)",
+            "def fork(value):\n    return value\nfrom nt import *\nfork(1)",
+            "def _execvpe(value):\n    return value\nfrom os import *\n_execvpe(1)",
+        ],
+    )
+    def test_permitted_utilities_and_local_helpers_remain_allowed(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize("call", ["popen('echo example')", "fork()", "spawnvp(0, 'echo', ['echo'])"])
+    async def test_rejected_before_kernel_execution(self, server, monkeypatch, call):
+        execute = AsyncMock()
+        monkeypatch.setattr(server.session_manager, "execute_code_for_session", execute)
+
+        result = await server._execute_code(f"import os\nos.{call}", timeout=10)
+
+        assert result.success is False
+        assert "not allowed" in result.error.lower()
+        execute.assert_not_awaited()
+
+
+# =====================================================================
 # Dynamic imports, native loaders, and indirect callable lookup
 # =====================================================================
 
@@ -789,28 +1438,33 @@ class TestDynamicCallableValidation:
         assert "not allowed" in message.lower()
 
     @pytest.mark.parametrize(
-        "code",
+        "code, accepted",
         [
-            "attributes = vars(record)\nprint(attributes['name'])",
-            "{'run': lambda value: value + 1}['run'](2)",
-            "{'run': lambda value: value + 1}.get('run')(2)",
-            "handlers[name](value)",
-            "import os\nvars(os)['getenv']('HOME')",
-            "import os\nnamespace = vars(os)\nnamespace.get('getenv')('HOME')",
-            "import os\nprint(vars(os)['name'])",
-            "import os\nname = os.environ['HOME']\nprint(name.replace('_', '-'))",
-            "import os\nname = os.environ.get('HOME')\nprint(name.replace('_', '-'))",
-            "import os\nname = vars(os)['environ']['HOME']\nprint(name.replace('_', '-'))",
-            "df.rename(columns={'old': 'new'})",
-            "from pathlib import Path\nPath('tmp').glob('*.csv')",
-            "import my_module as ctypes\nctypes.CDLL(None).system(b'example')",
-            "from my_module import import_module\nimport_module('resource')",
-            "import builtins\nbuiltins.len([1, 2])",
-            "def ctypes(value):\n    return value\nctypes(1)",
+            ("attributes = vars(record)\nprint(attributes['name'])", True),
+            ("{'run': lambda value: value + 1}['run'](2)", True),
+            ("{'run': lambda value: value + 1}.get('run')(2)", True),
+            ("handlers[name](value)", True),
+            ("import os\nvars(os)['getenv']('HOME')", True),
+            ("import os\nnamespace = vars(os)\nnamespace.get('getenv')('HOME')", True),
+            ("import os\nprint(vars(os)['name'])", True),
+            ("import os\nname = os.environ['HOME']\nprint(name.replace('_', '-'))", False),
+            ("import os\nname = os.environ.get('HOME')\nprint(name.replace('_', '-'))", False),
+            ("import os\nname = vars(os)['environ']['HOME']\nprint(name.replace('_', '-'))", False),
+            ("df.rename(columns={'old': 'new'})", False),
+            ("from pathlib import Path\nPath('tmp').glob('*.csv')", True),
+            ("import my_module as ctypes\nctypes.CDLL(None).system(b'example')", False),
+            ("from my_module import import_module\nimport_module('resource')", True),
+            ("import builtins\nbuiltins.len([1, 2])", True),
+            ("def ctypes(value):\n    return value\nctypes(1)", True),
         ],
     )
-    def test_ordinary_introspection_and_dispatch_remain_allowed(self, server, code):
-        assert server.validate_code(code) == (True, None)
+    def test_ordinary_introspection_and_dispatch_respect_receiver_policy(self, server, code, accepted):
+        ok, error = server.validate_code(code)
+        assert ok is accepted
+        if accepted:
+            assert error is None
+        else:
+            assert "not allowed" in error.lower()
 
     @pytest.mark.parametrize("module", ["glob", "pathlib"])
     @pytest.mark.parametrize("namespace", ["vars({module})", "{module}.__dict__"])
@@ -845,14 +1499,19 @@ class TestDynamicCallableValidation:
         assert "not allowed" in message.lower()
 
     @pytest.mark.parametrize(
-        "code",
+        "code, accepted",
         [
-            "import os\nlookup = {'lookup': vars(os).get}.get('lookup')\nlookup('getenv')('HOME')",
-            "import os\nlookup = {'lookup': vars(os).get}.get('lookup')\nlookup('__name__').replace('_', '-')",
+            ("import os\nlookup = {'lookup': vars(os).get}.get('lookup')\nlookup('getenv')('HOME')", True),
+            ("import os\nlookup = {'lookup': vars(os).get}.get('lookup')\nlookup('__name__').replace('_', '-')", False),
         ],
     )
-    def test_stored_namespace_accessors_preserve_allowed_operations(self, server, code):
-        assert server.validate_code(code) == (True, None)
+    def test_stored_namespace_accessors_respect_receiver_policy(self, server, code, accepted):
+        ok, error = server.validate_code(code)
+        assert ok is accepted
+        if accepted:
+            assert error is None
+        else:
+            assert "not allowed" in error.lower()
 
     @pytest.mark.parametrize("name", ["system", "walk", "remove"])
     @pytest.mark.parametrize("wrapper", ["__call__", "__call__.__call__"])
@@ -879,50 +1538,74 @@ class TestDynamicCallableValidation:
         assert "not allowed" in message.lower()
 
     @pytest.mark.parametrize(
-        "code",
+        "code, accepted",
         [
-            "def walk(value):\n    return value\nwalk.__call__(1)",
-            "remove = lambda value: value\nremove.__call__.__call__(1)",
-            "frame.rename.__call__(columns={'old': 'new'})",
-            "from pathlib import Path\nPath('data').glob.__call__('*.csv')",
-            "import os\nvars(os).get('name', 'unknown').replace('_', '-')",
-            "import os\nlookup = vars(os).get\nlookup('getenv', lambda name: None)('HOME')",
+            ("def walk(value):\n    return value\nwalk.__call__(1)", True),
+            ("remove = lambda value: value\nremove.__call__.__call__(1)", True),
+            ("frame.rename.__call__(columns={'old': 'new'})", False),
+            ("from pathlib import Path\nPath('data').glob.__call__('*.csv')", True),
+            ("import os\nvars(os).get('name', 'unknown').replace('_', '-')", False),
+            ("import os\nlookup = vars(os).get\nlookup('getenv', lambda name: None)('HOME')", True),
         ],
     )
-    def test_callable_wrappers_and_safe_lookup_defaults_remain_allowed(self, server, code):
-        assert server.validate_code(code) == (True, None)
+    def test_callable_wrappers_and_safe_lookup_defaults_respect_receiver_policy(self, server, code, accepted):
+        ok, error = server.validate_code(code)
+        assert ok is accepted
+        if accepted:
+            assert error is None
+        else:
+            assert "not allowed" in error.lower()
 
     @pytest.mark.parametrize(
-        "code",
+        "code, accepted",
         [
-            "import os\nfor key in vars(os):\n    print(key.replace('_', '-'))",
-            "import os\nnamespace = os.__dict__\nfor key in namespace:\n    print(key.replace('_', '-'))",
-            "import os\n[key.replace('_', '-') for key in vars(os)]",
-            "import os\nnamespace = {**vars(os)}\n[key.replace('_', '-') for key in namespace]",
-            "import os\nwrappers = [vars(os)]\nfor namespace in wrappers:\n    for key in namespace:\n        print(key.replace('_', '-'))",
-            "import os\nkey, *others = vars(os)\nprint(key.replace('_', '-'), others[0].replace('_', '-'))",
+            ("import os\nfor key in vars(os):\n    print(key.replace('_', '-'))", False),
+            ("import os\nnamespace = os.__dict__\nfor key in namespace:\n    print(key.replace('_', '-'))", False),
+            ("import os\n[key.replace('_', '-') for key in vars(os)]", False),
+            ("import os\nnamespace = {**vars(os)}\n[key.replace('_', '-') for key in namespace]", False),
+            (
+                "import os\nwrappers = [vars(os)]\nfor namespace in wrappers:\n    for key in namespace:\n        print(key.replace('_', '-'))",
+                False,
+            ),
+            ("import os\nkey, *others = vars(os)\nprint(key.replace('_', '-'), others[0].replace('_', '-'))", False),
         ],
     )
-    def test_namespace_key_iteration_remains_allowed(self, server, code):
-        assert server.validate_code(code) == (True, None)
+    def test_namespace_key_iteration_respects_receiver_policy(self, server, code, accepted):
+        ok, error = server.validate_code(code)
+        assert ok is accepted
+        if accepted:
+            assert error is None
+        else:
+            assert "not allowed" in error.lower()
 
     @pytest.mark.parametrize(
-        "code",
+        "code, accepted",
         [
-            "import os\nhandlers = {'namespace': vars(os)}\nfor key in handlers:\n    print(key.replace('_', '-'))",
-            "import os\nhandlers = {'module': os}\n[key.replace('_', '-') for key in handlers]",
-            "import os\nhandlers = {'namespace': vars(os)}\ncopy = {**handlers}\nfor key in copy:\n    print(key.replace('_', '-'))",
-            "import os\nkeys = [*vars(os)]\nkeys[0].replace('_', '-')",
-            "import os\nkeys = (*vars(os),)\nkeys[0].replace('_', '-')",
-            "import os\nhandlers = {'namespace': vars(os)}\nkeys = [*handlers]\nkeys[0].replace('_', '-')",
-            "import IPython.display\nattributes = vars(IPython.display)\nprint(attributes['__name__'])",
-            "import IPython.display\nattributes = IPython.display.__dict__\nprint(attributes['__name__'])",
-            "import IPython.display as rich\nattributes = vars(rich)\nprint(attributes['__name__'])",
-            "import IPython.display\nfor key in vars(IPython.display):\n    print(key.replace('_', '-'))",
+            (
+                "import os\nhandlers = {'namespace': vars(os)}\nfor key in handlers:\n    print(key.replace('_', '-'))",
+                False,
+            ),
+            ("import os\nhandlers = {'module': os}\n[key.replace('_', '-') for key in handlers]", False),
+            (
+                "import os\nhandlers = {'namespace': vars(os)}\ncopy = {**handlers}\nfor key in copy:\n    print(key.replace('_', '-'))",
+                False,
+            ),
+            ("import os\nkeys = [*vars(os)]\nkeys[0].replace('_', '-')", False),
+            ("import os\nkeys = (*vars(os),)\nkeys[0].replace('_', '-')", False),
+            ("import os\nhandlers = {'namespace': vars(os)}\nkeys = [*handlers]\nkeys[0].replace('_', '-')", False),
+            ("import IPython.display\nattributes = vars(IPython.display)\nprint(attributes['__name__'])", True),
+            ("import IPython.display\nattributes = IPython.display.__dict__\nprint(attributes['__name__'])", True),
+            ("import IPython.display as rich\nattributes = vars(rich)\nprint(attributes['__name__'])", True),
+            ("import IPython.display\nfor key in vars(IPython.display):\n    print(key.replace('_', '-'))", False),
         ],
     )
-    def test_mapping_keys_expansion_and_submodule_inspection_remain_allowed(self, server, code):
-        assert server.validate_code(code) == (True, None)
+    def test_mapping_keys_expansion_and_submodule_inspection_respect_receiver_policy(self, server, code, accepted):
+        ok, error = server.validate_code(code)
+        assert ok is accepted
+        if accepted:
+            assert error is None
+        else:
+            assert "not allowed" in error.lower()
 
     @pytest.mark.parametrize(
         "code",
@@ -961,19 +1644,45 @@ class TestDynamicCallableValidation:
         assert "not allowed" in message.lower()
 
     @pytest.mark.parametrize(
-        "code",
+        "code, accepted",
         [
-            "import os\nhandlers = {'run': os.system}\nfor key, handler in handlers.items():\n    print(key.replace('_', '-'), handler.__name__)",
-            "import os\nhandlers = {'read': os.getenv}\nfor key, handler in handlers.items():\n    print(key.replace('_', '-'), handler('HOME'))",
-            "import os\nhandlers = {'run': os.system}\nfor key in handlers.keys():\n    print(key.replace('_', '-'))",
-            "import os\nhandlers = {'run': os.system}\nfor *keys, handler in handlers.items():\n    print(keys[0].replace('_', '-'))",
-            "import os\nhandlers = {'read': os.getenv}\nfor key, *callbacks in handlers.items():\n    print(key.replace('_', '-'), callbacks[0]('HOME'))",
-            "import os\nhandlers = {'namespace': vars(os)}\nfor key, namespace in handlers.items():\n    namespace['getenv']('HOME')",
-            "import pandas as pd\nimport numpy as np\nframe = pd.DataFrame({'x': np.arange(3)})\nfor name, column in frame.items():\n    print(name.replace('_', '-'), column.mean())",
+            (
+                "import os\nhandlers = {'run': os.system}\nfor key, handler in handlers.items():\n    print(key.replace('_', '-'), handler.__name__)",
+                False,
+            ),
+            (
+                "import os\nhandlers = {'read': os.getenv}\nfor key, handler in handlers.items():\n    print(key.replace('_', '-'), handler('HOME'))",
+                False,
+            ),
+            (
+                "import os\nhandlers = {'run': os.system}\nfor key in handlers.keys():\n    print(key.replace('_', '-'))",
+                False,
+            ),
+            (
+                "import os\nhandlers = {'run': os.system}\nfor *keys, handler in handlers.items():\n    print(keys[0].replace('_', '-'))",
+                False,
+            ),
+            (
+                "import os\nhandlers = {'read': os.getenv}\nfor key, *callbacks in handlers.items():\n    print(key.replace('_', '-'), callbacks[0]('HOME'))",
+                False,
+            ),
+            (
+                "import os\nhandlers = {'namespace': vars(os)}\nfor key, namespace in handlers.items():\n    namespace['getenv']('HOME')",
+                True,
+            ),
+            (
+                "import pandas as pd\nimport numpy as np\nframe = pd.DataFrame({'x': np.arange(3)})\nfor name, column in frame.items():\n    print(name.replace('_', '-'), column.mean())",
+                False,
+            ),
         ],
     )
-    def test_mapping_views_preserve_data_and_scientific_operations(self, server, code):
-        assert server.validate_code(code) == (True, None)
+    def test_mapping_views_respect_receiver_policy(self, server, code, accepted):
+        ok, error = server.validate_code(code)
+        assert ok is accepted
+        if accepted:
+            assert error is None
+        else:
+            assert "not allowed" in error.lower()
 
     @pytest.mark.parametrize(
         "reference",
@@ -1019,15 +1728,20 @@ class TestDynamicCallableValidation:
         assert "not allowed" in message.lower()
 
     @pytest.mark.parametrize(
-        "setup",
+        "setup, accepted",
         [
-            "import IPython.core.display\napi = IPython.core.display",
-            "import IPython.core as core\napi = vars(core)['display']",
+            ("import IPython.core.display\napi = IPython.core.display", False),
+            ("import IPython.core as core\napi = vars(core)['display']", False),
         ],
     )
-    def test_qualified_public_module_inspection_remains_allowed(self, server, setup):
+    def test_qualified_public_module_inspection_respects_receiver_policy(self, server, setup, accepted):
         code = setup + "\nkey = 'HTML'\ninspect(vars(api)[key])\nprint(api.__name__.replace('_', '-'))"
-        assert server.validate_code(code) == (True, None)
+        ok, error = server.validate_code(code)
+        assert ok is accepted
+        if accepted:
+            assert error is None
+        else:
+            assert "not allowed" in error.lower()
 
     @pytest.mark.parametrize(
         "code",
@@ -1081,53 +1795,68 @@ class TestDynamicCallableValidation:
         assert "not allowed" in message.lower()
 
     @pytest.mark.parametrize(
-        "code",
+        "code, accepted",
         [
-            "import os\nwrappers = [[vars(os)]]\n(namespace,), = wrappers\nnamespace['getenv']('HOME')",
-            "import os\nwrappers = [[vars(os)]]\nfor namespace, in wrappers:\n    namespace['getenv']('HOME')",
-            "import os\nwrappers = [[vars(os)]]\n(*namespaces,), = wrappers\nnamespaces[0]['getenv']('HOME')",
-            "import os\nnamespace = {**vars(os)}\nprint(namespace['name'].replace('posix', 'unix'))",
-            "import os\nnamespace = {'label': 'value', **vars(os)}\nnamespace['getenv']('HOME')",
-            "import os\nwrapper = {**{'module': vars(os)}}\nwrapper['module']['getenv']('HOME')",
-            "import os\nwrappers = [vars(os)]\nnamespace, = [*wrappers]\nnamespace['getenv']('HOME')",
+            ("import os\nwrappers = [[vars(os)]]\n(namespace,), = wrappers\nnamespace['getenv']('HOME')", True),
+            ("import os\nwrappers = [[vars(os)]]\nfor namespace, in wrappers:\n    namespace['getenv']('HOME')", True),
+            ("import os\nwrappers = [[vars(os)]]\n(*namespaces,), = wrappers\nnamespaces[0]['getenv']('HOME')", True),
+            ("import os\nnamespace = {**vars(os)}\nprint(namespace['name'].replace('posix', 'unix'))", False),
+            ("import os\nnamespace = {'label': 'value', **vars(os)}\nnamespace['getenv']('HOME')", True),
+            ("import os\nwrapper = {**{'module': vars(os)}}\nwrapper['module']['getenv']('HOME')", True),
+            ("import os\nwrappers = [vars(os)]\nnamespace, = [*wrappers]\nnamespace['getenv']('HOME')", True),
         ],
     )
-    def test_unpacking_preserves_allowed_namespace_operations(self, server, code):
-        assert server.validate_code(code) == (True, None)
+    def test_unpacking_respects_receiver_policy(self, server, code, accepted):
+        ok, error = server.validate_code(code)
+        assert ok is accepted
+        if accepted:
+            assert error is None
+        else:
+            assert "not allowed" in error.lower()
 
     @pytest.mark.parametrize(
-        "code",
+        "code, accepted",
         [
-            "import builtins\nbuiltins.str.replace('a_b', '_', '-')",
-            "import builtins\nbuiltins.set.remove({1, 2}, 1)",
-            "from builtins import str as text\ntext.replace('a_b', '_', '-')",
-            "from builtins import set as values\nvalues.remove({1, 2}, 1)",
-            "import os\nname = vars(os)['name']\nprint(name.replace('posix', 'unix'))",
-            "import os\nname = os.__dict__.get('name')\nprint(name.replace('posix', 'unix'))",
-            "import os\nlookup = vars(os).get.__call__\nlookup('getenv')('HOME')",
-            "import os\nwrapper = {'module': vars(os)}\nwrapper['module']['getenv']('HOME')",
-            "import os\nwrapper = [vars(os)]\nprint(wrapper[0]['name'].replace('posix', 'unix'))",
+            ("import builtins\nbuiltins.str.replace('a_b', '_', '-')", False),
+            ("import builtins\nbuiltins.set.remove({1, 2}, 1)", False),
+            ("from builtins import str as text\ntext.replace('a_b', '_', '-')", False),
+            ("from builtins import set as values\nvalues.remove({1, 2}, 1)", False),
+            ("import os\nname = vars(os)['name']\nprint(name.replace('posix', 'unix'))", False),
+            ("import os\nname = os.__dict__.get('name')\nprint(name.replace('posix', 'unix'))", False),
+            ("import os\nlookup = vars(os).get.__call__\nlookup('getenv')('HOME')", True),
+            ("import os\nwrapper = {'module': vars(os)}\nwrapper['module']['getenv']('HOME')", True),
+            ("import os\nwrapper = [vars(os)]\nprint(wrapper[0]['name'].replace('posix', 'unix'))", False),
         ],
     )
-    def test_namespace_and_builtin_data_operations_remain_allowed(self, server, code):
-        assert server.validate_code(code) == (True, None)
+    def test_namespace_and_builtin_data_operations_respect_receiver_policy(self, server, code, accepted):
+        ok, error = server.validate_code(code)
+        assert ok is accepted
+        if accepted:
+            assert error is None
+        else:
+            assert "not allowed" in error.lower()
 
     @pytest.mark.parametrize(
-        "code",
+        "code, accepted",
         [
-            "import os\nos.__name__.replace('os', 'system')",
-            "import builtins\nbuiltins.__name__.replace('builtins', 'core')",
-            "import os\nlabel = os.__name__\nlabel.replace('_', '-')",
-            "from os import __name__ as label\nlabel.replace('_', '-')",
-            "import os\nvars(os)['__name__'].replace('_', '-')",
-            "import os\nos.__dict__.get('__name__').replace('_', '-')",
-            "import glob\nglob.__doc__.replace('Filename', 'Path')",
-            "import pathlib\npathlib.__package__.replace('_', '-')",
-            "import os\nos.__file__.replace('_', '-')",
+            ("import os\nos.__name__.replace('os', 'system')", False),
+            ("import builtins\nbuiltins.__name__.replace('builtins', 'core')", False),
+            ("import os\nlabel = os.__name__\nlabel.replace('_', '-')", False),
+            ("from os import __name__ as label\nlabel.replace('_', '-')", False),
+            ("import os\nvars(os)['__name__'].replace('_', '-')", False),
+            ("import os\nos.__dict__.get('__name__').replace('_', '-')", False),
+            ("import glob\nglob.__doc__.replace('Filename', 'Path')", False),
+            ("import pathlib\npathlib.__package__.replace('_', '-')", False),
+            ("import os\nos.__file__.replace('_', '-')", False),
         ],
     )
-    def test_module_metadata_string_operations_remain_allowed(self, server, code):
-        assert server.validate_code(code) == (True, None)
+    def test_module_metadata_string_operations_respect_receiver_policy(self, server, code, accepted):
+        ok, error = server.validate_code(code)
+        assert ok is accepted
+        if accepted:
+            assert error is None
+        else:
+            assert "not allowed" in error.lower()
 
     @pytest.mark.parametrize(
         "code",
@@ -1159,11 +1888,11 @@ class TestDynamicCallableValidation:
         resolve = code_execution._resolve_rhs_sources
         resolutions = 0
 
-        def bounded_resolve(node, tainted):
+        def bounded_resolve(node, tainted, *args):
             nonlocal resolutions
             resolutions += 1
             assert resolutions < 256
-            return resolve(node, tainted)
+            return resolve(node, tainted, *args)
 
         monkeypatch.setattr(code_execution, "_resolve_rhs_sources", bounded_resolve)
         ok, message = server.validate_code(code)
@@ -1202,11 +1931,11 @@ class TestDynamicCallableValidation:
         resolve = code_execution._resolve_rhs_sources
         resolutions = 0
 
-        def bounded_resolve(node, tainted):
+        def bounded_resolve(node, tainted, *args):
             nonlocal resolutions
             resolutions += 1
             assert resolutions < 256
-            return resolve(node, tainted)
+            return resolve(node, tainted, *args)
 
         monkeypatch.setattr(code_execution, "_resolve_rhs_sources", bounded_resolve)
         code = "import IPython.display as api\nkey = 'HTML'\nwrapper = api\nwrapper = vars(wrapper)[key]\nprint(wrapper.__name__)"
@@ -1223,10 +1952,10 @@ class TestDynamicCallableValidation:
         resolve = code_execution._resolve_rhs_sources
         resolutions = 0
 
-        def counted_resolve(node, tainted):
+        def counted_resolve(node, tainted, *args):
             nonlocal resolutions
             resolutions += 1
-            return resolve(node, tainted)
+            return resolve(node, tainted, *args)
 
         monkeypatch.setattr(code_execution, "_resolve_rhs_sources", counted_resolve)
         ok, message = server.validate_code(code)
@@ -1292,24 +2021,31 @@ class TestKernelControlValidation:
         assert "not allowed" in message.lower()
 
     @pytest.mark.parametrize(
-        "code",
+        "code, accepted",
         [
-            "from IPython.display import display, HTML\ndisplay(HTML('<b>ready</b>'))",
-            "import IPython.display as rich\nrich.display(rich.HTML('ready'))",
-            "import IPython\nprint(IPython.__version__)",
-            "import builtins\nbuiltins.len([1, 2])",
-            "attributes = vars(record)\nprint(attributes['name'])",
-            "make_frame().rename(columns={'old': 'new'})",
-            "from my_module import __dict__ as namespace",
-            "from builtins import dict as namespace",
-            "from IPython.display import display as namespace",
+            ("from IPython.display import display, HTML\ndisplay(HTML('<b>ready</b>'))", True),
+            ("import IPython.display as rich\nrich.display(rich.HTML('ready'))", True),
+            ("import IPython\nprint(IPython.__version__)", True),
+            ("import builtins\nbuiltins.len([1, 2])", True),
+            ("attributes = vars(record)\nprint(attributes['name'])", True),
+            ("make_frame().rename(columns={'old': 'new'})", False),
+            ("from my_module import __dict__ as namespace", True),
+            ("from builtins import dict as namespace", True),
+            ("from IPython.display import display as namespace", True),
         ],
     )
-    def test_public_display_and_domain_operations_remain_allowed(self, server, code):
-        assert server.validate_code(code) == (True, None)
+    def test_public_display_and_domain_operations_respect_receiver_policy(self, server, code, accepted):
+        ok, error = server.validate_code(code)
+        assert ok is accepted
+        if accepted:
+            assert error is None
+        else:
+            assert "not allowed" in error.lower()
 
     def test_operator_can_override_accessor_policy(self, server, monkeypatch):
         monkeypatch.setattr(server, "_BLOCKED_DANGEROUS_CALLS", server._BLOCKED_DANGEROUS_CALLS - {"get_ipython"})
+        assert server.validate_code("get_ipython().system('echo example')")[0] is False
+        monkeypatch.setattr(server, "_BLOCKED_FS_CALLS", server._BLOCKED_FS_CALLS - {"system"})
         assert server.validate_code("get_ipython().system('echo example')") == (True, None)
 
     @pytest.mark.parametrize(
@@ -1359,6 +2095,25 @@ class TestBlockedFilesystemCalls:
         assert "not allowed" in msg.lower()
 
     @pytest.mark.parametrize(
+        "expression",
+        [
+            "Path('tmp') / 'child'",
+            "'child' / Path('tmp')",
+            "Path('tmp').joinpath('child')",
+            "Path('tmp').resolve()",
+            "Path('tmp').with_suffix('.csv')",
+            "Path('tmp').parents[0]",
+            "Path.from_uri('file:///tmp/example')",
+        ],
+    )
+    @pytest.mark.parametrize("assigned", [False, True])
+    def test_known_path_operations_preserve_receiver_family(self, server, expression, assigned):
+        call = f"child = {expression}\nchild.iterdir()" if assigned else f"({expression}).iterdir()"
+        ok, message = server.validate_code(f"from pathlib import Path\n{call}")
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
         "code",
         [
             "open('/tmp/data.csv')",
@@ -1366,8 +2121,7 @@ class TestBlockedFilesystemCalls:
             "df.to_csv('/tmp/output.csv')",
             "print(len(data))",
             "result = [x for x in range(10)]",
-            "p.iterdir()",
-            "p.rglob('*')",
+            "from pathlib import Path\nPath('tmp').read_text().replace('a', 'b')",
         ],
     )
     def test_allowed_call_accepted(self, server, code):
@@ -1383,6 +2137,12 @@ class TestBlockedFilesystemCalls:
             "compile('print(1)', '<x>', 'exec')",
             "getattr(os, 'system')('ls')",
             "from os import path as eval\neval('value')",
+            "factory().getattr('name')",
+            "helpers.eval('value')",
+            "import other_library as re\nre.compile('example')",
+            "re = provider\nre.compile('example')",
+            "def run(re):\n    return re.compile('example')",
+            "import re\nre.compile = compile\nre.compile('example')",
         ],
     )
     def test_dangerous_metaprogramming_calls_rejected(self, server, code):
@@ -1581,6 +2341,7 @@ collect({'cost': 1})
         [
             "from pathlib import Path\np = Path('/tmp')\nscan = p.rglob\nscan('*')",
             "from pathlib import Path\np = Path('/tmp')\nscan = p.iterdir\nscan()",
+            "from pathlib import Path\nfactory = Path.from_uri\np = factory('file:///tmp/example')\np.rglob('*')",
             "import glob\nscan = glob.glob\nscan('*')",
             "import os\nmove = os.replace\nmove('/tmp/a', '/tmp/b')",
             "import glob\nfrom pathlib import Path\np = Path('/tmp')\nscan = p.glob\nscan = glob.glob\nscan('*')",
@@ -1748,10 +2509,10 @@ collect({'cost': 1})
         resolve = code_execution._resolve_rhs_sources
         resolutions = 0
 
-        def counted_resolve(node, tainted):
+        def counted_resolve(node, tainted, *args):
             nonlocal resolutions
             resolutions += 1
-            return resolve(node, tainted)
+            return resolve(node, tainted, *args)
 
         monkeypatch.setattr(code_execution, "_resolve_rhs_sources", counted_resolve)
         ok, msg = server.validate_code(code)
@@ -1777,24 +2538,29 @@ collect({'cost': 1})
             "import os\nseparator = os.sep\ndef f(name=separator):\n    return name.replace('a', 'b')",
         ],
     )
-    def test_filesystem_data_attributes_do_not_taint_strings(self, server, code):
-        assert server.validate_code(code) == (True, None)
+    def test_unproven_loop_values_and_overridable_defaults_are_screened(self, server, code):
+        assert server.validate_code(code)[0] is False
 
     @pytest.mark.parametrize(
-        ("expression", "source", "method"),
+        ("expression", "source", "method", "separator"),
         [
-            ("{}", "os", "listdir"),
-            ("({} if enabled else [])", "os", "listdir"),
-            ("({} or [])", "os", "listdir"),
-            ("(*{},)", "os", "listdir"),
-            ("(saved := {})", "os", "listdir"),
-            ("{}.path", "os", "listdir"),
-            ("{}()", "Path", "iterdir"),
+            ("{}", "os", "listdir", ","),
+            ("({} if enabled else [])", "os", "listdir", ","),
+            ("({} or [])", "os", "listdir", ","),
+            ("(*{},)", "os", "listdir", ","),
+            ("(saved := {})", "os", "listdir", ","),
+            ("{}.path", "os", "listdir", ","),
+            ("{}()", "Path", "iterdir", ","),
+            ("{}", "Path('tmp')", "iterdir", " / "),
+            ("({}).joinpath('child')", "Path('tmp')", "iterdir", " / "),
         ],
     )
-    def test_aggregate_alias_propagation_work_is_bounded(self, server, monkeypatch, expression, source, method):
+    def test_aggregate_alias_propagation_work_is_bounded(
+        self, server, monkeypatch, expression, source, method, separator
+    ):
         length = 128
-        aggregate = "(" + ",".join(f"a{i}" for i in range(length)) + ",)"
+        names = [f"a{i}" for i in range(length)]
+        aggregate = "(" + ",".join(names) + ",)" if separator == "," else separator.join(names)
         code = (
             f"items = {expression.format(aggregate)}\n"
             + "\n".join(f"a{i} = a{i - 1}" for i in range(length - 1, 0, -1))
@@ -1803,10 +2569,10 @@ collect({'cost': 1})
         resolve = code_execution._resolve_rhs_sources
         resolutions = 0
 
-        def counted_resolve(node, tainted):
+        def counted_resolve(node, tainted, *args):
             nonlocal resolutions
             resolutions += 1
-            return resolve(node, tainted)
+            return resolve(node, tainted, *args)
 
         monkeypatch.setattr(code_execution, "_resolve_rhs_sources", counted_resolve)
         ok, msg = server.validate_code(code)
@@ -1814,14 +2580,34 @@ collect({'cost': 1})
         assert "not allowed" in msg.lower()
         assert resolutions <= 24 * (length + 1)
 
+    @pytest.mark.parametrize("call", ["upper()", "replace('a', 'b')"])
+    def test_receiver_chain_resolution_work_is_bounded(self, server, monkeypatch, call):
+        length = 64
+        resolve = code_execution._resolve_rhs_sources
+        resolutions = 0
+
+        def counted_resolve(node, tainted, *args):
+            nonlocal resolutions
+            resolutions += 1
+            return resolve(node, tainted, *args)
+
+        monkeypatch.setattr(code_execution, "_resolve_rhs_sources", counted_resolve)
+        assert server.validate_code("'value'" + f".{call}" * length) == (True, None)
+        assert resolutions <= 8 * (length + 1)
+
     @pytest.mark.parametrize("assigned_lambda", [False, True])
     @pytest.mark.parametrize("preceding", [False, True])
-    def test_repeated_helper_definitions_have_bounded_position_checks(self, assigned_lambda, preceding):
+    @pytest.mark.parametrize("compound", [False, True])
+    def test_repeated_helper_definitions_have_bounded_position_checks(self, assigned_lambda, preceding, compound):
         length = 128
         definition = "walk = lambda value: value" if assigned_lambda else "def walk(value):\n    return value"
         call = "def g():\n    walk(1)" if assigned_lambda else "walk(1)"
         definitions = "\n".join(definition for _ in range(length))
-        calls = "\n".join(call for _ in range(length))
+        calls = (
+            "(" + " or ".join("walk" for _ in range(length)) + ")(1)"
+            if compound
+            else "\n".join(call for _ in range(length))
+        )
         tree = ast.parse(f"{definitions}\n{calls}" if preceding else f"{calls}\n{definitions}")
         comparisons = 0
 
@@ -1834,7 +2620,7 @@ collect({'cost': 1})
         for statement in tree.body:
             if isinstance(statement, (ast.FunctionDef, ast.Assign)):
                 statement.lineno = CountedLine(statement.lineno)
-        allowed = code_execution._local_helper_call_ids(tree)
+        allowed = code_execution._local_helper_target_ids(tree)
         assert len(allowed) == (length if preceding else 0)
         assert comparisons <= 8 * length
 
@@ -1862,7 +2648,7 @@ collect({'cost': 1})
         for node in ast.walk(tree):
             if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
                 node.id = CountedName(node.id)
-        assert len(code_execution._local_helper_call_ids(tree)) == length
+        assert len(code_execution._local_helper_target_ids(tree)) == length
         assert comparisons <= 32 * length
 
     @pytest.mark.parametrize("container", ["def run():", "async def run():", "class Helpers:"])
@@ -1889,7 +2675,7 @@ collect({'cost': 1})
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 node.body = CountedBody(node.body)
         visits = 0
-        assert len(code_execution._local_helper_call_ids(tree)) == length
+        assert len(code_execution._local_helper_target_ids(tree)) == length
         assert visits <= 16 * (length + 1)
 
     @pytest.mark.parametrize(
@@ -2162,6 +2948,33 @@ print(secret)
 
 
 class TestSubclassCustomisation:
+    @pytest.mark.parametrize("policy", ["_BLOCKED_FS_CALLS", "_BLOCKED_DANGEROUS_CALLS"])
+    def test_regex_exception_does_not_override_explicit_prohibition(self, server, policy):
+        setattr(server, policy, getattr(server, policy) | {"compile"})
+        ok, message = server.validate_code("import re\nre.compile('example')")
+        assert ok is False
+        assert "not allowed" in message.lower()
+
+    @pytest.mark.parametrize(
+        "policy, name, code",
+        [
+            ("_BLOCKED_FS_CALLS", "open", "from pathlib import Path\nPath('file.txt').open()"),
+            ("_BLOCKED_FS_CALLS", "open", "files.open('file.txt')"),
+            ("_BLOCKED_FS_CALLS", "open", "f = files.open\nf('file.txt')"),
+            ("_BLOCKED_FS_CALLS", "launch", "f = launch\nf(1)"),
+            ("_BLOCKED_DANGEROUS_CALLS", "publish", "f = factory().publish\nf(1)"),
+            ("_BLOCKED_DANGEROUS_CALLS", "walk", "f = walk\nf(1)"),
+            ("_BLOCKED_DANGEROUS_CALLS", "glob", "from pathlib import Path\nPath('tmp').glob('*')"),
+            ("_BLOCKED_DANGEROUS_CALLS", "replace", "import os\nos.linesep.replace('a', 'b')"),
+        ],
+    )
+    def test_receiver_exemptions_do_not_override_configured_prohibitions(self, server, policy, name, code):
+        assert server.validate_code(code) == (True, None)
+        setattr(server, policy, getattr(server, policy) | {name})
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "not allowed" in message.lower()
+
     def test_custom_dangerous_call_not_exempted_by_alias_family(self, server):
         server._BLOCKED_DANGEROUS_CALLS = server._BLOCKED_DANGEROUS_CALLS | {"glob"}
         ok, msg = server.validate_code("from pathlib import Path\np = Path('/tmp')\nfind = p.glob\nfind('*.csv')")
