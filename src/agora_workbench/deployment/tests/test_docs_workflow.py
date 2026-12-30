@@ -104,16 +104,23 @@ def test_ci_change_detection_runs_docs_workflow_regressions(tmp_path, event_name
 
 def test_ref_controlled_build_has_no_publishing_authority(workflow):
     jobs = workflow["jobs"]
-    assert workflow["permissions"] == {"contents": "read"}
+    assert workflow["permissions"] == {}
     assert jobs["build"]["permissions"] == {"contents": "read"}
-    assert [name for name, job in jobs.items() if job.get("permissions", {}).get("contents") == "write"] == ["publish"]
-    assert jobs["publish"]["needs"] == "build"
+    assert [name for name, job in jobs.items() if job.get("permissions", {}).get("contents") == "write"] == ["deploy"]
+    assert jobs["deploy"]["needs"] == "build"
+    assert jobs["build"]["outputs"]["artifact_name"] == "${{ steps.deployment.outputs.artifact_name }}"
+    assert _step(workflow, "build", "Upload documentation deployment")["with"]["name"] == (
+        "${{ steps.deployment.outputs.artifact_name }}"
+    )
+    assert _step(workflow, "deploy", "Download documentation deployment")["with"]["name"] == (
+        "${{ needs.build.outputs.artifact_name }}"
+    )
 
     steps = jobs["build"]["steps"]
     validation = _step(workflow, "build", "Validate documentation deployment")
     checkout = next(step for step in steps if step.get("uses", "").startswith("actions/checkout@"))
     assert checkout["with"]["persist-credentials"] is False
-    assert checkout["with"]["ref"] == "${{ steps.deployment.outputs.source_ref }}"
+    assert checkout["with"]["ref"] == "${{ steps.validation.outputs.source_ref }}"
     assert (
         steps.index(validation)
         < steps.index(checkout)
@@ -121,10 +128,10 @@ def test_ref_controlled_build_has_no_publishing_authority(workflow):
     )
     assert "--push" not in _step(workflow, "build", "Build versioned documentation")["run"]
 
-    publisher_steps = jobs["publish"]["steps"]
+    publisher_steps = jobs["deploy"]["steps"]
     assert len(publisher_steps) == 2
     assert publisher_steps[0]["uses"].startswith("actions/download-artifact@")
-    assert publisher_steps[1]["name"] == "Push documentation branch"
+    assert publisher_steps[1]["name"] == "Publish documentation"
     assert not any(step.get("uses", "").startswith("actions/checkout@") for step in publisher_steps)
 
 
@@ -238,9 +245,9 @@ def test_publisher_treats_bundle_as_data_and_only_fast_forwards_pages(
     _git(source, "branch", "-f", "main", "HEAD")
 
     runner_temp = tmp_path / "runner"
-    artifact = runner_temp / "documentation-pages"
+    artifact = runner_temp / "docs-deployment"
     artifact.mkdir(parents=True)
-    _git(source, "bundle", "create", str(artifact / "documentation-pages.bundle"), "--all")
+    _git(source, "bundle", "create", str(artifact / "docs-site.bundle"), "--all")
     if concurrent_update:
         _git(source, "switch", "-c", "concurrent", previous_pages)
         (source / "concurrent.html").write_text("newer remote documentation")
@@ -250,7 +257,7 @@ def test_publisher_treats_bundle_as_data_and_only_fast_forwards_pages(
     remote_before_publish = _git(remote, "rev-parse", "refs/heads/gh-pages")
 
     result = subprocess.run(
-        ["bash", "-c", _step(workflow, "publish", "Push documentation branch")["run"]],
+        ["bash", "-c", _step(workflow, "deploy", "Publish documentation")["run"]],
         env=os.environ
         | GIT_ENV
         | {"RUNNER_TEMP": str(runner_temp), "REPOSITORY_URL": str(remote), "GH_TOKEN": "unused-for-local-remote"},
@@ -275,9 +282,9 @@ def test_publisher_rejects_non_bundle_artifacts(workflow, tmp_path, pages_reposi
     source, remote, _main_sha = pages_repository
     previous_pages = _git(remote, "rev-parse", "refs/heads/gh-pages")
     runner_temp = tmp_path / "runner"
-    artifact = runner_temp / "documentation-pages"
+    artifact = runner_temp / "docs-deployment"
     artifact.mkdir(parents=True)
-    bundle = artifact / "documentation-pages.bundle"
+    bundle = artifact / "docs-site.bundle"
     if artifact_kind == "directory":
         bundle.mkdir()
     elif artifact_kind == "symlink":
@@ -288,7 +295,7 @@ def test_publisher_rejects_non_bundle_artifacts(workflow, tmp_path, pages_reposi
         bundle.write_text("not a Git bundle")
 
     result = subprocess.run(
-        ["bash", "-c", _step(workflow, "publish", "Push documentation branch")["run"]],
+        ["bash", "-c", _step(workflow, "deploy", "Publish documentation")["run"]],
         env=os.environ
         | GIT_ENV
         | {"RUNNER_TEMP": str(runner_temp), "REPOSITORY_URL": str(remote), "GH_TOKEN": "unused-for-local-remote"},
@@ -314,8 +321,11 @@ def test_local_mike_build_preserves_versions_aliases_and_default(
     (source / "docs/index.md").write_text("# Current documentation\n")
     runner_temp = tmp_path / "runner"
     runner_temp.mkdir()
+    output = tmp_path / "outputs"
     script = _step(workflow, "build", "Build versioned documentation")["run"]
+    script += "\n" + _step(workflow, "build", "Prepare documentation deployment")["run"]
     script = script.replace("uv run mike", shlex.quote(str(Path(sys.executable).with_name("mike"))))
+    script = script.replace("uv run python", shlex.quote(sys.executable))
     result = subprocess.run(
         ["bash", "-c", script],
         cwd=source,
@@ -326,6 +336,7 @@ def test_local_mike_build_preserves_versions_aliases_and_default(
             "DOCS_ALIASES": aliases,
             "SET_LATEST_DEFAULT": str(latest).lower(),
             "RUNNER_TEMP": str(runner_temp),
+            "GITHUB_OUTPUT": str(output),
         },
         capture_output=True,
         text=True,
@@ -339,4 +350,8 @@ def test_local_mike_build_preserves_versions_aliases_and_default(
     if latest:
         assert "latest" in _git(source, "show", "gh-pages:index.html")
     assert "Current documentation" in _git(source, "show", f"gh-pages:{version}/index.html")
-    assert (runner_temp / "documentation-pages.bundle").is_file()
+    bundle = runner_temp / "docs-site.bundle"
+    assert _git(source, "bundle", "list-heads", str(bundle)) == (
+        f"{_git(source, 'rev-parse', 'gh-pages')} refs/heads/gh-pages"
+    )
+    assert output.read_text().startswith("artifact_name=documentation-deployment-")
