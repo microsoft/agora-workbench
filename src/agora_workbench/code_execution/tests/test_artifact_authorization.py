@@ -110,6 +110,122 @@ def test_single_user_noop_development_keeps_direct_downloads(tmp_path):
     assert response.status_code == 200
 
 
+@pytest.mark.parametrize("method", ["get", "head"])
+@pytest.mark.parametrize("browser_source", ["referer", "origin", "both"])
+def test_explicitly_trusted_ui_origin_can_preview_local_artifacts(tmp_path, method, browser_source):
+    auth = create_noop_auth_config()
+    auth.allowed_origins = ("http://localhost:8080",)
+    server, client = _artifact_app(tmp_path, auth, owner="dev-user@dev-tenant")
+    headers = {"Sec-Fetch-Site": "same-site", "Sec-Fetch-Dest": "image"}
+    if browser_source != "origin":
+        headers["Referer"] = "http://localhost:8080/feed"
+    if browser_source != "referer":
+        headers["Origin"] = "http://localhost:8080"
+
+    response = getattr(client, method)("/artifacts/dev-session/valid-token/result.txt", headers=headers)
+
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "private, no-store"
+    server.session_manager.get_artifact_record.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Referer": "http://localhost:8081/feed", "Sec-Fetch-Site": "same-site"},
+        {"Referer": "https://localhost:8080/feed", "Sec-Fetch-Site": "same-site"},
+        {"Referer": "http://localhost:8080.attacker.example/feed", "Sec-Fetch-Site": "cross-site"},
+        {"Referer": "http://user@localhost:8080/feed", "Sec-Fetch-Site": "same-site"},
+        {"Referer": "http://localhost:8080/feed", "Origin": "http://other.example", "Sec-Fetch-Site": "cross-site"},
+        {"Referer": "http://other.example/feed", "Origin": "http://localhost:8080", "Sec-Fetch-Site": "cross-site"},
+        {"Referer": "http://localhost:8080/feed", "Sec-Fetch-Site": "invalid"},
+        {"Sec-Fetch-Site": "same-site"},
+        [("Referer", "http://localhost:8080/feed"), ("Referer", "http://localhost:8080/other")],
+        [
+            ("Referer", "http://localhost:8080/feed"),
+            ("Sec-Fetch-Site", "same-site"),
+            ("Sec-Fetch-Site", "cross-site"),
+        ],
+        {"Referer": "http://127.0.0.1:8080/feed", "Origin": "http://localhost:8080", "Sec-Fetch-Site": "same-site"},
+    ],
+)
+def test_artifact_preview_origin_opt_in_rejects_untrusted_or_inconsistent_metadata(tmp_path, headers):
+    auth = create_noop_auth_config()
+    auth.allowed_origins = ("http://localhost:8080", "http://127.0.0.1:8080")
+    server, client = _artifact_app(tmp_path, auth, owner="dev-user@dev-tenant")
+
+    response = client.get("/artifacts/dev-session/valid-token/result.txt", headers=headers)
+
+    assert response.status_code == 403
+    server.session_manager.get_artifact_record.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("post", "/mcp"),
+        ("get", "/mcp"),
+        ("post", "/object-transfer/receive"),
+        ("post", "/artifacts/session/token/file"),
+    ],
+)
+def test_trusted_preview_origin_does_not_relax_execution_or_transfer_policy(tmp_path, method, path):
+    auth = create_noop_auth_config()
+    auth.allowed_origins = ("http://localhost:8080",)
+    server, client = _artifact_app(tmp_path, auth, owner="dev-user@dev-tenant")
+
+    response = getattr(client, method)(
+        path,
+        headers={
+            "Referer": "http://localhost:8080/feed",
+            "Origin": "http://localhost:8080",
+            "Sec-Fetch-Site": "same-site",
+        },
+    )
+
+    assert response.status_code == 403
+    server.session_manager.get_artifact_record.assert_not_called()
+
+
+@pytest.mark.parametrize("configured,owner", [(False, "dev-user@dev-tenant"), (True, "other-user@tenant")])
+def test_local_previews_require_origin_opt_in_and_session_ownership(tmp_path, configured, owner):
+    auth = create_noop_auth_config()
+    if configured:
+        auth.allowed_origins = ("http://localhost:8080",)
+    server, client = _artifact_app(tmp_path, auth, owner=owner)
+
+    response = client.get(
+        "/artifacts/other-session/valid-token/result.txt",
+        headers={"Referer": "http://localhost:8080/feed", "Sec-Fetch-Site": "same-site"},
+    )
+
+    assert response.status_code == 403
+    server.session_manager.get_artifact_record.assert_not_called()
+
+
+@pytest.mark.parametrize("token,status", [(None, 401), ("other-token", 403), ("owner-token", 200)])
+def test_trusted_preview_origin_still_requires_authenticated_owner(tmp_path, token, status):
+    auth = AuthConfig(
+        token_validator=_TokenValidator(),
+        identity_extractor=_IdentityExtractor(),
+        allowed_origins=("http://localhost:8080",),
+    )
+    server, client = _artifact_app(tmp_path, auth)
+    headers = {
+        "Origin": "http://localhost:8080",
+        "Referer": "http://localhost:8080/feed",
+        "Sec-Fetch-Site": "same-site",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    response = client.get("/artifacts/alice-session/valid-token/result.txt", headers=headers)
+
+    assert response.status_code == status
+    if status != 200:
+        server.session_manager.get_artifact_record.assert_not_called()
+
+
 @pytest.fixture
 async def live_artifacts(session_storage):
     server = CodeExecutionServer(

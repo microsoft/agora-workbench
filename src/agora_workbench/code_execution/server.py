@@ -45,7 +45,6 @@ from .sessions import (
     KERNEL_BOOTSTRAP_TOOL_PROXIES,
     MaxSessionsReachedError,
     SessionConfig,
-    SessionContext,
     SessionManager,
     SessionResources,
     SessionNotFound,
@@ -1111,26 +1110,14 @@ class CodeExecutionServer(BaseMCPServer):
         via `get_current_request_token()` at use time rather than caching it.
         """
         fresh_token = get_current_request_token()
-        if fresh_token and fresh_token != session.user_token:
+        if fresh_token:
+            changed = fresh_token != session.user_token
             # Keep token_claims in sync so cached claims match the new token.
             fresh_claims = get_current_token_claims()
-            refreshed_claims = fresh_claims if fresh_claims is not None else session.token_claims
-            catalog_binding = session.extensions.get("catalog")
-            refresh_context = getattr(catalog_binding, "refresh_context", None)
-            if callable(refresh_context):
-                refresh_context(
-                    SessionContext(
-                        session_id=session.session_id,
-                        user_identity=session.user_identity,
-                        user_token=fresh_token,
-                        token_claims=refreshed_claims,
-                        session_type=session.session_type,
-                        metadata=session.metadata,
-                    )
-                )
-            session.user_token = fresh_token
-            session.token_claims = refreshed_claims
-            LOGGER.debug(f"Refreshed token for session {session.session_id[:8]}")
+            refreshed_claims = fresh_claims if changed and fresh_claims is not None else session.token_claims
+            session.refresh_credentials(fresh_token, refreshed_claims)
+            if changed:
+                LOGGER.debug(f"Refreshed token for session {session.session_id[:8]}")
 
     async def _get_existing_session(self, session_id: str) -> "Session":
         """Load an existing execution session after validating caller ownership.
@@ -4305,3 +4292,6 @@ else:
     def _auth_protected_paths(self) -> list[str]:
         """Paths requiring caller authentication, including transfer and artifact routes."""
         return ["/mcp", "/object-transfer/", "/artifacts/"]
+
+    def _auth_read_only_paths(self) -> list[str]:
+        return ["/artifacts/"]

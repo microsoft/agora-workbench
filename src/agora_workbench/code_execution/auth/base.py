@@ -203,6 +203,8 @@ class AuthConfig:
     requests without Origin are unaffected. Entries include scheme, host, and
     non-default port if applicable, but no trailing slash, path, or wildcard.
     This does not enable CORS or replace authentication.
+    In no-op mode, explicitly allowed origins may read owner-checked artifacts
+    using GET/HEAD; execution and transfer routes retain their same-origin policy.
     """
 
     def __post_init__(self) -> None:

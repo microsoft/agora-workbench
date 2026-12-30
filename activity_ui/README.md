@@ -83,6 +83,10 @@ ownership of the corresponding session. In authenticated deployments, ordinary
 browser links and inline artifact previews cannot supply that token; use an
 authenticated download client instead. The single-user, auth-disabled local
 development setup retains direct browser downloads.
+For inline previews when the local UI and MCP server use different ports,
+explicitly add the UI's exact origin (for example `http://localhost:8080`) to the
+MCP server's `AuthConfig.allowed_origins`. This permits only owner-checked
+artifact `GET`/`HEAD` requests; execution and transfer policies are unchanged.
 
 ## Quickstart
 

@@ -3474,6 +3474,79 @@ async def test_refreshed_session_token_updates_catalog_request_context_and_autho
     assert [authorizer.close_calls for authorizer in authorizers] == [1, 1, 1]
 
 
+@pytest.mark.parametrize("writer_order", [(0, 1), (1, 0)])
+@pytest.mark.parametrize("same_claims", [False, True])
+async def test_overlapping_session_saves_keep_catalog_credentials_selected_with_session(
+    tmp_path, session_storage, writer_order, same_claims
+):
+    class TokenAuthorizer(_PerUserAuthorizer):
+        def __init__(self, context):
+            super().__init__("source")
+            self.token = context.user_token
+            self.closed = False
+
+        async def aclose(self):
+            self.closed = True
+
+    integration = CatalogIntegration(
+        ResourceLease(_LifecycleProvider(), ResourceOwnership.BORROWED),
+        authorizer_factory=TokenAuthorizer,
+        load_on_startup=False,
+    )
+    server = CodeExecutionServer(_server_config(tmp_path), auth_config=create_noop_auth_config(), catalog=integration)
+    manager = server.session_manager
+    session_id = manager.create_session({}, user_identity="user", user_token="original", token_claims={"exp": 100})
+    sessions = [manager.get_session(session_id), manager.get_session(session_id)]
+    binding = sessions[0].extensions["catalog"]
+    downstream_credentials = {}
+
+    def prepare_credentials(context):
+        return lambda: downstream_credentials.update(token=context.user_token, claims=context.token_claims.copy())
+
+    binding.add_context_refresher(prepare_credentials)
+    views = []
+    authorizers = []
+    try:
+        for index, session in enumerate(sessions):
+            set_current_request_token(f"token-{index}")
+            set_current_token_claims({"exp": 200 if same_claims else 200 + index})
+            server._refresh_session_token(session)
+            views.append(binding.snapshot())
+            authorizers.append(cast(TokenAuthorizer, binding.owned_authorizer))
+
+        for index in writer_order:
+            manager.update_session(session_id, sessions[index])
+            saved = manager.get_session(session_id)
+            assert binding.context.attributes["claims"] == saved.token_claims
+            assert cast(TokenAuthorizer, binding.owned_authorizer).token == saved.user_token
+            assert downstream_credentials == {"token": saved.user_token, "claims": saved.token_claims}
+
+        selected_token, selected_claims = saved.user_token, saved.token_claims
+        in_flight = manager.get_session(session_id)
+        set_current_request_token("in-flight")
+        set_current_token_claims({"exp": 999})
+        server._refresh_session_token(in_flight)
+        set_current_request_token(selected_token)
+        set_current_token_claims(selected_claims)
+        server._refresh_session_token(saved)
+        assert cast(TokenAuthorizer, binding.owned_authorizer).token == selected_token
+        assert downstream_credentials == {"token": selected_token, "claims": selected_claims}
+
+        await asyncio.sleep(0)
+        for index, (view, authorizer) in enumerate(zip(views, authorizers)):
+            assert view.context.attributes["claims"] == {"exp": 200 if same_claims else 200 + index}
+            assert authorizer.token == f"token-{index}"
+            assert not authorizer.closed
+            assert (await view.catalog.capabilities(view.context))[0].source_id == "source"
+    finally:
+        set_current_request_token(None)
+        set_current_token_claims(None)
+        for view in views:
+            view.close()
+        await manager.aclose_all_sessions()
+        await integration.shutdown()
+
+
 async def test_validated_refresh_claims_replace_stale_catalog_claims(tmp_path):
     from agora_workbench.code_execution.auth import create_entra_auth_config
 

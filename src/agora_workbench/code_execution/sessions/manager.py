@@ -669,15 +669,16 @@ class SessionManager:
                 raise ValueError(f"Session {session_id} not found")
 
             # A completed older request must not roll back a concurrently saved credential pair.
+            user_token, token_claims = session.user_token, session.token_claims
             if (
                 session._credential_token_at_lookup is not None
                 and stored.user_token != session._credential_token_at_lookup
             ):
-                session.user_token = stored.user_token
-                session.token_claims = stored.token_claims
+                user_token, token_claims = stored.user_token, stored.token_claims
             generation = self._session_generations.get(session_id)
             if generation is not None:
                 session.extensions.update(self._session_lifecycle_extensions.get(generation, {}))
+            session.refresh_credentials(user_token, token_claims)
             session.touch()
             self.storage.store(session_id, session)
             session._credential_token_at_lookup = session.user_token

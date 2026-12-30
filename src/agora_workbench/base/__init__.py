@@ -96,6 +96,28 @@ def _is_same_origin(request: Request, source: str, *, is_referer: bool = False) 
         return False
 
 
+def _is_allowed_referer(source: str, allowed_origins: frozenset[str]) -> bool:
+    if (
+        not source.isascii()
+        or any(ord(character) <= 32 or ord(character) == 127 for character in source)
+        or "\\" in source
+    ):
+        return False
+    try:
+        parsed = urlsplit(source)
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.port == 0
+        ):
+            return False
+        return f"{parsed.scheme}://{parsed.netloc}" in allowed_origins
+    except ValueError:
+        return False
+
+
 def _is_loopback_bind_host(host: str) -> bool:
     normalized = host.strip()
     if normalized.lower() == "localhost":
@@ -416,6 +438,10 @@ class BaseMCPServer(ABC):
         """
         return ["/health", "/healthz", "/.well-known/", "/catalog"]
 
+    def _auth_read_only_paths(self) -> list[str]:
+        """Owner-checked read paths that may accept an explicitly allowed browser origin."""
+        return []
+
     def _create_middleware(self) -> list[tuple[type, dict]]:
         """Create Starlette middleware list as (middleware_class, kwargs) tuples.
 
@@ -507,13 +533,32 @@ class BaseMCPServer(ABC):
                 if unauthenticated_access:
                     browser_headers = request.headers
                     fetch_sites = browser_headers.getlist("sec-fetch-site")
-                    if (
-                        any(site not in {"same-origin", "none"} for site in fetch_sites)
-                        or any(not _is_same_origin(request, origin) for origin in browser_headers.getlist("origin"))
-                        or any(
-                            not _is_same_origin(request, referer, is_referer=True)
-                            for referer in browser_headers.getlist("referer")
+                    browser_origins = browser_headers.getlist("origin")
+                    referers = browser_headers.getlist("referer")
+                    trusted_read = (
+                        bool(self.allowed_origins)
+                        and request.method in {"GET", "HEAD"}
+                        and any(
+                            path == prefix or path.startswith(prefix)
+                            for prefix in self.server_instance._auth_read_only_paths()
                         )
+                        and len(browser_origins) <= 1
+                        and len(referers) <= 1
+                        and len(fetch_sites) <= 1
+                        and bool(browser_origins or referers)
+                        and all(origin in self.allowed_origins for origin in browser_origins)
+                        and all(_is_allowed_referer(referer, self.allowed_origins) for referer in referers)
+                        and (
+                            not browser_origins
+                            or not referers
+                            or _is_allowed_referer(referers[0], frozenset(browser_origins))
+                        )
+                        and all(site in {"same-origin", "same-site", "cross-site", "none"} for site in fetch_sites)
+                    )
+                    if not trusted_read and (
+                        any(site not in {"same-origin", "none"} for site in fetch_sites)
+                        or any(not _is_same_origin(request, origin) for origin in browser_origins)
+                        or any(not _is_same_origin(request, referer, is_referer=True) for referer in referers)
                     ):
                         await JSONResponse(
                             {"error": "Cross-origin requests are not allowed with unauthenticated access."},

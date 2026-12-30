@@ -168,6 +168,26 @@ class Session(Generic[T]):
         """Manager-assigned generation captured at lookup; zero before a managed lookup."""
         return self._lifecycle_generation
 
+    def refresh_credentials(self, user_token: str, token_claims: Dict) -> None:
+        """Rebind catalog credentials before publishing a selected credential pair."""
+        binding = self.extensions.get("catalog")
+        refresh_context = getattr(binding, "refresh_context_if_changed", None)
+        if not callable(refresh_context):
+            refresh_context = getattr(binding, "refresh_context", None)
+        if callable(refresh_context):
+            refresh_context(
+                SessionContext(
+                    session_id=self.session_id,
+                    user_identity=self.user_identity,
+                    user_token=user_token,
+                    token_claims=token_claims,
+                    session_type=self.session_type,
+                    metadata=self.metadata,
+                )
+            )
+        self.user_token = user_token
+        self.token_claims = token_claims
+
     def touch(self):
         """Update last accessed timestamp."""
         self.last_accessed = datetime.now()

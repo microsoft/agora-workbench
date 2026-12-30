@@ -165,9 +165,13 @@ validated snapshot at initialization. This policy does not enable CORS, relax
 transport-level host/origin checks, or replace authentication. Browser clients
 may also need appropriate CORS configuration at their HTTP hosting boundary.
 
-The allowlist does not override the additional no-op/open-mode Host,
-same-origin, Fetch Metadata, or JSON requirements described above. Even
-same-origin browser requests require an explicitly configured origin.
+The allowlist does not override no-op/open-mode Host or JSON requirements,
+or the same-origin and Fetch Metadata restrictions on execution and transfer
+routes. An explicitly configured UI origin may make owner-checked artifact
+`GET`/`HEAD` requests for local previews, including when the UI uses another port.
+Requests must identify that configured origin through `Origin` or `Referer`;
+conflicting browser metadata is rejected. Other same-origin browser requests
+still require an explicitly configured origin when they carry `Origin`.
 Object transfer remains server-to-server only: requests with `Origin` or
 `Sec-Fetch-Site` are rejected even when the origin is configured.
 
@@ -207,6 +211,9 @@ The manager also retains these cleanup resources by lifecycle generation, so an
 overlapping execution's older snapshot cannot erase them. Parent registration
 preserves the validated request's token and claims together; older managed snapshot
 updates cannot roll back a concurrently saved credential refresh.
+Catalog authorization and downstream credentials are rebound to the selected
+pair before a session save; existing in-flight catalog snapshots retain their
+own authorization view.
 Parallel jobs bind their child session's owner before concurrency waits and
 retain it through terminal publication, including failures and cancellation.
 Their execution and result extraction share a generation-bound session lease.
@@ -220,6 +227,22 @@ referenced session. A download URL alone no longer grants access. In authenticat
 deployments, use a download client that supplies a bearer token accepted by the
 source MCP server; ordinary browser links and image requests do not attach one.
 Direct browser downloads remain available in single-user no-op development mode.
+For inline previews from a local UI on another port, explicitly allow that UI's
+origin before constructing the MCP server:
+
+```python
+from dataclasses import replace
+
+from agora_workbench.code_execution.auth import create_noop_auth_config
+
+auth_config = replace(
+    create_noop_auth_config(),
+    allowed_origins=("http://localhost:8080",),
+)
+```
+
+Only artifact `GET`/`HEAD` requests receive this read-only exception. Session
+ownership, trusted-host checks, and execution/transfer restrictions still apply.
 
 ## Custom auth implementations
 
