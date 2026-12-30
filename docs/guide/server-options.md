@@ -27,13 +27,43 @@ if __name__ == "__main__":
     asyncio.run(server.run_http(host="127.0.0.1", port=8000))
 ```
 
-This gives you an MCP server with an `execute_myserver_code` tool that runs Python in an isolated environment with numpy and pandas available.
+This gives you an MCP server with an `execute_myserver_code` tool that runs Python in a separate kernel with numpy and pandas available.
 
 !!! warning "No-op authentication is local-only"
     `create_noop_auth_config()` accepts requests without validating the caller.
     Keep code-execution servers on loopback. Use production authentication for
     remote access; a non-loopback bind in no-op mode is rejected unless an
     explicit external-network-boundary acknowledgement is provided.
+
+## Submitted-code screening and trust
+
+Workbench is intended to execute authorized, agent-written Python. That code
+runs with the permissions of the kernel's operating-system account, just like
+an interactive Python process.
+
+The default `validate_code()` applies best-effort AST guardrails for common
+policy violations. Its import/call deny lists and recognized path checks are
+not a security sandbox and do not enforce permissions on runtime filesystem
+access. Normal `open()` calls and file I/O through installed libraries remain
+supported.
+
+Screening tracks supported callable aliases and namespace lookups, including
+fallback values and namespaces or their accessors stored in or unpacked from
+containers. Mapping-key, value, and item iteration, starred expansion, and supported
+submodule inspection remain available for ordinary data processing. Unknown namespace
+members are treated conservatively, while known data values, string-valued module
+metadata, and ordinary built-in data types remain available for string and
+collection operations.
+
+Detailed source unions are conservatively summarized by module family once
+their per-binding limit is reached, constraining growth from mixed container
+roles rather than discarding their restrictions.
+
+If a deployment must resist intentionally hostile code, provide an external
+OS-enforced boundary, such as per-kernel containers with restricted mounts or
+distinct OS identities with restrictive filesystem permissions. Authentication,
+session ownership, separate Python environments, and optional IP network
+isolation do not by themselves provide a filesystem boundary.
 
 ## Environment types
 
@@ -47,7 +77,7 @@ The `type` field on `ServerConfig` controls how the Python environment is manage
 
 ### Environment model
 
-`CodeExecutionServer` always runs code in an isolated kernel environment built from `ServerConfig.dependency_file`, regardless of `type` (`uv`, `conda`, or `pip`).
+`CodeExecutionServer` runs code in a session-backed kernel using an environment built from `ServerConfig.dependency_file`, regardless of `type` (`uv`, `conda`, or `pip`).
 
 - For `type="uv"` and `type="pip"`, `dependency_file` contains `requirements.txt` content
 - For `type="conda"`, `dependency_file` contains `environment.yml` content
@@ -217,6 +247,19 @@ crash or an out-of-memory kill), the call fails promptly with the exit code or
 signal, and the next call in the same session starts a fresh kernel. Session
 outputs are kept, but in-memory kernel state is lost.
 
+#### Kernel execution history
+
+Workbench starts kernels with the IPython history database disabled and sends
+foreground, background, and automatically promoted executions with history
+recording disabled. Code and results are not automatically written to IPython's
+shared on-disk history. Kernel variables still persist between executions; use
+explicit variables rather than IPython's `In`/`Out` history caches.
+
+User bearer tokens are not injected into kernel code or environment variables.
+Existing history files from earlier deployments are left untouched; review any
+retained sensitive history under your deployment's credential and data-retention
+policies. These history settings do not provide filesystem or OS-user isolation.
+
 ### Assets
 
 | Field | Description |
@@ -240,6 +283,7 @@ outputs are kept, but in-memory kernel state is lost.
 | `default_timeout` | Default timeout (default: 300s) |
 | `output_truncation_threshold` | Max chars in stdout/stderr before truncation |
 | `parallel_max_concurrency` | Max parallel executions (0 = unlimited) |
+| `allow_unsafe_batch_exports` | Trusted-code-only operator opt-in for arbitrary-object batch export and collection (default: `False`). Serialization and reconstruction can execute code outside submitted-code validation, including in the parent kernel. |
 | `kernel_network_mode` | `"inherit"` (effective default), `"isolated"` (network namespace), or `"seccomp"` (post-start syscall filter). Restricted kernels cannot open IP network connections. When omitted with a custom `SessionManager`, its `SessionConfig` setting is preserved. |
 
 ### Isolating kernels from IP networks
@@ -380,6 +424,7 @@ materialized before execution remain available to the kernel.
 | Field | Description |
 |-------|-------------|
 | `tool_search_backend` | `"bm25"` (default) or `"azure_ai_search"` |
+| `allow_unauthenticated_object_transfer` | Permit arbitrary-object receipt under no-op/open auth for trusted single-user development only (default: `False`). Authenticated owner-only transfers remain enabled. This does not replace authentication or the remote-bind acknowledgement. |
 
 ## Authentication
 

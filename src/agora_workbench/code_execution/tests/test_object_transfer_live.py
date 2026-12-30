@@ -84,6 +84,7 @@ def _make_server(
         dependency_file="numpy>=1.24.0\nipykernel>=6.29.0\ndill>=0.3.8\n",
         auto_build=True,
         build_dir=build_dir,
+        allow_unauthenticated_object_transfer=True,
     )
     session_manager = SessionManager(SessionConfig(max_sessions=10, timeout_minutes=5, cleanup_interval_seconds=60))
     from ..auth import create_noop_auth_config

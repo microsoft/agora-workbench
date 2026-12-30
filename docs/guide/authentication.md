@@ -26,7 +26,8 @@ class AuthConfig:
 
 ### No-op (local development)
 
-Disables authentication entirely — all requests are accepted with a synthetic identity:
+Disables token validation and uses a synthetic identity. Shared browser-origin
+checks still apply:
 
 ```python
 from agora_workbench.code_execution.auth import create_noop_auth_config
@@ -37,12 +38,47 @@ server = CodeExecutionServer(
 )
 ```
 
+Every request uses the configured development identity (`dev-user@dev-tenant`
+by default). Bearer tokens and their identity claims are ignored. Set
+`default_user_id` and `default_tenant_id` on `create_noop_auth_config()` to choose
+that fixed identity; token claims cannot override it. All callers
+therefore share one identity; no-op mode cannot provide multi-user ownership
+isolation. Use a validating `AuthConfig` when callers must be distinguished,
+including deployments behind an authenticated reverse proxy.
+
+Arbitrary-object receipt at `/object-transfer/receive` is disabled under no-op
+or open authentication unless the operator sets
+`ServerConfig.allow_unauthenticated_object_transfer=True` for trusted,
+single-user development. This separate acknowledgement does not authenticate
+callers and does not replace the remote-bind acknowledgement below.
+
 !!! warning
-    Never use no-op auth in production. It accepts any request without validation.
+    Never use no-op auth in production. It does not validate client identity.
     Servers using it default to loopback and refuse non-loopback binds. If a
     loopback-only container port mapping or authenticated reverse proxy provides
     the external security boundary, set `AGORA_ALLOW_UNAUTHENTICATED_REMOTE=1`
     (or pass `allow_unauthenticated_remote=True`) to acknowledge that responsibility.
+
+Protected endpoints in no-op/open mode require a trusted `Host` header, even
+when listening on `0.0.0.0` or `::`. Loopback addresses, `localhost`, and the
+explicit non-wildcard bind hostname/address are trusted. For additional proxy
+or internal service names, set `AGORA_ALLOWED_HOSTS` to a comma-separated list
+of exact hostnames or IP addresses without ports (for example,
+`AGORA_ALLOWED_HOSTS=mcp.internal,dev.example.com`). Wildcard hostname patterns
+are not supported. Untrusted or malformed Host headers receive HTTP 421;
+the remote-bind acknowledgement does not disable this check.
+`run_http()` also includes these exact names in FastMCP's HTTP host allowlist
+when that API is available, preserving any existing FastMCP host entries and
+host/origin protection mode. This keeps loopback reverse-proxy access working
+when FastMCP's own request guard is enabled.
+
+These endpoints also reject cross-origin browser requests,
+including opaque (`null`) origins and same-site requests from a different origin.
+POST requests must use `Content-Type: application/json` (optionally with
+a charset). Native MCP and server-to-server JSON clients can still omit the
+Authorization header. These checks also apply when an arbitrary bearer token is
+supplied; such a token does not authenticate a no-op client. Health, catalog, and
+OAuth discovery endpoints remain available without these restrictions.
 
 ### Azure Entra ID
 
@@ -92,9 +128,54 @@ For local development without managed identity, use `create_noop_auth_config()` 
 The `AuthMiddleware` (Starlette level) runs on every request:
 
 - **Protected paths**: `/mcp`, `/object-transfer/*` — require valid bearer token
-- **Bypassed paths**: `/health`, `/.well-known/*` — no auth required
+- **Browser origins**: protected paths reject requests with an `Origin` header unless
+  explicitly listed in `AuthConfig.allowed_origins`, including in no-op mode
+- **Bypassed paths**: `/health`, `/healthz`, `/catalog`, `/.well-known/*` — no auth required
 - **On success**: stores token, claims, and user identity in request context
-- **On failure**: returns 401 with RFC 9728 `WWW-Authenticate` header for OAuth discovery
+- **On failure**: rejects disallowed browser origins with 403 before token validation;
+  authentication failures return 401 with RFC 9728 `WWW-Authenticate` for OAuth discovery
+
+### Browser clients
+
+Both code-execution and connector servers deny requests carrying `Origin` on
+protected endpoints by default. Programmatic MCP and server-to-server clients
+without `Origin` continue to work unchanged. The server does not infer a trusted
+origin from the request's `Host` header.
+
+Server operators can explicitly allow a browser application's origin in their
+auth configuration, using either a custom `AuthConfig` or `dataclasses.replace`
+with a built-in configuration:
+
+```python
+from dataclasses import replace
+
+from agora_workbench.code_execution.auth import create_entra_auth_config
+
+auth_config = replace(
+    create_entra_auth_config(),
+    allowed_origins=("https://workbench.example.com", "http://localhost:3000"),
+)
+```
+
+Entries must match the browser's serialized HTTP(S) origin exactly: scheme, host,
+and non-default port, with no trailing slash or path. Wildcards and opaque
+`Origin: null` are not supported; malformed or duplicate Origin headers are
+rejected. Configure origins before starting the server; middleware takes a
+validated snapshot at initialization. This policy does not enable CORS, relax
+transport-level host/origin checks, or replace authentication. Browser clients
+may also need appropriate CORS configuration at their HTTP hosting boundary.
+
+The allowlist does not override the additional no-op/open-mode Host,
+same-origin, Fetch Metadata, or JSON requirements described above. Even
+same-origin browser requests require an explicitly configured origin.
+Object transfer remains server-to-server only: requests with `Origin` or
+`Sec-Fetch-Site` are rejected even when the origin is configured.
+
+Object-transfer requests additionally require `Content-Type: application/json`
+(parameters such as `charset=utf-8` are accepted), alongside the required v2
+protocol headers. Missing, duplicate, or other media types on v2 requests return
+415 before the body is read or staged. The built-in senders already supply the
+required JSON type.
 
 ## Custom auth implementations
 

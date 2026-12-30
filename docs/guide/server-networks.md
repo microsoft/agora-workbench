@@ -326,6 +326,23 @@ returns `Unknown destination '<name>'`.
 
 ### Security and transport
 
+- Arbitrary-object transfers remain enabled with validating authentication and
+  matching session ownership. The receiving endpoint uses the same authentication
+  middleware as `/mcp`; a bearer string without token validation is not authentication.
+- Serialization can run object hooks in the sender, and deserialization can run
+  reconstruction callables in the receiver's kernel. Receipt is therefore a
+  **trusted-code execution capability**, not a data-only import governed by
+  `validate_code`. Neither ownership checks, file identity checks, nor validating
+  the generated loader constrain instructions inside a serialized object.
+  Do not receive objects from untrusted producers. Use portable data files and
+  non-executable formats instead, or external process isolation for hostile code.
+- No-op/open-auth receivers reject transfers by default, even on loopback or
+  with `AGORA_ALLOW_UNAUTHENTICATED_REMOTE=1`. For trusted single-user development
+  only, the operator can set
+  `ServerConfig.allow_unauthenticated_object_transfer=True`. Agents cannot enable
+  this through transfer metadata. No-op auth ignores token-supplied identity
+  claims, and all requests share the configured development identity; the
+  acknowledgement does not provide multi-user isolation.
 - Only operator-registered names are reachable (an allow-list — the agent cannot
   push to arbitrary hosts).
 - HTTPS is required for non-loopback hosts in general. **Registry peers are
