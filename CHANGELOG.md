@@ -31,6 +31,9 @@ changes that require action from existing users. Each entry there states who is 
 - Documentation deployment validates inputs before building and verifies
   versioned build and publication behavior
   ([#457](https://github.com/microsoft/agora-workbench/pull/457)).
+- Kernel execution avoids recording cell history across supported execution
+  modes while retaining in-session state and expression results
+  ([#453](https://github.com/microsoft/agora-workbench/pull/453)).
 - No-op authentication consistently uses the configured fixed development
   identity, with single-user semantics for local object transfers
   ([#449](https://github.com/microsoft/agora-workbench/pull/449)).

@@ -1413,7 +1413,11 @@ class SessionManager:
                 env["JUPYTER_CONFIG_DIR"] = str(ipc_dir / "jupyter")
 
             kernel_start_attempted = True
-            await kernel_manager.start_kernel(env=env, cwd=launch_working_dir)
+            await kernel_manager.start_kernel(
+                env=env,
+                cwd=launch_working_dir,
+                extra_arguments=["--HistoryManager.enabled=False"],
+            )
             kernel_client = kernel_manager.client()
             kernel_client.start_channels()
             await kernel_client.wait_for_ready()
@@ -2032,7 +2036,7 @@ class SessionManager:
         kernel_generation = self.get_kernel_generation(session_id)
         code = self._prepare_outputs_preamble(session_id) + code
         outputs_before = self._snapshot_outputs_dir(session_id)
-        msg_id = kc.execute(code)
+        msg_id = kc.execute(code, store_history=False)
 
         job_id = f"j_{uuid.uuid4().hex[:12]}"
         job = _BackgroundJob(
@@ -2076,8 +2080,8 @@ class SessionManager:
 
         Args:
             session_id: Session identifier.
-            code: Python code to execute.  This method applies the outputs and
-                token preambles internally (same as the foreground path), so
+            code: Python code to execute.  This method applies the outputs
+                preamble internally (same as the foreground path), so
                 callers should pass the raw user code — **not** pre-preambled.
             timeout: Total execution timeout in seconds.
             promotion_threshold_s: Seconds to wait before promoting.
@@ -2136,7 +2140,7 @@ class SessionManager:
             kernel_generation = self.get_kernel_generation(session_id)
             code = self._prepare_outputs_preamble(session_id) + code
             outputs_before = self._snapshot_outputs_dir(session_id)
-            msg_id = kc.execute(code)
+            msg_id = kc.execute(code, store_history=False)
 
             # --- Collect iopub messages for up to promotion_threshold_s ---
             stdout_parts: list[str] = []
@@ -2615,7 +2619,7 @@ class SessionManager:
         self, session_id: str, code: str, timeout: float, working_dir: Optional[str]
     ) -> Tuple[str, str, bool, list[dict], list[dict]]:
         """Execute after admitting a session resource lease."""
-        # Look up session to get current user credentials, ensuring session
+        # Look up session to get the user identity, ensuring session
         # access goes through the manager (cleanup, expiry check, touch).
         try:
             session = self.get_session(session_id)
@@ -2668,7 +2672,7 @@ class SessionManager:
         outputs_before = self._snapshot_outputs_dir(session_id)
 
         # Execute code
-        msg_id = kc.execute(code)
+        msg_id = kc.execute(code, store_history=False)
 
         stdout_parts = []
         stderr_parts = []
