@@ -16,7 +16,7 @@ import pytest
 
 from agora_workbench.data_lake import RESERVED_REVISIONS_PREFIX, ResourceOwnership
 from agora_workbench.data_lake.errors import InvalidRequestError
-from agora_workbench.data_lake.transfer import await_transfer
+from agora_workbench.data_lake.transfer import TransferOptions, await_transfer
 
 from ...data_access.artifact_resolvers import SearchIndexArtifactResolver
 from ...data_access.fetchers import AssetFetcher, BlobFetcher, LocalFileFetcher
@@ -1204,6 +1204,115 @@ class TestLocalAssetPolicy:
 
 class TestGetCachePath:
     """Test get_cache_path functionality."""
+
+    @pytest.mark.asyncio
+    async def test_cancelled_completion_hook_discards_unpublished_destination(self, tmp_path):
+        source = tmp_path / "source.bin"
+        source.write_bytes(b"payload")
+        committed = asyncio.Event()
+        release = asyncio.Event()
+
+        async def hook(diagnostic):
+            if diagnostic.state == "completed":
+                committed.set()
+                await release.wait()
+
+        manager = DataLakeDataManager(allowed_local_roots=[str(tmp_path)])
+        task = asyncio.create_task(
+            manager.get_cache_path(
+                f"<local>{source.as_uri()}</local>", transfer_options=TransferOptions(diagnostic_hook=hook)
+            )
+        )
+        try:
+            await asyncio.wait_for(committed.wait(), timeout=5)
+            destinations = list(manager._cache_dir.iterdir())
+            assert len(destinations) == 1
+            assert destinations[0].read_bytes() == b"payload"
+            assert manager._cache_index == {}
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+            assert not destinations[0].exists()
+            assert manager._local_cache_sources == {}
+        finally:
+            release.set()
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await manager.aclose()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stop_kind", ["failure", "cancel"])
+    @pytest.mark.parametrize("peer_state", ["in-flight", "published"])
+    async def test_post_commit_failure_preserves_other_downloads(self, tmp_path, stop_kind, peer_state):
+        source = tmp_path / "source.bin"
+        source.write_bytes(b"payload")
+        failed_committed = asyncio.Event()
+        pending_committed = asyncio.Event()
+        release_failed = asyncio.Event()
+        release_pending = asyncio.Event()
+        destinations = []
+        failure = RuntimeError("post-commit processing failed")
+
+        class PostCommitFetcher(LocalFileFetcher):
+            async def fetch_to_file_result(self, qualified_name, dest_path, *, options=None, context=None):
+                attempt = len(destinations)
+                destinations.append(dest_path)
+                result = await super().fetch_to_file_result(qualified_name, dest_path, options=options, context=context)
+                if attempt == 1:
+                    failed_committed.set()
+                    await release_failed.wait()
+                    raise failure
+                if attempt == 2:
+                    pending_committed.set()
+                    await release_pending.wait()
+                return result
+
+        fetcher = PostCommitFetcher(allowed_roots=[str(tmp_path)])
+        manager = DataLakeDataManager(
+            allowed_local_roots=[str(tmp_path)],
+            extra_fetchers=[fetcher],
+            artifact_resolver=_StubResolver({"kept": source.as_uri(), "shared": source.as_uri()}),
+        )
+        tasks = []
+        try:
+            kept = await manager.get_cache_path("<blob>kept</blob>")
+            failed = asyncio.create_task(manager.get_cache_path("<blob>shared</blob>"))
+            tasks.append(failed)
+            await asyncio.wait_for(failed_committed.wait(), timeout=5)
+            pending = asyncio.create_task(manager.get_cache_path("<blob>shared</blob>"))
+            tasks.append(pending)
+            await asyncio.wait_for(pending_committed.wait(), timeout=5)
+            assert len(set(destinations)) == 3
+            if peer_state == "published":
+                release_pending.set()
+                await asyncio.wait_for(pending, timeout=5)
+            if stop_kind == "failure":
+                release_failed.set()
+                with pytest.raises(RuntimeError) as error:
+                    await asyncio.wait_for(failed, timeout=5)
+                assert error.value is failure
+            else:
+                failed.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(failed, timeout=5)
+            assert not destinations[1].exists()
+            assert kept.read_bytes() == b"payload"
+            assert destinations[2].read_bytes() == b"payload"
+            assert pending.done() == (peer_state == "published")
+            release_pending.set()
+            completed = await asyncio.wait_for(pending, timeout=5)
+            assert await manager.get_cache_path("<blob>shared</blob>") == completed
+            assert await manager.get_cache_path("<blob>kept</blob>") == kept
+            assert set(manager._cache_dir.iterdir()) == {kept, completed}
+        finally:
+            release_failed.set()
+            release_pending.set()
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await manager.aclose()
 
     @pytest.mark.asyncio
     async def test_fetch_and_cache_blob(self):

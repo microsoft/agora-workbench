@@ -157,6 +157,9 @@ paths or reopen source directories after rename, symlink, or working-directory
 changes.
 Each fetch commits a distinct cache file so concurrent downloads cannot replace
 the bytes associated with an earlier source snapshot.
+Failed or cancelled fetches discard only their assigned unpublished destination,
+preserving other downloads and published cache files. Custom fetchers remain
+responsible for their own auxiliary files and background work.
 These checks do not reopen the source, so an authorized cached copy remains
 usable after its source is removed. Custom fetchers that do not use inherited
 local opens retain the manager's canonical pre-dispatch source snapshot and

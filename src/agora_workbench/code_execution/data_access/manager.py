@@ -581,14 +581,20 @@ class DataLakeDataManager:
                 fallback_source = LocalFileFetcher._snapshot_read_source(fallback_path)
 
             # Only a captured primary open supersedes the custom-I/O fallback.
-            with LocalFileFetcher._capture_read_provenance(resource_url) as read_capture:
-                bytes_written = await self._fetch_asset_to_file(
-                    resource_url,
-                    cache_path,
-                    context=context,
-                    transfer_options=transfer_options,
-                    trusted_catalog_reference=trusted_catalog_reference,
-                )
+            try:
+                with LocalFileFetcher._capture_read_provenance(resource_url) as read_capture:
+                    bytes_written = await self._fetch_asset_to_file(
+                        resource_url,
+                        cache_path,
+                        context=context,
+                        transfer_options=transfer_options,
+                        trusted_catalog_reference=trusted_catalog_reference,
+                    )
+            except BaseException:
+                # This attempt owns only its unique, not-yet-published destination.
+                with suppress(OSError):
+                    cache_path.unlink(missing_ok=True)
+                raise
             local_sources = read_capture.sources
             if not read_capture.primary_opened and fallback_source is not None:
                 local_sources.add(fallback_source)
