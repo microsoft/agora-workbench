@@ -661,6 +661,8 @@ class DataLakeDataManager:
         return provenance.copy() if provenance is not None else _LocalReadProvenance()
 
     def _discard_local_provenance(self, path: Path) -> None:
+        if path not in self._local_cache_sources:
+            return
         if path not in self._cache_index.values():
             provenance = self._local_cache_sources.pop(path, None)
             if provenance is not None:

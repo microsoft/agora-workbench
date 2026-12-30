@@ -208,6 +208,80 @@ class TestDataLakeDataManagerInit:
 
 class TestLocalAssetPolicy:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("end_first", ["invalidate", "aclose"])
+    async def test_shared_directory_pins_bound_multifile_fd_growth(self, tmp_path, directory_handles, end_first):
+        origin = tmp_path / "origin"
+        directories = [origin / "left", origin / "right"]
+        for directory in directories:
+            directory.mkdir(parents=True)
+        watched = {path: directory_handles(path) for path in (*directories, origin, *origin.parents)}
+        managers = [DataLakeDataManager(allowed_local_roots=[str(tmp_path)]) for _ in range(2)]
+        initial = {path: len(handles) for path, handles in watched.items()}
+        sources = []
+        replacement_owner = None
+        try:
+            for index, manager in enumerate(managers):
+                for number in range(12):
+                    source = directories[number % 2] / f"{index}-{number}.bin"
+                    source.write_bytes(b"original")
+                    sources.append(source)
+                    cached = await manager.get_cache_path(f"<local>{source.as_uri()}</local>")
+                    assert cached.read_bytes() == b"original"
+                    assert all(len(handles) <= initial[path] + 1 for path, handles in watched.items())
+            if end_first == "invalidate":
+                managers[0].invalidate_cache_entries()
+            else:
+                await managers[0].aclose()
+            assert all(len(watched[path]) == 1 for path in (*directories, origin))
+
+            moved = tmp_path / "moved"
+            origin.rename(moved)
+            relocated = moved / sources[-1].relative_to(origin)
+            await managers[1].get_cache_path(f"<local>{relocated.as_uri()}</local>")
+            assert all(len(watched[path]) == 1 for path in (*directories, origin))
+            for source in sources:
+                (moved / source.relative_to(origin)).unlink()
+            for directory in directories:
+                (moved / directory.name).rmdir()
+            moved.rmdir()
+            reference = f"<local>{sources[-1].as_uri()}</local>"
+            assert (await managers[1].get_cache_path(reference)).read_bytes() == b"original"
+            origin.mkdir()
+            replacement_owner = LocalFileFetcher(allowed_roots=[str(origin)])
+            with replacement_owner._read_policy(allow_reserved=False), pytest.raises(PermissionError, match="root"):
+                await managers[1].get_cache_path(reference)
+            managers[1].invalidate_cache_entries()
+            assert all(not watched[path] for path in (*directories, origin))
+        finally:
+            if replacement_owner is not None:
+                await replacement_owner.close()
+            for manager in managers:
+                await manager.aclose()
+        assert all(not handles for handles in watched.values())
+
+    @pytest.mark.asyncio
+    async def test_concurrent_directory_snapshots_share_and_release_pins(self, tmp_path, directory_handles):
+        directory = tmp_path / "origin"
+        directory.mkdir()
+        handles = directory_handles(directory)
+        snapshots = []
+        try:
+            results = await asyncio.gather(
+                *(asyncio.to_thread(LocalFileFetcher._snapshot_read_source, directory / f"{i}.bin") for i in range(8)),
+                return_exceptions=True,
+            )
+            snapshots = [result for result in results if not isinstance(result, BaseException)]
+            assert len(snapshots) == 8
+            assert len(handles) == 1
+            await asyncio.gather(*(asyncio.to_thread(snapshot.handles.release) for snapshot in snapshots[:-1]))
+            snapshots[-1].handles.require_retained()
+            assert len(handles) == 1
+        finally:
+            for snapshot in snapshots:
+                snapshot.handles.release()
+        assert not handles
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("end", ["invalidate", "cleanup", "aclose"])
     async def test_cached_directory_handles_pin_deleted_origins(self, tmp_path, directory_handles, end):
         directory = tmp_path / "origin"
@@ -272,16 +346,17 @@ class TestLocalAssetPolicy:
         tasks = [asyncio.create_task(manager.get_cache_path(reference)) for _ in range(2)]
         try:
             await asyncio.wait_for(asyncio.gather(*(event.wait() for event in ready)), 5)
-            # Each unfinished fetch still owns its fallback and actual-open snapshots.
-            assert len(handles) == 4
+            assert len(handles) == 1
             publish[0].set()
             first = await asyncio.wait_for(tasks[0], 5)
-            assert len(handles) == 3
+            assert len(handles) == 1
             publish[1].set()
             second = await asyncio.wait_for(tasks[1], 5)
             assert first != second
             assert first.read_bytes() == second.read_bytes() == b"original"
             assert len(handles) == 1
+            manager.invalidate_cache_entries()
+            assert not handles
         finally:
             for event in publish:
                 event.set()
@@ -357,7 +432,7 @@ class TestLocalAssetPolicy:
             reference = f"<local>{source.as_uri()}</local>"
             cached = await manager.get_cache_path(reference)
             await manager.get_cache_path("<blob>catalog-v1:item</blob>")
-            assert len(handles) == 2
+            assert len(handles) == 1
             manager.invalidate_cache_entries(artifact_id_prefix="catalog-v1:")
             assert len(handles) == 1
             source.unlink()
@@ -368,10 +443,14 @@ class TestLocalAssetPolicy:
         finally:
             await manager.aclose()
 
-    def test_partial_directory_snapshot_failure_releases_handles(self, tmp_path, directory_handles, monkeypatch):
+    @pytest.mark.parametrize("already_pinned", [False, True])
+    def test_partial_directory_snapshot_failure_releases_handles(
+        self, tmp_path, directory_handles, monkeypatch, already_pinned
+    ):
         directory = tmp_path / "origin"
         directory.mkdir()
         handles = directory_handles(directory)
+        retained = LocalFileFetcher._snapshot_read_source(directory / "retained.bin") if already_pinned else None
         original_open = os.open
 
         def fail_ancestor(path, *args, **kwargs):
@@ -380,8 +459,13 @@ class TestLocalAssetPolicy:
             return original_open(path, *args, **kwargs)
 
         monkeypatch.setattr(os, "open", fail_ancestor)
-        with pytest.raises(OSError, match="ancestor unavailable"):
-            LocalFileFetcher._snapshot_read_source(directory / "source.bin")
+        try:
+            with pytest.raises(OSError, match="ancestor unavailable"):
+                LocalFileFetcher._snapshot_read_source(directory / "source.bin")
+            assert len(handles) == int(already_pinned)
+        finally:
+            if retained is not None:
+                retained.handles.release()
         assert not handles
 
     @pytest.mark.asyncio
@@ -1652,7 +1736,7 @@ class TestGetCachePath:
             assert await manager.get_cache_path("<blob>shared</blob>") == completed
             assert await manager.get_cache_path("<blob>kept</blob>") == kept
             assert set(manager._cache_dir.iterdir()) == {kept, completed}
-            assert len(handles) == 2
+            assert len(handles) == 1
         finally:
             release_failed.set()
             release_pending.set()
@@ -1920,6 +2004,30 @@ class TestFileExtensionPreservation:
 
 class TestUtilityMethods:
     """Test utility methods."""
+
+    @pytest.mark.parametrize("prefix", [None, "catalog-v1:"])
+    def test_remote_only_invalidation_does_not_scan_cache_paths(self, prefix):
+        class CountingCacheIndex(dict):
+            value_scans = 0
+            path_comparisons = 0
+
+            def values(self):
+                self.value_scans += 1
+                for value in super().values():
+                    self.path_comparisons += 1
+                    yield value
+
+        manager = DataLakeDataManager(allowed_local_roots=[])
+        manager._cache_index = CountingCacheIndex(
+            {("blob", f"catalog-v1:{i}"): manager._cache_dir / f"remote-{i}.bin" for i in range(1000)}
+        )
+        try:
+            manager.invalidate_cache_entries(artifact_id_prefix=prefix)
+            assert not manager._cache_index
+            assert manager._cache_index.value_scans == 0
+            assert manager._cache_index.path_comparisons == 0
+        finally:
+            manager.cleanup()
 
     @pytest.mark.asyncio
     async def test_get_asset_info(self):

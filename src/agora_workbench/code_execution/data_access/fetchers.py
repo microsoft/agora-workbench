@@ -66,10 +66,43 @@ _LOCAL_READ_POLICIES: ContextVar[tuple[tuple["LocalFileFetcher", bool], ...]] = 
 class _RetainedDirectoryHandles:
     """Shared inode pins, initially owned by the snapshot's caller."""
 
-    def __init__(self, descriptors: list[int]):
-        self._descriptors = descriptors
+    _directory_pins: dict[tuple[int, int], tuple[int, int]] = {}
+    _pins_lock = Lock()
+
+    def __init__(self):
+        self._identities: list[tuple[int, int]] = []
         self._owners = 1
         self._lock = Lock()
+
+    def _retain_directory(self, descriptor: int, identity: tuple[int, int]) -> None:
+        with self._pins_lock:
+            pin = self._directory_pins.get(identity)
+            if pin is None:
+                retained = os.dup(descriptor)
+                try:
+                    self._directory_pins[identity] = (retained, 1)
+                except BaseException:
+                    os.close(retained)
+                    raise
+            else:
+                retained, owners = pin
+                self._directory_pins[identity] = (retained, owners + 1)
+        try:
+            self._identities.append(identity)
+        except BaseException:
+            self._release_directory(identity)
+            raise
+
+    @classmethod
+    def _release_directory(cls, identity: tuple[int, int]) -> None:
+        with cls._pins_lock:
+            descriptor, owners = cls._directory_pins[identity]
+            if owners > 1:
+                cls._directory_pins[identity] = (descriptor, owners - 1)
+                return
+            del cls._directory_pins[identity]
+        with suppress(OSError):
+            os.close(descriptor)
 
     def acquire(self) -> None:
         with self._lock:
@@ -89,15 +122,14 @@ class _RetainedDirectoryHandles:
             self._owners -= 1
             if self._owners:
                 return
-            descriptors, self._descriptors = self._descriptors, []
-        for descriptor in descriptors:
-            with suppress(OSError):
-                os.close(descriptor)
+            identities, self._identities = self._identities, []
+        for identity in identities:
+            self._release_directory(identity)
 
     def __del__(self) -> None:
-        for descriptor in getattr(self, "_descriptors", ()):
-            with suppress(OSError):
-                os.close(descriptor)
+        for identity in getattr(self, "_identities", ()):
+            with suppress(Exception):
+                self._release_directory(identity)
 
 
 @dataclass(frozen=True)
@@ -753,8 +785,9 @@ class LocalFileFetcher(AssetFetcher):
     @staticmethod
     def _snapshot_read_source(path: Path, *, parent_fd: int | None = None) -> _LocalReadSource:
         """Retain directory ancestry; the caller must release the initial handle ownership."""
+        handles = _RetainedDirectoryHandles()
         if os.name != "posix":
-            return _LocalReadSource(path, frozenset(), _RetainedDirectoryHandles([]))
+            return _LocalReadSource(path, frozenset(), handles)
         flags = (
             getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY))
             | getattr(os, "O_DIRECTORY", 0)
@@ -769,27 +802,28 @@ class LocalFileFetcher(AssetFetcher):
                     continue
                 break
             else:
-                return _LocalReadSource(path, frozenset(), _RetainedDirectoryHandles([]))
+                return _LocalReadSource(path, frozenset(), handles)
         else:
             current = os.dup(parent_fd)
         identities = set()
-        descriptors = []
         try:
             while True:
-                descriptors.append(current)
                 directory_stat = os.fstat(current)
                 identities.add((directory, directory_stat.st_dev, directory_stat.st_ino))
+                handles._retain_directory(current, (directory_stat.st_dev, directory_stat.st_ino))
                 if directory == directory.parent:
                     break
+                # Preserve this open's ancestry, not a pooled pin's mount-specific context.
                 next_fd = os.open("..", flags, dir_fd=current)
+                os.close(current)
                 current = next_fd
                 directory = directory.parent
+            return _LocalReadSource(path, frozenset(identities), handles)
         except BaseException:
-            for descriptor in descriptors:
-                with suppress(OSError):
-                    os.close(descriptor)
+            handles.release()
             raise
-        return _LocalReadSource(path, frozenset(identities), _RetainedDirectoryHandles(descriptors))
+        finally:
+            os.close(current)
 
     async def fetch(self, qualified_name: str) -> bytes:
         """
