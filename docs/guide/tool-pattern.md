@@ -142,6 +142,9 @@ def parse_molecule(smiles: str) -> dict:
     code, and do not carry over to another session or a restarted kernel. Only
     target-supported future flags are forwarded to the bounded parser, not
     unrelated IPython compiler options.
+    Compiler-state reads tolerate shadowed user names such as `__import__`,
+    using a transient import binding without replacing user variables or
+    recording the probe in cell history.
     Async execution runs validation in a worker thread so interpreter checks do
     not block the server's event loop. This is static policy screening, not an
     operating-system sandbox.

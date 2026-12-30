@@ -2529,12 +2529,15 @@ class SessionManager:
                 if kernel is None or not await self._kernel_process_is_alive(kernel[0]):
                     return 0
                 _, kc = kernel
+                # Import statements ignore user-global __import__; discard the temporary alias during evaluation.
+                probe_name = f"__agora_compiler_flags_{uuid.uuid4().hex}"
+                expression = f"{probe_name}.get_ipython().user_ns.pop({probe_name!r}).get_ipython().compile.flags"
                 msg_id = kc.execute(
-                    "",
+                    f"import IPython as {probe_name}",
                     silent=True,
                     store_history=False,
                     allow_stdin=False,
-                    user_expressions={"compiler_flags": "__import__('IPython').get_ipython().compile.flags"},
+                    user_expressions={"compiler_flags": expression},
                 )
                 try:
                     async with asyncio.timeout(_EXECUTE_REPLY_TIMEOUT_S):

@@ -220,6 +220,74 @@ async def test_public_execution_preserves_session_future_grammar(test_server, mo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("execution_mode", ["sync", "async_only", "adaptive"])
+@pytest.mark.parametrize(
+    "shadow",
+    [
+        "__import__ = None",
+        "def __import__(*args, **kwargs):\n    global calls\n    calls += 1\n    raise RuntimeError('shadow called')",
+    ],
+    ids=["noncallable", "callable"],
+)
+async def test_public_execution_recovers_shadowed_import(test_server, monkeypatch, execution_mode, shadow):
+    monkeypatch.setattr(test_server.server_config, "execution_mode", execution_mode)
+    monkeypatch.setattr(test_server.server_config, "promotion_threshold_s", 0.01)
+    session_id = test_server.session_manager.create_session(
+        data={},
+        user_identity="test-user-oid@test-tenant-id",
+        user_token="fresh-token",
+        token_claims={"oid": "test-user-oid", "tid": "test-tenant-id"},
+    )
+    execute = execution_defaults.build_tool(test_server)
+
+    async def submit(code):
+        set_current_user_identity("test-user-oid@test-tenant-id")
+        set_current_request_token("fresh-token")
+        set_current_token_claims({"oid": "test-user-oid", "tid": "test-tenant-id"})
+        payload = json.loads(
+            await execute(ctx=SimpleNamespace(session_id=None), execution_session_id=session_id, code=code, timeout=10)
+        )
+        if "job_id" in payload:
+            payload = await test_server.session_manager.await_background_job(payload["job_id"])
+        return payload
+
+    try:
+        initial = await submit(
+            "from __future__ import barry_as_FLUFL\ncalls = 0\nget_ipython = None\nIPython = 'sentinel'\n" + shadow
+        )
+        assert initial["success"] is True, initial.get("error")
+        normal = await submit("print(1 <> 2, calls, get_ipython is None, IPython == 'sentinel')")
+        assert normal["success"] is True, normal.get("error")
+        assert normal["stdout"].strip() == "True 0 True True"
+        hygiene = await submit(
+            "probe_prefix = '__agora_' + 'compiler_flags_'\n"
+            "assert not any(name.startswith(probe_prefix) for name in globals())\n"
+            "assert not any(probe_prefix in line for line in In)\n"
+            "print(calls)"
+        )
+        assert hygiene["success"] is True, hygiene.get("error")
+        assert hygiene["stdout"].strip() == "0"
+        blocked = await submit("assert 1 <> 2\nimport os\nos.listdir('.')")
+        assert blocked["success"] is False
+        assert "not allowed" in blocked["error"]
+        blocked_path = await submit("assert 1 <> 2\npath = '/outside-policy.txt'")
+        assert blocked_path["success"] is False
+        assert "outside the allowed directories" in blocked_path["error"]
+        repair = await submit("del __import__, get_ipython, IPython\nprint(1 <> 2)")
+        assert repair["success"] is True, repair.get("error")
+        assert repair["stdout"].strip() == "True"
+        final = await submit("print(calls, 1 <> 2)")
+        assert final["success"] is True, final.get("error")
+        assert final["stdout"].strip() == "0 True"
+    finally:
+        set_current_session(None)
+        set_current_user_identity(None)
+        set_current_request_token(None)
+        set_current_token_claims(None)
+        await test_server.session_manager.aclose_session(session_id)
+
+
+@pytest.mark.asyncio
 async def test_execute_code_holds_session_resources_through_asset_resolution(test_server, tmp_path):
     session_id = test_server.session_manager.create_session(
         data={},
