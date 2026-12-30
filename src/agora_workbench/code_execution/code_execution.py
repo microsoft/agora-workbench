@@ -354,7 +354,11 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
                 local_name = alias.asname or alias.name.split(".")[0]
                 canonical = alias.name if alias.asname else local_name
                 module_aliases.setdefault(local_name, set()).add(_canonical_fs_source(canonical))
-        elif isinstance(node, ast.ImportFrom) and node.module and node.module.split(".")[0] in _FS_MODULE_FAMILIES:
+        elif (
+            isinstance(node, ast.ImportFrom)
+            and node.module
+            and node.module.split(".")[0] in {*_FS_MODULE_FAMILIES, "re"}
+        ):
             for alias in node.names:
                 if alias.name == "*":
                     for name in _FS_WILDCARD_BINDINGS.get(node.module, set()):
@@ -366,13 +370,15 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
     # Lightweight taint pass: trace variables back to dangerous sources
     tainted_vars = _build_taint_set(tree, module_aliases)
     call_targets = {node: _call_target_leaves(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
+    regex_helper_targets = {
+        id(target)
+        for targets in call_targets.values()
+        for target in targets
+        if isinstance(target, ast.Name) and target.id == "agora_regex_compile"
+    }
     local_helper_targets = _local_helper_target_ids(tree, call_targets)
     receiver_source_cache: dict[ast.AST, set[str]] = {}
-    regex_compile_targets = (
-        _stdlib_regex_compile_target_ids(tree, module_aliases)
-        if blocked_dangerous_calls is _BLOCKED_DANGEROUS_CALLS and "compile" not in blocked_calls
-        else set()
-    )
+    safe_receiver_types = _safe_receiver_types(tree)
 
     # Pre-collect "/" constant node IDs that are safely used as string-method
     # separators (e.g. s.split("/", 1) or "/".join(parts)).  These are not
@@ -412,6 +418,28 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
                     safe_slash_ids.add(id(n.func.value))
 
     for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Name)
+            and node.id == "agora_regex_compile"
+            and isinstance(node.ctx, ast.Load)
+            and id(node) not in regex_helper_targets
+        ):
+            return False, "Call agora_regex_compile directly; it is a reserved intrinsic, not a first-class callable."
+        if isinstance(node, ast.Name) and node.id == "agora_regex_compile" and not isinstance(node.ctx, ast.Load):
+            return False, "agora_regex_compile is a reserved kernel helper and cannot be rebound."
+        if (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.arg))
+            and (node.arg if isinstance(node, ast.arg) else node.name) == "agora_regex_compile"
+            or isinstance(node, ast.alias)
+            and (node.asname or node.name.split(".")[0]) == "agora_regex_compile"
+        ):
+            return False, "agora_regex_compile is a reserved kernel helper and cannot be rebound."
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "agora_regex_compile"
+        ):
+            return False, "agora_regex_compile is a callable-only reserved helper."
         # --- 1. Blocked imports ---
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -453,7 +481,7 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
                 func_names = (
                     {target.id}
                     if local_helper and isinstance(target, ast.Name)
-                    else _resolve_call_names(target, tainted_vars, blocked_dangerous_calls, receiver_source_cache)
+                    else _resolve_call_names(target, tainted_vars, receiver_source_cache)
                 )
                 if isinstance(target, ast.Name):
                     bare_name = target.id
@@ -463,19 +491,23 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
                     if local_helper:
                         func_names -= _BLOCKED_FS_CALLS - blocked_dangerous_calls
                 for func_name in sorted(func_names & screened_calls):
-                    if func_name == "compile" and id(target) in regex_compile_targets:
-                        continue
                     # Receiver exemptions never override custom or explicitly dangerous rules.
                     if (
                         func_name in _BLOCKED_FS_CALLS
                         and func_name not in blocked_dangerous_calls
                         and _is_safe_imported_module_call(
-                            target, func_name, module_aliases, tainted_vars, receiver_source_cache
+                            target, func_name, tainted_vars, receiver_source_cache, safe_receiver_types
                         )
                     ):
                         continue
                     return False, agent_guidance.redirect(
-                        f"Call to '{func_name}' is not allowed — filesystem exploration/manipulation, "
+                        f"Call to '{func_name}' is not allowed. "
+                        + (
+                            "Use agora_regex_compile(pattern, flags=0) for regex compilation. "
+                            if func_name == "compile"
+                            else ""
+                        )
+                        + "Filesystem exploration/manipulation, "
                         "process creation/execution, and dangerous metaprogramming functions are blocked "
                         "in the code execution environment.",
                         intents=[
@@ -533,10 +565,9 @@ def validate_code(server: "CodeExecutionServer", code: str) -> tuple[bool, Optio
 def _resolve_call_names(
     func: ast.expr,
     tainted_vars: dict[str, set[str]],
-    blocked_dangerous_calls: set[str],
     receiver_source_cache: dict[ast.AST, set[str]],
 ) -> set[str]:
-    """Resolve callable names without applying another family's filesystem blocks."""
+    """Collect callable names; apply exemptions separately for each target."""
     if isinstance(func, ast.Attribute):
         return {func.attr}
     sources = (
@@ -545,17 +576,7 @@ def _resolve_call_names(
         else _resolve_receiver_sources(func, tainted_vars, receiver_source_cache)
     )
     if sources:
-        names = set()
-        for source in sources:
-            family = source.split(".")[0]
-            name = source.rsplit(".", 1)[-1]
-            if (
-                name not in _BLOCKED_FS_CALLS
-                or name in blocked_dangerous_calls
-                or name in _BLOCKED_FS_CALLS_BY_FAMILY.get(family, set())
-            ):
-                names.add(name)
-        return names
+        return {source.rsplit(".", 1)[-1] for source in sources}
     return {func.id} if isinstance(func, ast.Name) else set()
 
 
@@ -576,56 +597,186 @@ def _call_target_leaves(func: ast.expr) -> list[ast.expr]:
     return targets
 
 
-def _stdlib_regex_compile_target_ids(tree: ast.Module, module_aliases: dict[str, set[str]]) -> set[int]:
-    """Recognize regex compile targets after a same-cell, module-body import.
-
-    Persistent bindings cannot establish provenance for this exception.
-    Only the unchanged default metaprogramming policy uses this narrow exception.
-    """
-    regex_imports: dict[str, tuple[int, int]] = {}
+def _safe_receiver_types(tree: ast.Module) -> dict[ast.AST, str]:
+    """Prove explicit builtin/data results; absent provenance is never a proof."""
+    imports: dict[str, tuple[int, int]] = {}
+    import_sources: dict[str, str] = {}
+    assignments: dict[str, tuple[ast.Name, ast.expr, ast.stmt]] = {}
     for statement in tree.body:
         if isinstance(statement, ast.Import):
             for alias in statement.names:
+                name = alias.asname or alias.name.split(".")[0]
+                imports.setdefault(name, (statement.lineno, statement.col_offset))
+                import_sources[name] = _canonical_fs_source(alias.name if alias.asname else name)
+        elif isinstance(statement, ast.ImportFrom) and statement.module in _FS_MODULE_FAMILIES:
+            for alias in statement.names:
                 name = alias.asname or alias.name
-                if alias.name == "re" and module_aliases.get(name) == {"re"}:
-                    regex_imports.setdefault(name, (statement.lineno, statement.col_offset))
-    if not regex_imports:
-        return set()
+                imports.setdefault(name, (statement.lineno, statement.col_offset))
+                import_sources[name] = _canonical_fs_source(f"{statement.module}.{alias.name}")
+        elif isinstance(statement, (ast.Assign, ast.AnnAssign)) and statement.value is not None:
+            targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    assignments[target.id] = (target, statement.value, statement)
     nodes = list(ast.walk(tree))
-    regex_names = set(regex_imports)
+    safe_names = set(imports) | set(assignments)
     for node in nodes:
         if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            regex_names.discard(node.id)
+            if node.id not in assignments or node is not assignments[node.id][0]:
+                safe_names.discard(node.id)
         elif isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
             if isinstance(node.value, ast.Name):
-                regex_names.discard(node.value.id)
+                safe_names.discard(node.value.id)
         elif isinstance(node, ast.arg):
-            regex_names.discard(node.arg)
+            safe_names.discard(node.arg)
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            regex_names.discard(node.name)
+            safe_names.discard(node.name)
         elif isinstance(node, ast.Import):
-            regex_names.difference_update(
-                alias.asname or alias.name.split(".")[0] for alias in node.names if alias.name != "re"
-            )
+            for alias in node.names:
+                name = alias.asname or alias.name.split(".")[0]
+                if name in assignments or import_sources.get(name) != _canonical_fs_source(
+                    alias.name if alias.asname else name
+                ):
+                    safe_names.discard(name)
         elif isinstance(node, ast.ImportFrom):
             if any(alias.name == "*" for alias in node.names):
-                return set()
-            regex_names.difference_update(alias.asname or alias.name for alias in node.names)
+                safe_names.clear()
+            for alias in node.names:
+                name = alias.asname or alias.name
+                if name in assignments or import_sources.get(name) != _canonical_fs_source(
+                    f"{node.module}.{alias.name}"
+                ):
+                    safe_names.discard(name)
         elif isinstance(node, (ast.Global, ast.Nonlocal)):
-            regex_names.difference_update(node.names)
+            safe_names.difference_update(node.names)
         elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
-            regex_names.discard(node.name)
+            safe_names.discard(node.name)
         elif isinstance(node, ast.MatchMapping) and node.rest:
-            regex_names.discard(node.rest)
-    return {
-        id(node)
-        for node in nodes
-        if isinstance(node, ast.Attribute)
-        and node.attr == "compile"
-        and isinstance(node.value, ast.Name)
-        and node.value.id in regex_names
-        and regex_imports[node.value.id] < (node.lineno, node.col_offset)
+            safe_names.discard(node.rest)
+    name_values: dict[ast.Name, ast.expr] = {}
+    for node in nodes:
+        if (
+            isinstance(node, ast.Name)
+            and isinstance(node.ctx, ast.Load)
+            and node.id in safe_names
+            and node.id in assignments
+        ):
+            _, value, statement = assignments[node.id]
+            if (statement.end_lineno or statement.lineno, statement.end_col_offset or 0) < (
+                node.lineno,
+                node.col_offset,
+            ):
+                name_values[node] = value
+    # Include stable earlier bindings in the dependency DAG, resolving every
+    # expression once rather than repeatedly rescanning alias chains.
+    pending: list[tuple[ast.AST, bool]] = [(tree, False)]
+    visited: set[ast.AST] = set()
+    ordered: list[ast.AST] = []
+    while pending:
+        node, ready = pending.pop()
+        if node in visited:
+            continue
+        if ready:
+            visited.add(node)
+            ordered.append(node)
+        else:
+            pending.append((node, True))
+            pending.extend((child, False) for child in ast.iter_child_nodes(node))
+            if isinstance(node, ast.Name) and node in name_values:
+                pending.append((name_values[node], False))
+    safe: dict[ast.AST, str] = {}
+    string_results = {
+        "replace",
+        "strip",
+        "lstrip",
+        "rstrip",
+        "lower",
+        "upper",
+        "casefold",
+        "capitalize",
+        "title",
+        "swapcase",
+        "join",
+        "format",
+        "format_map",
+        "removeprefix",
+        "removesuffix",
+        "center",
+        "ljust",
+        "rjust",
+        "zfill",
     }
+    for node in ordered:
+        if isinstance(node, ast.Constant):
+            safe[node] = type(node.value).__name__
+        elif isinstance(node, (ast.List, ast.ListComp)):
+            safe[node] = "list"
+        elif isinstance(node, ast.Tuple):
+            safe[node] = "tuple"
+        elif isinstance(node, (ast.Set, ast.SetComp)):
+            safe[node] = "set"
+        elif isinstance(node, (ast.Dict, ast.DictComp)):
+            safe[node] = "dict"
+        elif isinstance(node, ast.JoinedStr):
+            safe[node] = "str"
+        elif isinstance(node, ast.Name) and node.id in safe_names:
+            if node in name_values and name_values[node] in safe:
+                safe[node] = safe[name_values[node]]
+            elif node.id in imports and imports[node.id] < (node.lineno, node.col_offset):
+                source = import_sources[node.id]
+                if source in _FS_DATA_SOURCES:
+                    safe[node] = "str"
+                elif source.startswith("pathlib.") and source.rsplit(".", 1)[-1] in _DANGEROUS_CONSTRUCTORS:
+                    safe[node] = "constructor:pathlib"
+                elif source in _FS_MODULE_FAMILIES:
+                    safe[node] = "module:" + source
+                elif source.split(".")[0] not in _FS_MODULE_FAMILIES:
+                    safe[node] = "module"
+        elif isinstance(node, ast.NamedExpr) and node.value in safe:
+            safe[node] = safe[node.value]
+        elif isinstance(node, (ast.IfExp, ast.BoolOp)):
+            values = [node.body, node.orelse] if isinstance(node, ast.IfExp) else node.values
+            kinds = {safe.get(value) for value in values}
+            if None not in kinds and (
+                len(kinds) == 1
+                or not any(kind.startswith(("method:", "factory:")) for kind in kinds if kind is not None)
+            ):
+                safe[node] = safe[values[0]] if len(kinds) == 1 else "known"
+        elif isinstance(node, ast.Attribute):
+            kind = safe.get(node.value)
+            if kind == "module:os" and f"os.{node.attr}" in _FS_DATA_SOURCES:
+                safe[node] = "str"
+            elif kind == "module:pathlib" and node.attr in _DANGEROUS_CONSTRUCTORS:
+                safe[node] = "constructor:pathlib"
+            elif kind == "pathlib" and node.attr in {"parent", "parents"}:
+                safe[node] = "pathlib" if node.attr == "parent" else "pathlib_parents"
+            elif kind in {"pathlib", "constructor:pathlib"} and node.attr in _PATHLIB_PATH_RETURNING_CALLS:
+                safe[node] = "factory:pathlib"
+            elif kind is not None and node.attr in _BLOCKED_FS_CALLS and not kind.startswith("method:"):
+                safe[node] = "method:" + kind
+        elif isinstance(node, ast.Subscript) and safe.get(node.value) == "pathlib_parents":
+            safe[node] = "pathlib"
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            kinds = {safe.get(node.left), safe.get(node.right)}
+            if "pathlib" in kinds and kinds <= {"pathlib", "str"}:
+                safe[node] = "pathlib"
+        elif isinstance(node, ast.Call) and safe.get(node.func) in {"constructor:pathlib", "factory:pathlib"}:
+            safe[node] = "pathlib"
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            receiver = node.func.value
+            kind = safe.get(receiver)
+            if kind in {"str", "bytes"} and node.func.attr in string_results:
+                safe[node] = kind
+            elif kind in {"str", "bytes"} and node.func.attr in {"split", "rsplit", "splitlines"}:
+                safe[node] = "list"
+            elif kind in {"list", "dict", "set"} and node.func.attr == "copy":
+                safe[node] = kind
+            elif node.func.attr in {"read_text", "read_bytes"}:
+                if kind == "pathlib":
+                    safe[node] = "str" if node.func.attr == "read_text" else "bytes"
+            elif kind in {"pathlib", "constructor:pathlib"} and node.func.attr in _PATHLIB_PATH_RETURNING_CALLS:
+                safe[node] = "pathlib"
+    return safe
 
 
 def _local_helper_target_ids(tree: ast.Module, call_targets: dict[ast.Call, list[ast.expr]] | None = None) -> set[int]:
@@ -825,29 +976,26 @@ def _contains_parent_traversal(path_literal: str) -> bool:
 def _is_safe_imported_module_call(
     target: ast.expr,
     func_name: Optional[str],
-    module_aliases: dict[str, set[str]],
     tainted_vars: dict[str, set[str]],
     receiver_source_cache: dict[ast.AST, set[str]],
+    safe_receiver_types: dict[ast.AST, str],
 ) -> bool:
-    """Return True when an attribute call is safe (receiver does not trace back to a dangerous module).
-
-    Only returns False when the receiver can be traced back to os, glob, or
-    pathlib — via import aliases, variable assignments, or receiver expressions
-    (e.g. ``Path(...).iterdir()``).  Calls on unknown variables (e.g.
-    ``df.rename()``, ``network.remove()``) are assumed safe.
-    """
-    if not func_name or not isinstance(target, ast.Attribute):
+    """Exempt only known unrelated families or explicitly proven safe results."""
+    if not func_name:
+        return False
+    if isinstance(target, ast.Name):
+        kind = safe_receiver_types.get(target, "")
+        if target.id == func_name or not kind.startswith(("method:", "factory:")):
+            return False
+        family = kind.rsplit(":", 1)[-1]
+        return func_name not in _BLOCKED_FS_CALLS_BY_FAMILY.get(family, set())
+    if not isinstance(target, ast.Attribute):
         return False
     # Check taint: does this receiver trace back to a dangerous library?
     receiver = target.value
-    taint_sources = _resolve_receiver_sources(receiver, tainted_vars, receiver_source_cache)
-    if (
-        isinstance(receiver, ast.Attribute)
-        and isinstance(receiver.value, ast.Name)
-        and f"os.{receiver.attr}" in _FS_DATA_SOURCES
-        and receiver_source_cache[receiver.value] == {"os"}
-    ):
+    if safe_receiver_types.get(receiver) in {"str", "bytes", "list", "tuple", "dict", "set"}:
         return True
+    taint_sources = _resolve_receiver_sources(receiver, tainted_vars, receiver_source_cache)
     if taint_sources:
         taint_families = {source.split(".")[0] for source in taint_sources}
         if "os" in taint_families and func_name in _OS_BLOCKED_FS_CALLS:
@@ -856,36 +1004,13 @@ def _is_safe_imported_module_call(
             return False
         if "pathlib" in taint_families and func_name in _PATHLIB_BLOCKED_FS_CALLS:
             return False
-        return True
-
-    if not isinstance(receiver, ast.Name):
-        return True
-    base_name = receiver.id
-
-    # Check import aliases
-    canonical_modules = module_aliases.get(base_name)
-    if not canonical_modules:
-        # Even without an explicit import, recognise well-known dangerous
-        # module names (the import may have happened in a previous cell).
-        if base_name in _FS_MODULE_FAMILIES:
-            canonical_modules = {_FS_MODULE_FAMILIES[base_name]}
-        else:
-            return True
-
-    # Only block if the import traces to a dangerous stdlib family.
-    module_families = {canonical.split(".")[0] for canonical in canonical_modules}
-    if func_name in _OS_BLOCKED_FS_CALLS:
-        return "os" not in module_families
-    if func_name in _GLOB_BLOCKED_FS_CALLS:
-        return "glob" not in module_families
-    if func_name in _PATHLIB_BLOCKED_FS_CALLS:
-        return "pathlib" not in module_families
-    return False
+    kind = safe_receiver_types.get(receiver)
+    return kind is not None and not kind.startswith(("method:", "factory:"))
 
 
 def _build_taint_set(tree: ast.AST, module_aliases: dict[str, set[str]]) -> dict[str, set[str]]:
     """Retain all filesystem module/member sources across imports and local bindings."""
-    _DANGEROUS_FAMILIES = {"os", "glob", "pathlib"}
+    _DANGEROUS_FAMILIES = {"os", "glob", "pathlib", "re"}
     tainted = {
         local_name: {canonical for canonical in sources if canonical.split(".")[0] in _DANGEROUS_FAMILIES}
         for local_name, sources in module_aliases.items()
@@ -1053,6 +1178,8 @@ def _resolve_rhs_sources(
         return _resolve_rhs_sources(child, tainted)
 
     if isinstance(node, ast.Name):
+        if node.id in _BLOCKED_DANGEROUS_CALLS:
+            return {f"unresolved.{node.id}"}
         if node.id in _DANGEROUS_CONSTRUCTORS:
             # Cell-wide bindings cannot prove that a known constructor was shadowed.
             return tainted.get(node.id, set()) | {f"{_DANGEROUS_CONSTRUCTORS[node.id]}.{node.id}"}
@@ -1062,6 +1189,8 @@ def _resolve_rhs_sources(
             return {_FS_MODULE_FAMILIES[node.id]}
     if isinstance(node, ast.Attribute):
         sources = {f"{source.split('.')[0]}.{node.attr}" for source in resolve(node.value)}
+        if not sources and node.attr in (_BLOCKED_FS_CALLS | _BLOCKED_DANGEROUS_CALLS):
+            sources.add(f"unresolved.{node.attr}")
         return {_canonical_fs_source(source) for source in sources}
     if isinstance(node, (ast.NamedExpr, ast.Starred)):
         return resolve(node.value)
@@ -1172,6 +1301,9 @@ def _build_disallowed_actions_description(server: "CodeExecutionServer") -> str:
         f"- Blocked imports: {modules_text}\n"
         f"- Blocked calls: {calls_text}\n"
         f"- Blocked dangerous calls: {dangerous_calls_text}\n"
+        "- Screened member calls need explicit receiver-result proofs; unknown receivers are rejected.\n"
+        "- For regex compilation use pre-loaded agora_regex_compile(pattern, flags=0), "
+        "with a str/bytes pattern and plain integer flags. Do not rebind this reserved helper.\n"
         "- Relative path traversal using '..' segments is blocked.\n"
         "- Absolute path literals are restricted. To save files for the user, use "
         "agora_output('filename') or write under AGORA_OUTPUT_DIR (both are pre-loaded "

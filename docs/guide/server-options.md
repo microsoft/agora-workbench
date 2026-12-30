@@ -375,6 +375,54 @@ materialized before execution remain available to the kernel.
     runtime socket) to kernel code. Hostile multi-user workloads additionally
     require per-kernel OS identities or separate worker isolation.
 
+### Submitted-code screening and regex migration
+
+Code screening is a per-cell, best-effort AST policy, **not an OS sandbox**.
+It does not replace worker isolation for hostile Python workloads.
+
+Screened filesystem/process method names now require a positive receiver proof.
+Unknown variables, factory results, unresolved attributes, mixed known/unknown
+branches, overridable parameter defaults, and values inherited from earlier
+cells no longer receive an exemption merely because no restricted source was
+found. Known restricted families retain their method-specific restrictions.
+Supported proofs include builtin literals, stable preceding module-body
+bindings, unambiguous module imports, and a small catalog of known string and
+Path results. Conflicting writes or bindings invalidate a proof. Same-cell
+scope-proven local functions and lambdas retain their bare-call compatibility.
+
+For domain operations such as `frame.rename(...)` whose receiver cannot be
+proved, move the operation into a trusted registered domain tool and call its
+proxy, or explicitly customize the server's `validate_code` policy. Merely
+wrapping the same unresolved member call in a submitted helper does not exempt
+its body. Resubmit necessary imports and stable bindings with each cell.
+
+Direct `compile(...)`, `re.compile(...)`, and their tracked aliases are screened,
+including after a same-cell import. Replace submitted regex compilation with:
+
+```python
+pattern = agora_regex_compile(r"[A-Z]+", flags=2)  # integer IGNORECASE flag
+matches = pattern.findall("one TWO three")
+```
+
+`agora_regex_compile` is pre-loaded on every new kernel. It accepts a plain
+`str` or `bytes` pattern and plain integer flags (use `int(re.IGNORECASE)` when
+working with `re` flag constants), and returns a native compiled regex pattern.
+Invalid patterns raise `ValueError`; invalid argument types raise `TypeError`.
+This reserved intrinsic supports direct calls (including function bodies and
+comprehensions), not first-class callable use: replace `map(re.compile, patterns)`
+with `[agora_regex_compile(p) for p in patterns]`. Do not alias, assign, import
+over, shadow, or introspect it. Transparent callable selectors containing it
+are supported, but their helper-valued results are not reusable callable aliases.
+Kernel dispatch binds it independently of the mutable user namespace, including
+inside persisted function bodies. Its compiler uses private stdlib module state
+initialized before submitted cells, rather than a mutable `re.compile` alias.
+This does not harden arbitrary Python introspection or kernel internals into a
+security boundary. Regex evaluation remains subject to normal execution limits.
+
+Restart the Workbench server/kernels when upgrading. Existing kernels do not
+gain a new bootstrap retroactively. Trusted host and domain-tool code can keep
+using `re.compile`; this migration applies to submitted code only.
+
 ### Features
 
 | Field | Description |

@@ -10,6 +10,15 @@ changes that require action from existing users. Each entry there states who is 
 
 ## [Unreleased]
 
+### Breaking
+
+- Submitted code now requires explicit receiver-result proofs for screened
+  operations and uses the pre-loaded `agora_regex_compile(pattern, flags=0)`
+  helper instead of `re.compile`. Migrate opaque domain operations to trusted
+  tools or explicit server policies; see the
+  [migration guide](docs/guide/server-options.md#submitted-code-screening-and-regex-migration)
+  ([#442](https://github.com/microsoft/agora-workbench/pull/442)).
+
 ### Fixed
 
 - Code validation now applies filesystem and process-call policies more consistently

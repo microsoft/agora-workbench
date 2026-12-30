@@ -66,7 +66,13 @@ class TestBasicValidation:
     @pytest.mark.parametrize(
         "code", ["import re\nre.compile('example')", "import re as regex\nregex.compile('example')"]
     )
-    def test_imported_regex_compilation_allowed(self, server, code):
+    def test_imported_regex_compilation_requires_migration(self, server, code):
+        ok, message = server.validate_code(code)
+        assert ok is False
+        assert "agora_regex_compile" in message
+
+    @pytest.mark.parametrize("code", ["agora_regex_compile('example')", "agora_regex_compile(b'example', flags=2)"])
+    def test_trusted_regex_helper_allowed(self, server, code):
         assert server.validate_code(code) == (True, None)
 
     def test_syntax_error_passes_through(self, server):
@@ -115,6 +121,72 @@ class TestBlockedModules:
 # =====================================================================
 # Compound call targets
 # =====================================================================
+
+
+class TestReceiverAndRegexPolicy:
+    @pytest.mark.parametrize("selector", ["{}", "{} if enabled else print", "{} or print", "chosen := {}"])
+    @pytest.mark.parametrize(
+        "target",
+        [
+            "workflow.fork",
+            "factory().replace",
+            "p.iterdir",
+            "data.joinpath('child').iterdir",
+            "data.from_uri('file:///tmp/x').iterdir",
+        ],
+    )
+    def test_unknown_receivers_have_direct_compound_parity(self, server, selector, target):
+        assert server.validate_code(f"({selector.format(target)})('example')")[0] is False
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "('a' if enabled else 'b').replace('a', 'b')",
+            "text = 'abc'\ntext.strip().replace('a', 'b')",
+            "['a'].copy().remove('a')",
+            "import workflow\nworkflow.fork()",
+            "import os\nos.linesep.strip().replace('a', 'b')",
+            "import os\nos.linesep.replace('a', 'b')",
+            "import os as source\nsource.sep.replace('a', 'b')",
+            "import os\nsource = os\nsource.linesep.replace('a', 'b')",
+            "from pathlib import Path\np = Path('tmp')\np.glob('*')",
+            "f = 'abc'.replace\nf('a', 'b')",
+        ],
+    )
+    def test_explicit_safe_results_remain_supported(self, server, code):
+        assert server.validate_code(code) == (True, None)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "text = 'abc'\ntext = unknown\ntext.replace('a', 'b')",
+            "text.replace('a', 'b')\ntext = 'abc'",
+            "text = 'abc'\ndef run(text):\n    return text.replace('a', 'b')",
+            "('a' if enabled else unknown).replace('a', 'b')",
+            "import workflow\nworkflow = unknown\nworkflow.fork()",
+            "from pathlib import Path\n(Path('tmp') if enabled else unknown).glob('*')",
+            "from pathlib import Path\nf = (Path('tmp') if enabled else unknown).glob\nf('*')",
+            "f = factory().replace\nf('a', 'b')",
+            "replace = 'abc'.replace\nreplace('a', 'b')",
+        ],
+    )
+    def test_partial_or_conflicting_proofs_do_not_exempt_receivers(self, server, code):
+        assert server.validate_code(code)[0] is False
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import re\n(re.compile if enabled else print)('example')",
+            "import re\nrx = re.compile\nrx('example')",
+            "from re import compile as rx\nrx('example')",
+            "agora_regex_compile = replacement",
+            "def run(agora_regex_compile):\n    pass",
+            "saved = agora_regex_compile",
+            "list(map(agora_regex_compile, patterns))",
+        ],
+    )
+    def test_legacy_compilation_and_reserved_rebinding_rejected(self, server, code):
+        assert server.validate_code(code)[0] is False
 
 
 class TestCompoundCallTargets:
@@ -180,12 +252,11 @@ class TestCompoundCallTargets:
         [
             "def walk(value):\n    return value\n(walk if enabled else helper)(1)",
             "('abc'.replace if enabled else helper)('a', 'b')",
-            "(workflow.fork if enabled else helper)()",
             "(helper if eval else other)(1)",
             "((lambda: eval) if enabled else helper)()",
             "(factory(eval) if enabled else helper)()",
-            "import re\n(re.compile if enabled else helper)('example')",
-            "import re\n(chosen := re.compile)('example')",
+            "(agora_regex_compile if enabled else helper)('example')",
+            "(chosen := agora_regex_compile)('example')",
         ],
     )
     def test_supported_compound_targets_remain_allowed(self, server, code):
@@ -307,9 +378,9 @@ class TestBlockedOSProcessCalls:
             "os if condition else workflow",
         ],
     )
-    def test_unrelated_receiver_expressions_remain_allowed(self, server, receiver):
+    def test_unresolved_receiver_expressions_are_screened(self, server, receiver):
         code = f"import library\nimport library as os\n({receiver}).popen('example')"
-        assert server.validate_code(code) == (True, None)
+        assert server.validate_code(code)[0] is False
 
     @pytest.mark.skipif(os.name != "posix", reason="POSIX wildcard exports")
     @pytest.mark.parametrize("module, name", [("os", "startfile"), ("posix", "spawnv"), ("posix", "spawnve")])
@@ -387,7 +458,6 @@ class TestBlockedOSProcessCalls:
             "import os\npaths = os.get_exec_path({})",
             "import os\nname = os.path.basename('data.csv')",
             "def popen(value):\n    return value\npopen(1)",
-            "workflow.fork()",
             "import my_module as os\nos.popen('example')",
             "def popen(value):\n    return value\nfrom posix import *\npopen(1)",
             "def spawnl(value):\n    return value\nfrom nt import *\nspawnl(1)",
@@ -474,11 +544,7 @@ class TestBlockedFilesystemCalls:
             "df.to_csv('/tmp/output.csv')",
             "print(len(data))",
             "result = [x for x in range(10)]",
-            "p.iterdir()",
-            "p.rglob('*')",
-            "Path('tmp').read_text().replace('a', 'b')",
-            "data.joinpath('child').iterdir()",
-            "data.from_uri('file:///tmp/example').iterdir()",
+            "from pathlib import Path\nPath('tmp').read_text().replace('a', 'b')",
         ],
     )
     def test_allowed_call_accepted(self, server, code):
@@ -886,9 +952,6 @@ collect({'cost': 1})
     @pytest.mark.parametrize(
         "code",
         [
-            "import os\nos.linesep.replace('a', 'b')",
-            "import os as source\nsource.sep.replace('a', 'b')",
-            "import os\nsource = os\nsource.linesep.replace('a', 'b')",
             "import os\nfor key in os.environ:\n    print(key.replace('_', '-'))",
             "import os\nnames = [key.replace('_', '-') for key in os.environ]",
             "import os\ndef f(name=os.sep):\n    return name.replace('a', 'b')",
@@ -898,8 +961,8 @@ collect({'cost': 1})
             "import os\nseparator = os.sep\ndef f(name=separator):\n    return name.replace('a', 'b')",
         ],
     )
-    def test_filesystem_data_attributes_do_not_taint_strings(self, server, code):
-        assert server.validate_code(code) == (True, None)
+    def test_unproven_loop_values_and_overridable_defaults_are_screened(self, server, code):
+        assert server.validate_code(code)[0] is False
 
     @pytest.mark.parametrize(
         ("expression", "source", "method", "separator"),
@@ -952,7 +1015,7 @@ collect({'cost': 1})
             return resolve(node, tainted, *args)
 
         monkeypatch.setattr(code_execution, "_resolve_rhs_sources", counted_resolve)
-        assert server.validate_code("value" + f".{call}" * length) == (True, None)
+        assert server.validate_code("'value'" + f".{call}" * length) == (True, None)
         assert resolutions <= budget * (length + 1)
 
     @pytest.mark.parametrize("assigned_lambda", [False, True])
@@ -1067,9 +1130,12 @@ collect({'cost': 1})
 
     @pytest.mark.parametrize("receiver", ["os", "x"])
     def test_explicit_non_system_import_overrides_implicit_module(self, server, receiver):
-        assert server.validate_code(
-            f"import some_library as os\ndef unrelated(os=None):\n    pass\nx = os\n{receiver}.replace('a', 'b')"
-        ) == (True, None)
+        assert (
+            server.validate_code(
+                f"import some_library as os\ndef unrelated(os=None):\n    pass\nx = os\n{receiver}.replace('a', 'b')"
+            )[0]
+            is False
+        )
 
     @pytest.mark.parametrize(
         "code",
