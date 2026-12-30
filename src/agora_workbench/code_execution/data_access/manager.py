@@ -927,19 +927,29 @@ class DataLakeDataManager:
         Entries are removed from the index so a subsequent lookup must pass
         through resolution and authorization again. Their files remain until
         session cleanup because a kernel may still be opening a previously
-        returned path.
+        returned path. Provenance release shares one surviving-path snapshot
+        across the batch instead of walking the cache for every removed entry.
         """
         self._cache_generation += 1
         if artifact_id_prefix is None:
             self._full_cache_generation += 1
+            self._cache_index.clear()
+            self._clear_local_provenance()
+            return
         keys = [
             cache_key
             for cache_key in self._cache_index
-            if artifact_id_prefix is None or (cache_key[0] == "blob" and cache_key[1].startswith(artifact_id_prefix))
+            if cache_key[0] == "blob" and cache_key[1].startswith(artifact_id_prefix)
         ]
+        local_paths = set()
         for cache_key in keys:
             path = self._cache_index.pop(cache_key)
-            self._discard_local_provenance(path)
+            if self._local_cache_sources and path in self._local_cache_sources:
+                local_paths.add(path)
+        if local_paths:
+            retained_paths = set(self._cache_index.values())
+            for path in local_paths - retained_paths:
+                self._local_cache_sources.pop(path).close()
 
     def cleanup(self) -> asyncio.Task[None] | None:
         """

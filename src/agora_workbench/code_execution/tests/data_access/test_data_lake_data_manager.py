@@ -2005,8 +2005,12 @@ class TestFileExtensionPreservation:
 class TestUtilityMethods:
     """Test utility methods."""
 
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("prefix", [None, "catalog-v1:"])
-    def test_remote_only_invalidation_does_not_scan_cache_paths(self, prefix):
+    @pytest.mark.parametrize("source_kind", ["remote", "local", "mixed"])
+    async def test_invalidation_bounds_surviving_cache_path_scans(
+        self, tmp_path, directory_handles, prefix, source_kind
+    ):
         class CountingCacheIndex(dict):
             value_scans = 0
             path_comparisons = 0
@@ -2017,17 +2021,73 @@ class TestUtilityMethods:
                     self.path_comparisons += 1
                     yield value
 
-        manager = DataLakeDataManager(allowed_local_roots=[])
-        manager._cache_index = CountingCacheIndex(
-            {("blob", f"catalog-v1:{i}"): manager._cache_dir / f"remote-{i}.bin" for i in range(1000)}
-        )
+        directory = tmp_path / "origin"
+        directory.mkdir()
+        source = directory / "source.bin"
+        source.write_bytes(b"original")
+        handles = directory_handles(directory)
+        manager = DataLakeDataManager(allowed_local_roots=[str(tmp_path)])
+        reference = f"<local>{source.as_uri()}</local>"
+        cached = None
         try:
+            provenance = None
+            if source_kind != "remote":
+                cached = await manager.get_cache_path(reference)
+                provenance = manager._local_cache_sources[cached]
+            for number in range(1000):
+                path = manager._cache_dir / f"catalog-{number}.bin"
+                manager._cache_index[("blob", f"catalog-v1:{number}")] = path
+                if provenance is not None and (source_kind == "local" or number % 2 == 0):
+                    manager._local_cache_sources[path] = provenance.copy()
+                if source_kind == "mixed":
+                    manager._cache_index[("blob", f"legacy:{number}")] = manager._cache_dir / f"legacy-{number}.bin"
+            manager._cache_index = CountingCacheIndex(manager._cache_index)
             manager.invalidate_cache_entries(artifact_id_prefix=prefix)
-            assert not manager._cache_index
-            assert manager._cache_index.value_scans == 0
-            assert manager._cache_index.path_comparisons == 0
+            max_scans = int(prefix is not None and source_kind != "remote")
+            assert manager._cache_index.value_scans <= max_scans
+            assert manager._cache_index.path_comparisons <= len(manager._cache_index)
+            if prefix is None or source_kind == "remote":
+                assert not manager._cache_index
+                assert not manager._local_cache_sources
+                assert not handles
+            else:
+                assert len(manager._cache_index) == (1001 if source_kind == "mixed" else 1)
+                assert set(manager._local_cache_sources) == {cached}
+                assert handles
+                source.unlink()
+                directory.rmdir()
+                assert await manager.get_cache_path(reference) == cached
         finally:
-            manager.cleanup()
+            await manager.aclose()
+        assert not handles
+
+    @pytest.mark.asyncio
+    async def test_batch_invalidation_retains_shared_path_until_last_namespace_is_removed(
+        self, tmp_path, directory_handles
+    ):
+        directory = tmp_path / "origin"
+        directory.mkdir()
+        source = directory / "source.bin"
+        source.write_bytes(b"original")
+        handles = directory_handles(directory)
+        manager = DataLakeDataManager(allowed_local_roots=[str(tmp_path)])
+        reference = f"<local>{source.as_uri()}</local>"
+        try:
+            cached = await manager.get_cache_path(reference)
+            for number in range(3):
+                manager._cache_index[("blob", f"catalog-v1:{number}")] = cached
+            manager.invalidate_cache_entries(artifact_id_prefix="catalog-v1:")
+            assert set(manager._local_cache_sources) == {cached}
+            assert handles
+            source.unlink()
+            directory.rmdir()
+            assert await manager.get_cache_path(reference) == cached
+            manager.invalidate_cache_entries()
+            assert not manager._local_cache_sources
+            assert not handles
+            assert cached.read_bytes() == b"original"
+        finally:
+            await manager.aclose()
 
     @pytest.mark.asyncio
     async def test_get_asset_info(self):
