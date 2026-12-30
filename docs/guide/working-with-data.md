@@ -183,7 +183,8 @@ Catalog-bound downloads preserve public `fetch_to_file_result()` overrides and
 the manager's supported legacy `fetch_to_file()` fallback. Catalog-only access
 to managed revisions applies only to the selected fetcher and exact resolved
 locator, and ends when that download operation returns. It does not relax the
-local-root or descriptor checks described above.
+local-root or descriptor checks described above. Failure and cancellation also
+revoke the grant, including copies inherited by child tasks.
 
 Authorized catalog resolution and server-configured startup assets retain
 their separate access paths; they do not widen caller-supplied local references.

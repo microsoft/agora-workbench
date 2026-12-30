@@ -642,7 +642,8 @@ class TestLocalAssetPolicy:
             await manager.aclose()
 
     @pytest.mark.asyncio
-    async def test_catalog_transform_authorization_is_locator_instance_and_lifetime_scoped(self, tmp_path):
+    @pytest.mark.parametrize("completion", ["success", "failure", "cancel"])
+    async def test_catalog_transform_authorization_is_locator_instance_and_lifetime_scoped(self, tmp_path, completion):
         source = tmp_path / RESERVED_REVISIONS_PREFIX / "artifact" / "operation.data"
         source.parent.mkdir(parents=True)
         source.write_bytes(b"approved")
@@ -650,6 +651,9 @@ class TestLocalAssetPolicy:
         neighbor.write_bytes(b"neighbor")
         other_fetcher = LocalFileFetcher(allowed_roots=[str(tmp_path)])
         release = asyncio.Event()
+        copied = asyncio.Event()
+        entered = asyncio.Event()
+        finish = asyncio.Event()
         deferred = None
 
         class ProbingFetcher(LocalFileFetcher):
@@ -661,24 +665,50 @@ class TestLocalAssetPolicy:
                     await other_fetcher.fetch(qualified_name)
 
                 async def after_download():
+                    assert await self.fetch(qualified_name) == b"approved"
+                    copied.set()
                     await release.wait()
                     return await self.fetch(qualified_name)
 
                 deferred = asyncio.create_task(after_download())
-                return await super().fetch_to_file_result(qualified_name, dest_path, options=options, context=context)
+                result = await super().fetch_to_file_result(qualified_name, dest_path, options=options, context=context)
+                await copied.wait()
+                entered.set()
+                await finish.wait()
+                if completion == "failure":
+                    raise RuntimeError("post-commit processing failed")
+                return result
 
         fetcher = ProbingFetcher(allowed_roots=[str(tmp_path)])
         manager = DataLakeDataManager(allowed_local_roots=[str(tmp_path)], extra_fetchers=[fetcher])
         manager.bind_catalog_resolver(_StubResolver({"catalog-v1:opaque": source.as_uri()}))
+        download = asyncio.create_task(manager.get_cache_path("<blob>catalog-v1:opaque</blob>"))
         try:
-            cached = await manager.get_cache_path("<blob>catalog-v1:opaque</blob>")
-            assert cached.read_bytes() == b"approved"
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            with pytest.raises(PermissionError, match="reserved"):
+                await fetcher.fetch(source.as_uri())
+            if completion == "cancel":
+                download.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(download, timeout=5)
+            else:
+                finish.set()
+                if completion == "failure":
+                    with pytest.raises(RuntimeError, match="post-commit processing failed"):
+                        await asyncio.wait_for(download, timeout=5)
+                else:
+                    cached = await asyncio.wait_for(download, timeout=5)
+                    assert cached.read_bytes() == b"approved"
             assert deferred is not None
             release.set()
             with pytest.raises(PermissionError, match="reserved"):
                 await asyncio.wait_for(deferred, timeout=5)
         finally:
+            finish.set()
             release.set()
+            if not download.done():
+                download.cancel()
+            await asyncio.gather(download, return_exceptions=True)
             if deferred is not None:
                 if not deferred.done():
                     deferred.cancel()
