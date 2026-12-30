@@ -63,6 +63,15 @@ _LOCAL_READ_POLICIES: ContextVar[tuple[tuple["LocalFileFetcher", bool], ...]] = 
 
 
 @dataclass
+class _LocalReadCapture:
+    sources: set[Path]
+    active: bool = True
+
+
+_LOCAL_READ_CAPTURES: ContextVar[tuple[_LocalReadCapture, ...]] = ContextVar("agora_local_read_captures", default=())
+
+
+@dataclass
 class _CatalogRead:
     """Revocable access to one fetcher's resolved locator for one operation."""
 
@@ -612,6 +621,23 @@ class LocalFileFetcher(AssetFetcher):
         finally:
             _LOCAL_READ_POLICIES.reset(token)
 
+    @staticmethod
+    @contextmanager
+    def _capture_read_provenance() -> Iterator[set[Path]]:
+        capture = _LocalReadCapture(set())
+        token = _LOCAL_READ_CAPTURES.set((*_LOCAL_READ_CAPTURES.get(), capture))
+        try:
+            yield capture.sources
+        finally:
+            capture.active = False
+            _LOCAL_READ_CAPTURES.reset(token)
+
+    @staticmethod
+    def _record_read_provenance(path: Path) -> None:
+        for capture in _LOCAL_READ_CAPTURES.get():
+            if capture.active:
+                capture.sources.add(path)
+
     async def fetch(self, qualified_name: str) -> bytes:
         """
         Read a local file into memory.
@@ -773,6 +799,11 @@ class LocalFileFetcher(AssetFetcher):
         for fetcher, allow_reserved in _LOCAL_READ_POLICIES.get():
             fetcher._validate_reference(qualified_name, allow_reserved=allow_reserved)
 
+    @staticmethod
+    def _validate_read_policy_provenance(path: Path) -> None:
+        for fetcher, allow_reserved in _LOCAL_READ_POLICIES.get():
+            fetcher._validate_resolved_path(path, allow_reserved=allow_reserved)
+
     def _validate_reference(self, qualified_name: str, *, allow_reserved: bool) -> Path:
         if self._closed:
             raise PermissionError("Local file fetcher is closed; retained-root authorization is unavailable.")
@@ -784,6 +815,14 @@ class LocalFileFetcher(AssetFetcher):
         if not self._allowed_roots:
             raise PermissionError("Local file access is disabled; configure allowed_roots explicitly.")
         path = self._parse_local_path(qualified_name).resolve()
+        return self._validate_resolved_path(path, allow_reserved=allow_reserved)
+
+    def _validate_resolved_path(self, path: Path, *, allow_reserved: bool) -> Path:
+        """Authorize a canonical source snapshot without resolving it again."""
+        if self._closed:
+            raise PermissionError("Local file fetcher is closed; retained-root authorization is unavailable.")
+        if not self._allowed_roots:
+            raise PermissionError("Local file access is disabled; configure allowed_roots explicitly.")
         if not any(self._is_within(path, root) for root in self._allowed_roots):
             raise PermissionError("Local asset path is outside allowed roots.")
         reserved_path = next(
@@ -866,6 +905,7 @@ class LocalFileFetcher(AssetFetcher):
             if not stat.S_ISREG(os.fstat(descriptor).st_mode):
                 raise PermissionError("Local asset must be a regular file.")
             self._check_read_policies(path, descriptor)
+            self._record_read_provenance(path)
         except BaseException:
             os.close(descriptor)
             raise
@@ -877,6 +917,7 @@ class LocalFileFetcher(AssetFetcher):
             return
         # Each retained-root check opens independently; don't recursively apply the stack.
         token = _LOCAL_READ_POLICIES.set(())
+        capture_token = _LOCAL_READ_CAPTURES.set(())
         try:
             source_stat = os.fstat(descriptor)
             for fetcher, allow_reserved in policies:
@@ -890,10 +931,18 @@ class LocalFileFetcher(AssetFetcher):
                 if (source_stat.st_dev, source_stat.st_ino) != (authorized_stat.st_dev, authorized_stat.st_ino):
                     raise PermissionError("Local asset source does not match the authorized root descriptor.")
         finally:
+            _LOCAL_READ_CAPTURES.reset(capture_token)
             _LOCAL_READ_POLICIES.reset(token)
 
     @staticmethod
     def _parse_local_path(qualified_name: str) -> Path:
+        if not LocalFileFetcher.is_local_reference(qualified_name):
+            raise InvalidRequestError(
+                "Local asset references must be filesystem paths or file:// URIs.",
+                operation="download",
+            )
+        if "\x00" in qualified_name:
+            raise ValueError("Local file path contains a NUL byte.")
         if not qualified_name.startswith("file://"):
             return Path(qualified_name)
         parsed = urlsplit(qualified_name)

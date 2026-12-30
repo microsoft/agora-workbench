@@ -187,15 +187,21 @@ class TestLocalAssetPolicy:
             "<local>file://remote-host/shared/file.csv</local>",
         ],
     )
-    @pytest.mark.parametrize("cached", [False, True])
-    async def test_remote_local_reference_cannot_reach_a_backend(self, reference, cached, mock_storage_credential):
+    @pytest.mark.parametrize("cache_state", ["miss", "untracked", "tracked"])
+    async def test_remote_local_reference_cannot_reach_a_backend(self, reference, cache_state, mock_storage_credential):
         manager = DataLakeDataManager(extra_fetchers=[RecordingFetcher()])
         try:
-            if cached:
+            if cache_state != "miss":
                 cached_path = manager._cache_dir / "cached.csv"
                 cached_path.write_bytes(b"cached")
                 artifact_id = reference.removeprefix("<local>").removesuffix("</local>")
-                manager._cache_index[artifact_id] = cached_path
+                if cache_state == "tracked":
+                    with patch.object(
+                        manager, "_get_blob_url_from_artifact_id", new=AsyncMock(return_value=str(cached_path))
+                    ):
+                        await manager.get_cache_path(f"<blob>{artifact_id}</blob>")
+                else:
+                    manager._cache_index[artifact_id] = cached_path
             with patch.object(manager, "_fetch_asset_to_file", new_callable=AsyncMock) as fetch:
                 with pytest.raises((InvalidRequestError, ValueError)):
                     await manager.get_cache_path(reference)
@@ -730,6 +736,209 @@ class TestLocalAssetPolicy:
         finally:
             await policy_owner.close()
             await manager.aclose()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reference_kind", ["local", "legacy", "catalog"])
+    @pytest.mark.parametrize("retarget", ["symlink", "canonical-symlink", "cwd"])
+    @pytest.mark.parametrize("original_inside", [False, True])
+    async def test_cached_source_provenance_is_not_retargeted(
+        self, tmp_path, monkeypatch, reference_kind, retarget, original_inside
+    ):
+        approved = tmp_path / "approved"
+        outside = tmp_path / "outside"
+        approved.mkdir()
+        outside.mkdir()
+        approved_source = approved / "source.bin"
+        outside_source = outside / "source.bin"
+        approved_source.write_bytes(b"approved")
+        outside_source.write_bytes(b"outside")
+        original = approved_source if original_inside else outside_source
+        replacement = outside_source if original_inside else approved_source
+        expected = original.read_bytes()
+        alias = tmp_path / "alias.bin"
+        if retarget == "cwd":
+            monkeypatch.chdir(original.parent)
+            locator = "source.bin"
+        else:
+            alias.symlink_to(original)
+            locator = alias.as_uri()
+        artifact_id = "catalog-v1:source" if reference_kind == "catalog" else "legacy-source"
+        reference = f"<local>{locator}</local>" if reference_kind == "local" else f"<blob>{artifact_id}</blob>"
+        resolver = _StubResolver({artifact_id: locator})
+        manager = DataLakeDataManager(allowed_local_roots=[str(tmp_path)], artifact_resolver=resolver)
+        if reference_kind == "catalog":
+            manager.bind_catalog_resolver(resolver)
+        policy_owner = LocalFileFetcher(allowed_roots=[str(approved)])
+        try:
+            cached = await manager.get_cache_path(reference)
+            assert cached.read_bytes() == expected
+            original.unlink()
+            if retarget == "canonical-symlink":
+                original.symlink_to(replacement)
+            elif retarget == "symlink":
+                alias.unlink()
+                alias.symlink_to(replacement)
+            else:
+                monkeypatch.chdir(replacement.parent)
+
+            with policy_owner._read_policy(allow_reserved=False):
+                if original_inside:
+                    assert await manager.get_cache_path(reference) == cached
+                else:
+                    with pytest.raises(PermissionError, match="outside allowed roots"):
+                        await manager.get_cache_path(reference)
+            assert await manager.get_cache_path(reference) == cached
+            assert cached.read_bytes() == expected
+        finally:
+            await policy_owner.close()
+            await manager.aclose()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("override", ["detailed", "legacy"])
+    async def test_cached_source_provenance_comes_from_the_authorized_open(self, tmp_path, override):
+        approved = tmp_path / "approved"
+        approved.mkdir()
+        approved_source = approved / "source.bin"
+        approved_source.write_bytes(b"approved")
+        outside_source = tmp_path / "outside.bin"
+        outside_source.write_bytes(b"outside")
+        alias = tmp_path / "alias.bin"
+        alias.symlink_to(approved_source)
+
+        def point_alias_to(target):
+            alias.unlink()
+            alias.symlink_to(target)
+
+        class SwitchingFetcher(LocalFileFetcher):
+            async def fetch_to_file_result(self, qualified_name, dest_path, *, options=None, context=None):
+                point_alias_to(outside_source)
+                try:
+                    return await super().fetch_to_file_result(
+                        qualified_name, dest_path, options=options, context=context
+                    )
+                finally:
+                    point_alias_to(approved_source)
+
+        fetcher = SwitchingFetcher(allowed_roots=[str(tmp_path)])
+
+        async def legacy_fetch(qualified_name, dest_path):
+            point_alias_to(outside_source)
+            try:
+                payload = await fetcher.fetch(qualified_name)
+                dest_path.write_bytes(payload)
+                return len(payload)
+            finally:
+                point_alias_to(approved_source)
+
+        manager = DataLakeDataManager(allowed_local_roots=[str(tmp_path)], extra_fetchers=[fetcher])
+        policy_owner = LocalFileFetcher(allowed_roots=[str(approved)])
+        override_scope = (
+            patch.object(fetcher, "fetch_to_file", new=legacy_fetch) if override == "legacy" else nullcontext()
+        )
+        try:
+            reference = f"<local>{alias.as_uri()}</local>"
+            with override_scope:
+                cached = await manager.get_cache_path(reference)
+            assert cached.read_bytes() == b"outside"
+            outside_source.unlink()
+            with policy_owner._read_policy(allow_reserved=False), pytest.raises(PermissionError, match="outside"):
+                await manager.get_cache_path(reference)
+            assert await manager.get_cache_path(reference) == cached
+        finally:
+            await policy_owner.close()
+            await manager.aclose()
+
+    @pytest.mark.asyncio
+    async def test_cached_source_provenance_stays_bound_to_its_committed_bytes(self, tmp_path):
+        approved = tmp_path / "approved"
+        approved.mkdir()
+        approved_source = approved / "source.bin"
+        approved_source.write_bytes(b"approved")
+        outside_source = tmp_path / "outside.bin"
+        outside_source.write_bytes(b"outside")
+        alias = tmp_path / "alias.bin"
+        alias.symlink_to(approved_source)
+        committed = asyncio.Event()
+        release = asyncio.Event()
+        first_download = True
+
+        class PausingFetcher(LocalFileFetcher):
+            async def fetch_to_file_result(self, qualified_name, dest_path, *, options=None, context=None):
+                nonlocal first_download
+                pause = first_download
+                first_download = False
+                result = await super().fetch_to_file_result(qualified_name, dest_path, options=options, context=context)
+                if pause:
+                    committed.set()
+                    await release.wait()
+                return result
+
+        fetcher = PausingFetcher(allowed_roots=[str(tmp_path)])
+        resolver = _StubResolver({"first": alias.as_uri(), "second": alias.as_uri()})
+        manager = DataLakeDataManager(
+            allowed_local_roots=[str(tmp_path)], artifact_resolver=resolver, extra_fetchers=[fetcher]
+        )
+        policy_owner = LocalFileFetcher(allowed_roots=[str(approved)])
+        first = asyncio.create_task(manager.get_cache_path("<blob>first</blob>"))
+        try:
+            await asyncio.wait_for(committed.wait(), timeout=5)
+            alias.unlink()
+            alias.symlink_to(outside_source)
+            second = await manager.get_cache_path("<blob>second</blob>")
+            assert second.read_bytes() == b"outside"
+            release.set()
+            await asyncio.wait_for(first, timeout=5)
+            approved_source.unlink()
+            outside_source.unlink()
+            with policy_owner._read_policy(allow_reserved=False):
+                cached = await manager.get_cache_path("<blob>first</blob>")
+                assert cached.read_bytes() == b"approved"
+                with pytest.raises(PermissionError, match="outside"):
+                    await manager.get_cache_path("<blob>second</blob>")
+        finally:
+            release.set()
+            if not first.done():
+                first.cancel()
+            await asyncio.gather(first, return_exceptions=True)
+            await policy_owner.close()
+            await manager.aclose()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("warm_inner_cache", [False, True])
+    async def test_cached_source_provenance_includes_nested_local_reads(self, tmp_path, warm_inner_cache):
+        approved = tmp_path / "approved"
+        approved.mkdir()
+        primary = approved / "primary.bin"
+        primary.write_bytes(b"approved")
+        dependency = tmp_path / "dependency.bin"
+        dependency.write_bytes(b"dependency")
+        dependency_reference = f"<local>{dependency.as_uri()}</local>"
+        inner = DataLakeDataManager(allowed_local_roots=[str(tmp_path)])
+        fetcher = LocalFileFetcher(allowed_roots=[str(tmp_path)])
+        outer = DataLakeDataManager(allowed_local_roots=[str(tmp_path)], extra_fetchers=[fetcher])
+        policy_owner = LocalFileFetcher(allowed_roots=[str(approved)])
+
+        async def nested_fetch(_qualified_name, dest_path):
+            path = await inner.get_cache_path(dependency_reference)
+            payload = path.read_bytes()
+            dest_path.write_bytes(payload)
+            return len(payload)
+
+        try:
+            if warm_inner_cache:
+                await inner.get_cache_path(dependency_reference)
+            reference = f"<local>{primary.as_uri()}</local>"
+            with patch.object(fetcher, "fetch_to_file", new=nested_fetch):
+                cached = await outer.get_cache_path(reference)
+            assert cached.read_bytes() == b"dependency"
+            dependency.unlink()
+            with policy_owner._read_policy(allow_reserved=False), pytest.raises(PermissionError, match="outside"):
+                await outer.get_cache_path(reference)
+            assert await outer.get_cache_path(reference) == cached
+        finally:
+            await policy_owner.close()
+            await outer.aclose()
+            await inner.aclose()
 
     @pytest.mark.asyncio
     async def test_custom_uri_locator_retains_fetcher_dispatch_with_empty_roots(self):

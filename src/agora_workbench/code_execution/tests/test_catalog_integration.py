@@ -1815,9 +1815,11 @@ async def test_local_catalog_shaped_id_is_not_catalog_generation_scoped(tmp_path
     )
 
     cached = await manager.get_cache_path(f"<local>{source}</local>")
+    source.unlink()
     manager.invalidate_cache_entries(artifact_id_prefix="catalog-v1:")
 
     assert await manager.get_cache_path(f"<local>{source}</local>") == cached
+    assert cached.read_text() == "payload"
     await manager.aclose()
 
 

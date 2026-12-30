@@ -146,9 +146,15 @@ when they create another manager. Finish their local reads before closing the
 originating manager: an inherited policy whose owner has closed fails with
 `PermissionError`, rather than dropping its restrictions or reopening its roots.
 Cache hits check the same inherited root and owner-lifetime restrictions against
-the original local locator, including local sources resolved through blob tags.
+immutable canonical source paths captured during authorized inherited local
+opens, including local sources resolved through blob tags. Cache authorization
+does not re-resolve those paths after symlink or working-directory changes.
+Each fetch commits a distinct cache file so concurrent downloads cannot replace
+the bytes associated with an earlier source snapshot.
 These checks do not reopen the source, so an authorized cached copy remains
-usable after its source is removed.
+usable after its source is removed. Custom fetchers that do not use inherited
+local opens retain the manager's canonical pre-dispatch source snapshot and
+remain responsible for any additional I/O they perform.
 Custom implementations that perform their own I/O
 remain trusted server code responsible for their own confinement; these checks
 are not an arbitrary-Python sandbox.
