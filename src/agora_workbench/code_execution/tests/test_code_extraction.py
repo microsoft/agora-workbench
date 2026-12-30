@@ -2,6 +2,8 @@
 
 import ast
 
+import pytest
+
 from ..code_extraction import (
     _VAR_PREFIX_ASSET,
     ASSET_PATHLIB_IMPORT,
@@ -108,6 +110,16 @@ class TestAllOccurrences:
 
 class TestReplaceLiteralsInSource:
     """Tests for replace_literals_in_source()."""
+
+    @pytest.mark.parametrize("literal", ['"<blob>example</blob>"', '"""<blob>\nexample</blob>"""'])
+    def test_unicode_byte_offsets(self, literal):
+        code = f"π = {literal}\n"
+        tree = ast.parse(code)
+        node = tree.body[0].value
+
+        replaced = replace_literals_in_source(code.splitlines(keepends=True), [(node, "replacement")])
+
+        assert "".join(replaced) == "π = replacement\n"
 
     def test_single_replacement(self):
         code = 'x = "<blob>abc123</blob>"\n'

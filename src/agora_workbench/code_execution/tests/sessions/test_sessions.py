@@ -1009,7 +1009,7 @@ class TestKernelExecutionCompletion:
                 }
             )
 
-        def execute(self, _code):
+        def execute(self, _code, **_kwargs):
             return "msg-1"
 
         def stop_channels(self):
@@ -1509,7 +1509,7 @@ class TestBackgroundArtifactPipeline:
         captured = {}
 
         class _StubKC:
-            def execute(self, code):
+            def execute(self, code, **_kwargs):
                 captured["code"] = code
                 return "msg-id-stub"
 

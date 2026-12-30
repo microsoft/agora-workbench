@@ -29,6 +29,23 @@ Endpoints:
 | `GET /` | Serves `static/index.html` |
 | `GET /healthz` | Liveness probe |
 
+### Remote browser authentication
+
+Browser stream-token issuance is disabled by default when authentication is
+enabled. To use it behind an authenticating reverse proxy, set
+`ACTIVITY_UI_TRUST_PROXY_IDENTITY=true` and configure the proxy to:
+
+- Require authenticated, authorized readers on `POST /stream-token`.
+- Remove any client-supplied `X-MS-CLIENT-PRINCIPAL-ID` header and replace it
+  with the authenticated reader's identity.
+- Prevent direct client access to the application backend.
+
+The setting only declares trust in that proxy; it does not authenticate requests
+itself. Existing proxy deployments must explicitly enable it. Bearer-token
+validation on `POST /events` does not authenticate browser token requests.
+Local development with `ACTIVITY_UI_AUTH_DISABLED=true` remains unchanged and
+must be limited to trusted users.
+
 ## Architecture
 
 ```

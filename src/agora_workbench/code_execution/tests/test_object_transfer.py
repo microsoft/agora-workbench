@@ -22,16 +22,14 @@ from agora_workbench.data_lake import (
     TransferTimeoutError,
 )
 from ..object_transfer import (
-    MAX_TRANSFER_BODY_BYTES,
     ObjectSerializer,
     STREAMING_TRANSFER_INFO_HEADER,
     STREAMING_TRANSFER_VERSION,
     STREAMING_TRANSFER_VERSION_HEADER,
     decode_streaming_transfer_info,
     encode_streaming_transfer_info,
-    parse_object_transfer_version,
+    validate_object_transfer_version,
     parse_transfer_correlation_metadata,
-    receive_legacy_streaming_transfer,
     receive_streaming_transfer,
 )
 from ..sessions.objects import ObjectStore
@@ -80,16 +78,15 @@ def test_transfer_correlation_metadata_preserves_valid_compatibility(metadata, e
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("version", ["", "3", "20", "v2", "2 ", " 2", "2.0", "2,3"])
-def test_object_transfer_version_rejects_every_present_non_v2_token(version):
-    with pytest.raises(ValueError, match=r"\AUnsupported object transfer version\.\Z"):
-        parse_object_transfer_version(version)
+@pytest.mark.parametrize("version", [None, "", "1", "3", "20", "v2", "2 ", " 2", "2.0", "2,3"])
+def test_object_transfer_version_requires_exact_v2_token(version):
+    with pytest.raises(ValueError, match=r"\AObject transfer requires X-Agora-Object-Transfer-Version: 2\.\Z"):
+        validate_object_transfer_version(version)
 
 
 @pytest.mark.unit
-def test_object_transfer_version_preserves_absent_v1_and_exact_v2():
-    assert parse_object_transfer_version(None) is False
-    assert parse_object_transfer_version(STREAMING_TRANSFER_VERSION) is True
+def test_object_transfer_version_accepts_exact_v2():
+    validate_object_transfer_version(STREAMING_TRANSFER_VERSION)
 
 
 # ---------------------------------------------------------------------------
@@ -223,6 +220,8 @@ async def test_streaming_receiver_peak_memory_is_independent_of_payload_size(tmp
     body = _streaming_envelope(data)
     destination = tmp_path / "received.pkl"
 
+    # Keep lazy thread-pool imports outside the receiver's allocation budget.
+    await asyncio.to_thread(lambda: None)
     tracemalloc.start()
     try:
         result = await receive_streaming_transfer(
@@ -244,122 +243,6 @@ async def test_streaming_receiver_peak_memory_is_independent_of_payload_size(tmp
     assert result.bytes_transferred == len(data)
     assert destination.stat().st_size == len(data)
     assert peak < 2 * 1024 * 1024
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_legacy_receiver_peak_memory_is_independent_of_payload_size(tmp_path):
-    data = b"x" * (16 * 1024 * 1024)
-    body = _streaming_envelope(data)
-    destination = tmp_path / "received.pkl"
-
-    tracemalloc.start()
-    try:
-        envelope = await receive_legacy_streaming_transfer(
-            _body_chunks(body, len(body)),
-            destination,
-            options=TransferOptions(max_bytes=len(data), chunk_size=64 * 1024),
-            context=RequestContext(),
-        )
-        _, peak = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
-
-    assert envelope.variable_name == "value"
-    assert envelope.result.bytes_transferred == len(data)
-    assert destination.stat().st_size == len(data)
-    assert peak < 2 * 1024 * 1024
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "body",
-    [
-        b'{"variable_name":"value","data":"!!!!","metadata":{}}',
-        b'{"variable_name":"value","data":"',
-        b'garbage,"data":"YQ==","metadata":{}}',
-        b'{"variable_name":"value","data":"YQ==","metadata":{},"extra":true}',
-        b'{"variable_name":"value","data":"YQ==","metadata":{},"metadata":{}}',
-    ],
-)
-async def test_legacy_receiver_rejects_malformed_envelopes_and_cleans_partial(tmp_path, body):
-    destination = tmp_path / "received.pkl"
-
-    with pytest.raises(ValueError):
-        await receive_legacy_streaming_transfer(
-            _body_chunks(body, 2),
-            destination,
-            options=TransferOptions(),
-            context=RequestContext(),
-        )
-
-    assert not destination.exists()
-    assert list(tmp_path.glob(".*.part")) == []
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_legacy_receiver_rejects_chunked_encoded_overflow_and_cleans_partial(tmp_path, monkeypatch):
-    from .. import object_transfer as object_transfer_module
-
-    monkeypatch.setattr(object_transfer_module, "MAX_TRANSFER_BODY_BYTES", 32)
-    destination = tmp_path / "received.pkl"
-
-    with pytest.raises(TransferLimitError):
-        await receive_legacy_streaming_transfer(
-            _body_chunks(_streaming_envelope(b"x" * 64), 5),
-            destination,
-            options=TransferOptions(max_bytes=64),
-            context=RequestContext(),
-        )
-
-    assert not destination.exists()
-    assert list(tmp_path.glob(".*.part")) == []
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_legacy_receiver_accepts_exact_encoded_body_boundary(tmp_path, monkeypatch):
-    from .. import object_transfer as object_transfer_module
-
-    body = _streaming_envelope(b"content")
-    monkeypatch.setattr(object_transfer_module, "MAX_TRANSFER_BODY_BYTES", len(body))
-    destination = tmp_path / "received.pkl"
-
-    envelope = await receive_legacy_streaming_transfer(
-        _body_chunks(body, 3),
-        destination,
-        options=TransferOptions(),
-        context=RequestContext(),
-    )
-
-    assert envelope.result.bytes_transferred == len(b"content")
-    assert destination.read_bytes() == b"content"
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_legacy_receiver_accepts_json_whitespace_compatibility(tmp_path):
-    data = b"content"
-    body = json.dumps(
-        {
-            "variable_name": "value",
-            "data": base64.b64encode(data).decode(),
-            "metadata": {},
-        }
-    ).encode()
-    destination = tmp_path / "received.pkl"
-
-    envelope = await receive_legacy_streaming_transfer(
-        _body_chunks(body, 3),
-        destination,
-        options=TransferOptions(),
-        context=RequestContext(),
-    )
-
-    assert envelope.variable_name == "value"
-    assert destination.read_bytes() == data
 
 
 @pytest.mark.unit
@@ -392,6 +275,7 @@ async def test_streaming_receiver_rejects_malformed_base64_and_cleans_partial(tm
         ("missing-closing-brace", lambda body: body[:-1]),
         ("trailing-garbage", lambda body: body + b"unexpected"),
         ("extra-json-field", lambda body: body[:-1] + b',"unexpected":true}'),
+        ("duplicate-metadata", lambda body: body[:-1] + b',"metadata":{}}'),
     ],
 )
 async def test_streaming_receiver_rejects_invalid_final_framing_without_commit(tmp_path, case, mutate):
@@ -414,30 +298,21 @@ async def test_streaming_receiver_rejects_invalid_final_framing_without_commit(t
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-@pytest.mark.parametrize("legacy", [False, True])
-async def test_receivers_preserve_existing_destination_on_invalid_trailing_envelope(tmp_path, legacy):
+async def test_streaming_receiver_preserves_existing_destination_on_invalid_trailing_envelope(tmp_path):
     data = b"content"
     destination = tmp_path / "received.pkl"
     destination.write_bytes(b"existing")
     body = _streaming_envelope(data) + b"unexpected"
 
     with pytest.raises(ValueError):
-        if legacy:
-            await receive_legacy_streaming_transfer(
-                _body_chunks(body, 3),
-                destination,
-                options=TransferOptions(),
-                context=RequestContext(),
-            )
-        else:
-            await receive_streaming_transfer(
-                _body_chunks(body, 3),
-                destination,
-                expected_size=len(data),
-                expected_sha256=hashlib.sha256(data).hexdigest(),
-                options=TransferOptions(),
-                context=RequestContext(),
-            )
+        await receive_streaming_transfer(
+            _body_chunks(body, 3),
+            destination,
+            expected_size=len(data),
+            expected_sha256=hashlib.sha256(data).hexdigest(),
+            options=TransferOptions(),
+            context=RequestContext(),
+        )
 
     assert destination.read_bytes() == b"existing"
     assert list(tmp_path.glob(".*.part")) == []
@@ -606,6 +481,155 @@ async def test_streaming_receiver_cancellation_and_timeout_clean_partials(tmp_pa
     assert list(tmp_path.glob(".*.part")) == []
 
 
+@pytest.fixture
+def browser_guard_receive_case(tmp_path):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from agora_workbench.code_execution.auth import create_noop_auth_config
+    from agora_workbench.code_execution.code_execution_models import ServerConfig
+    from agora_workbench.code_execution.server import CodeExecutionServer
+
+    server = CodeExecutionServer(
+        server_config=ServerConfig(
+            name="test",
+            type="uv",
+            description="Test",
+            dependency_file="# Test",
+            allow_unauthenticated_object_transfer=True,
+        ),
+        auth_config=create_noop_auth_config(),
+        working_dir=tmp_path,
+    )
+    session = MagicMock(session_id="session-1", user_identity="dev-user@dev-tenant")
+    server.session_manager = MagicMock()
+    server.session_manager.get_session.return_value = session
+    server.session_manager.list_sessions.return_value = [{"session_id": "session-1"}]
+    server.session_manager.execute_code_for_session = AsyncMock(return_value=("", "", True, [], []))
+    server.activity_publisher = MagicMock()
+
+    data = dill.dumps({"value": 1})
+    payload = {
+        "variable_name": "received",
+        "data": base64.b64encode(data).decode(),
+        "metadata": {},
+        "session_id": "session-1",
+    }
+    headers = {
+        "Content-Type": "application/json",
+        STREAMING_TRANSFER_VERSION_HEADER: STREAMING_TRANSFER_VERSION,
+        STREAMING_TRANSFER_INFO_HEADER: encode_streaming_transfer_info(
+            variable_name="received",
+            session_id="session-1",
+            metadata={},
+            size_bytes=len(data),
+            checksum_sha256=hashlib.sha256(data).hexdigest(),
+        ),
+    }
+    return server, json.dumps(payload, separators=(",", ":")).encode(), headers
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "browser_headers",
+    [
+        {"Origin": "https://attacker.example"},
+        {"Origin": "null"},
+        {"Origin": ""},
+        {"Origin": "http://localhost"},
+        {"Sec-Fetch-Site": "cross-site"},
+        {"Sec-Fetch-Site": "same-site"},
+        {"Sec-Fetch-Site": "same-origin"},
+        {"Sec-Fetch-Site": "none"},
+        {"Sec-Fetch-Site": ""},
+    ],
+)
+def test_receive_endpoint_rejects_browser_requests_before_transfer_processing(
+    browser_guard_receive_case, monkeypatch, browser_headers
+):
+    from starlette.requests import Request
+    from starlette.testclient import TestClient
+    from unittest.mock import Mock
+
+    from agora_workbench.code_execution import object_transfer
+
+    server, body, headers = browser_guard_receive_case
+    app = server.mcp.http_app(transport="streamable-http")
+    server._add_custom_endpoints(app)
+    for middleware, kwargs in server._create_middleware():
+        app.add_middleware(middleware, **kwargs)
+
+    with TestClient(app, base_url="http://localhost") as client:
+        stream = Mock(side_effect=AssertionError("Browser requests must not read the body"))
+        staging = Mock(side_effect=AssertionError("Browser requests must not create staging files"))
+        streaming_receiver = Mock(side_effect=AssertionError("Browser requests must not start a v2 transfer"))
+        monkeypatch.setattr(Request, "stream", stream)
+        monkeypatch.setattr(tempfile, "mkdtemp", staging)
+        monkeypatch.setattr(object_transfer, "receive_streaming_transfer", streaming_receiver)
+        response = client.post(
+            "/object-transfer/receive",
+            content=body,
+            headers={**headers, **browser_headers},
+        )
+
+    assert response.status_code == 403
+    stream.assert_not_called()
+    staging.assert_not_called()
+    streaming_receiver.assert_not_called()
+    server.session_manager.list_sessions.assert_not_called()
+    server.session_manager.get_session.assert_not_called()
+    server.session_manager.execute_code_for_session.assert_not_awaited()
+    server.activity_publisher.publish_nowait.assert_not_called()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("content_type", [None, "text/plain", "application/json"])
+@pytest.mark.parametrize(
+    ("require_bearer", "bearer", "session_owner", "expected_status"),
+    [
+        (False, None, "dev-user@dev-tenant", 200),
+        (True, None, "dev-user@dev-tenant", 401),
+        (True, "test-token", "dev-user@dev-tenant", 200),
+        (False, None, "other-user@dev-tenant", 403),
+    ],
+)
+def test_receive_endpoint_preserves_server_transfers_auth_and_ownership(
+    browser_guard_receive_case, content_type, require_bearer, bearer, session_owner, expected_status
+):
+    from starlette.testclient import TestClient
+
+    server, body, headers = browser_guard_receive_case
+    server.auth_config.require_authorization_header = require_bearer
+    server.session_manager.get_session.return_value.user_identity = session_owner
+    payload = json.loads(body)
+    if expected_status == 403:
+        payload["session_id"] = "session-1"
+    if content_type is not None:
+        headers["Content-Type"] = content_type
+    else:
+        headers.pop("Content-Type")
+    if content_type != "application/json":
+        expected_status = 415
+    if bearer is not None:
+        headers["Authorization"] = f"Bearer {bearer}"
+    app = server.mcp.http_app(transport="streamable-http")
+    server._add_custom_endpoints(app)
+    for middleware, kwargs in server._create_middleware():
+        app.add_middleware(middleware, **kwargs)
+
+    with TestClient(app, base_url="http://localhost") as client:
+        response = client.post(
+            "/object-transfer/receive", content=json.dumps(payload, separators=(",", ":")).encode(), headers=headers
+        )
+
+    assert response.status_code == expected_status, response.text
+    if expected_status == 200:
+        assert response.json()["success"] is True
+        server.session_manager.execute_code_for_session.assert_awaited_once()
+    else:
+        server.session_manager.execute_code_for_session.assert_not_awaited()
+        server.activity_publisher.publish_nowait.assert_not_called()
+
+
 @pytest.mark.unit
 def test_streaming_receive_endpoint_uses_versioned_incremental_path(tmp_path, monkeypatch):
     from starlette.testclient import TestClient
@@ -617,7 +641,13 @@ def test_streaming_receive_endpoint_uses_versioned_incremental_path(tmp_path, mo
     from .. import server as server_module
 
     server = CodeExecutionServer(
-        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
+        server_config=ServerConfig(
+            name="test",
+            type="uv",
+            description="Test",
+            dependency_file="# Test",
+            allow_unauthenticated_object_transfer=True,
+        ),
         auth_config=create_noop_auth_config(),
         working_dir=tmp_path,
     )
@@ -667,10 +697,7 @@ def test_streaming_receive_endpoint_uses_versioned_incremental_path(tmp_path, mo
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("streaming_transfer", [True, False])
-def test_receive_endpoint_rejects_unsafe_correlation_metadata_without_disclosure(
-    tmp_path, monkeypatch, caplog, streaming_transfer
-):
+def test_receive_endpoint_rejects_unsafe_correlation_metadata_without_disclosure(tmp_path, monkeypatch, caplog):
     from starlette.testclient import TestClient
     from unittest.mock import MagicMock
 
@@ -680,7 +707,13 @@ def test_receive_endpoint_rejects_unsafe_correlation_metadata_without_disclosure
     from .. import server as server_module
 
     server = CodeExecutionServer(
-        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
+        server_config=ServerConfig(
+            name="test",
+            type="uv",
+            description="Test",
+            dependency_file="# Test",
+            allow_unauthenticated_object_transfer=True,
+        ),
         auth_config=create_noop_auth_config(),
         working_dir=tmp_path,
     )
@@ -692,34 +725,22 @@ def test_receive_endpoint_rejects_unsafe_correlation_metadata_without_disclosure
     query_secret = "top-" + "secret"
     unsafe_source = f"https://user:password@example.com/source?sig={query_secret}"
     metadata = {"source_server": unsafe_source, "transfer_id": "transfer-1"}
-    headers = {"Content-Type": "application/json"}
-    if streaming_transfer:
-        headers.update(
-            {
-                STREAMING_TRANSFER_VERSION_HEADER: STREAMING_TRANSFER_VERSION,
-                STREAMING_TRANSFER_INFO_HEADER: encode_streaming_transfer_info(
-                    variable_name="received",
-                    session_id="session-1",
-                    metadata=metadata,
-                    size_bytes=len(data),
-                    checksum_sha256=hashlib.sha256(data).hexdigest(),
-                ),
-            }
-        )
-        content = (
-            _streaming_envelope(data)
-            .replace(b'"value"', b'"received"', 1)
-            .replace(b'"metadata":{}', b'"metadata":' + json.dumps(metadata, separators=(",", ":")).encode())
-        )
-    else:
-        content = json.dumps(
-            {
-                "variable_name": "received",
-                "session_id": "session-1",
-                "metadata": metadata,
-                "data": base64.b64encode(data).decode(),
-            }
-        ).encode()
+    headers = {
+        "Content-Type": "application/json",
+        STREAMING_TRANSFER_VERSION_HEADER: STREAMING_TRANSFER_VERSION,
+        STREAMING_TRANSFER_INFO_HEADER: encode_streaming_transfer_info(
+            variable_name="received",
+            session_id="session-1",
+            metadata=metadata,
+            size_bytes=len(data),
+            checksum_sha256=hashlib.sha256(data).hexdigest(),
+        ),
+    }
+    content = (
+        _streaming_envelope(data)
+        .replace(b'"value"', b'"received"', 1)
+        .replace(b'"metadata":{}', b'"metadata":' + json.dumps(metadata, separators=(",", ":")).encode())
+    )
 
     app = server.mcp.http_app(transport="streamable-http")
     server._add_custom_endpoints(app)
@@ -735,96 +756,76 @@ def test_receive_endpoint_rejects_unsafe_correlation_metadata_without_disclosure
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("version", ["3", "future", "2 "])
-def test_receive_endpoint_rejects_unknown_explicit_protocol_version_before_legacy_parse(tmp_path, monkeypatch, version):
+@pytest.mark.parametrize("version", [None, "", "1", "3", "future", "2 "])
+def test_receive_endpoint_requires_v2_before_transfer_processing(browser_guard_receive_case, monkeypatch, version):
     from starlette.testclient import TestClient
     from starlette.requests import Request
+    from unittest.mock import Mock
 
-    from ..auth import create_noop_auth_config
-    from ..code_execution_models import ServerConfig
-    from ..server import CodeExecutionServer
-
-    json_called = False
-
-    async def fail_if_json_called(_request):
-        nonlocal json_called
-        json_called = True
-        raise AssertionError("unknown versions must not materialize the request body")
-
-    monkeypatch.setattr(Request, "json", fail_if_json_called)
-    server = CodeExecutionServer(
-        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
-        auth_config=create_noop_auth_config(),
-        working_dir=tmp_path,
-    )
+    server, body, headers = browser_guard_receive_case
+    if version is None:
+        headers.pop(STREAMING_TRANSFER_VERSION_HEADER)
+    else:
+        headers[STREAMING_TRANSFER_VERSION_HEADER] = version
     app = server.mcp.http_app(transport="streamable-http")
     server._add_custom_endpoints(app)
 
     with TestClient(app) as client:
+        stream = Mock(side_effect=AssertionError("Unsupported versions must not read the body"))
+        staging = Mock(side_effect=AssertionError("Unsupported versions must not create staging files"))
+        monkeypatch.setattr(Request, "stream", stream)
+        monkeypatch.setattr(tempfile, "mkdtemp", staging)
         response = client.post(
             "/object-transfer/receive",
-            content=b"not a legacy JSON body",
-            headers={STREAMING_TRANSFER_VERSION_HEADER: version},
+            content=body,
+            headers=headers,
         )
 
     assert response.status_code == 400
-    assert response.json() == {"success": False, "error": "Unsupported object transfer version."}
-    assert not json_called
+    assert response.json() == {
+        "success": False,
+        "error": "Object transfer requires X-Agora-Object-Transfer-Version: 2.",
+    }
+    stream.assert_not_called()
+    staging.assert_not_called()
+    server.session_manager.get_session.assert_not_called()
+    server.session_manager.execute_code_for_session.assert_not_awaited()
+    server.activity_publisher.publish_nowait.assert_not_called()
 
 
 @pytest.mark.unit
-def test_receive_endpoint_without_version_header_streams_legacy_without_request_json(tmp_path, monkeypatch):
+@pytest.mark.parametrize("info", [None, "invalid"])
+def test_receive_endpoint_requires_v2_metadata_before_body(browser_guard_receive_case, monkeypatch, info):
     from starlette.testclient import TestClient
     from starlette.requests import Request
-    from unittest.mock import AsyncMock, MagicMock
+    from unittest.mock import Mock
 
-    from ..auth import create_noop_auth_config
-    from ..code_execution_models import ServerConfig
-    from ..server import CodeExecutionServer
-    from .. import server as server_module
-
-    async def fail_if_json_called(_request):
-        raise AssertionError("legacy v1 must not materialize request.json")
-
-    monkeypatch.setattr(Request, "json", fail_if_json_called)
-    server = CodeExecutionServer(
-        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
-        auth_config=create_noop_auth_config(),
-        working_dir=tmp_path,
-    )
-    session = MagicMock(session_id="session-1", user_identity="user@example.com")
-    server.session_manager = MagicMock()
-    server.session_manager.get_session.return_value = session
-    server.session_manager.execute_code_for_session = AsyncMock(return_value=("", "", True, [], []))
-    server.activity_publisher = MagicMock()
-    monkeypatch.setattr(server_module, "get_current_user_identity", lambda: "user@example.com")
+    server, body, headers = browser_guard_receive_case
+    if info is None:
+        headers.pop(STREAMING_TRANSFER_INFO_HEADER)
+    else:
+        headers[STREAMING_TRANSFER_INFO_HEADER] = info
     app = server.mcp.http_app(transport="streamable-http")
     server._add_custom_endpoints(app)
-    data = dill.dumps({"value": 1})
-    body = json.dumps(
-        {
-            "variable_name": "received",
-            "data": base64.b64encode(data).decode(),
-            "metadata": {"source_server": "source", "transfer_id": "transfer-1"},
-            "session_id": "session-1",
-        },
-        separators=(",", ":"),
-    ).encode()
 
     with TestClient(app) as client:
-        response = client.post("/object-transfer/receive", content=body)
+        stream = Mock(side_effect=AssertionError("Missing or invalid metadata must not read the body"))
+        staging = Mock(side_effect=AssertionError("Missing or invalid metadata must not create staging files"))
+        monkeypatch.setattr(Request, "stream", stream)
+        monkeypatch.setattr(tempfile, "mkdtemp", staging)
+        response = client.post("/object-transfer/receive", content=body, headers=headers)
 
-    assert response.status_code == 200
-    assert response.json()["size_bytes"] == len(data)
-    server.session_manager.execute_code_for_session.assert_awaited_once()
+    assert response.status_code == 400
+    assert response.json() == {"success": False, "error": "Invalid streaming transfer metadata."}
+    stream.assert_not_called()
+    staging.assert_not_called()
+    server.session_manager.get_session.assert_not_called()
+    server.session_manager.execute_code_for_session.assert_not_awaited()
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("streaming_transfer", [False, True])
 @pytest.mark.parametrize("replacement_kind", ["regular", "symlink"])
-def test_receive_endpoint_rejects_staging_replacement_before_kernel_read(
-    tmp_path, monkeypatch, streaming_transfer, replacement_kind
-):
+def test_receive_endpoint_rejects_staging_replacement_before_kernel_read(tmp_path, monkeypatch, replacement_kind):
     from starlette.testclient import TestClient
     from unittest.mock import AsyncMock, MagicMock
 
@@ -834,7 +835,13 @@ def test_receive_endpoint_rejects_staging_replacement_before_kernel_read(
     from .. import server as server_module
 
     server = CodeExecutionServer(
-        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
+        server_config=ServerConfig(
+            name="test",
+            type="uv",
+            description="Test",
+            dependency_file="# Test",
+            allow_unauthenticated_object_transfer=True,
+        ),
         auth_config=create_noop_auth_config(),
         working_dir=tmp_path,
     )
@@ -852,7 +859,7 @@ def test_receive_endpoint_rejects_staging_replacement_before_kernel_read(
         staged_path.rename(original_path)
         attacker_payload = dill.dumps({"attacker": True})
         if replacement_kind == "symlink":
-            attacker_path = tmp_path / f"attacker-{streaming_transfer}.pkl"
+            attacker_path = tmp_path / "attacker.pkl"
             attacker_path.write_bytes(attacker_payload)
             staged_path.symlink_to(attacker_path)
             captured["attacker_path"] = attacker_path
@@ -869,38 +876,25 @@ def test_receive_endpoint_rejects_staging_replacement_before_kernel_read(
     server.session_manager.execute_code_for_session = AsyncMock(side_effect=replace_before_kernel_read)
     data = dill.dumps({"trusted": True})
     metadata = {"source_server": "source", "transfer_id": "transfer-1"}
-    headers = {"Content-Type": "application/json"}
-    if streaming_transfer:
-        headers.update(
-            {
-                STREAMING_TRANSFER_VERSION_HEADER: STREAMING_TRANSFER_VERSION,
-                STREAMING_TRANSFER_INFO_HEADER: encode_streaming_transfer_info(
-                    variable_name="received",
-                    session_id="session-1",
-                    metadata=metadata,
-                    size_bytes=len(data),
-                    checksum_sha256=hashlib.sha256(data).hexdigest(),
-                ),
-            }
+    headers = {
+        "Content-Type": "application/json",
+        STREAMING_TRANSFER_VERSION_HEADER: STREAMING_TRANSFER_VERSION,
+        STREAMING_TRANSFER_INFO_HEADER: encode_streaming_transfer_info(
+            variable_name="received",
+            session_id="session-1",
+            metadata=metadata,
+            size_bytes=len(data),
+            checksum_sha256=hashlib.sha256(data).hexdigest(),
+        ),
+    }
+    content = (
+        _streaming_envelope(data)
+        .replace(b'"value"', b'"received"', 1)
+        .replace(
+            b'"metadata":{}',
+            b'"metadata":' + json.dumps(metadata, separators=(",", ":")).encode() + b',"session_id":"session-1"',
         )
-        content = (
-            _streaming_envelope(data)
-            .replace(b'"value"', b'"received"', 1)
-            .replace(
-                b'"metadata":{}',
-                b'"metadata":' + json.dumps(metadata, separators=(",", ":")).encode() + b',"session_id":"session-1"',
-            )
-        )
-    else:
-        content = json.dumps(
-            {
-                "variable_name": "received",
-                "session_id": "session-1",
-                "metadata": metadata,
-                "data": base64.b64encode(data).decode(),
-            },
-            separators=(",", ":"),
-        ).encode()
+    )
 
     app = server.mcp.http_app(transport="streamable-http")
     server._add_custom_endpoints(app)
@@ -930,50 +924,12 @@ def test_receive_endpoint_rejects_staging_replacement_before_kernel_read(
 
 
 @pytest.mark.unit
-def test_legacy_endpoint_rejects_declared_oversized_body_before_streaming(tmp_path, monkeypatch):
-    from starlette.testclient import TestClient
-    from starlette.requests import Request
-
-    from ..auth import create_noop_auth_config
-    from ..code_execution_models import ServerConfig
-    from ..server import CodeExecutionServer
-
-    stream_called = False
-
-    async def fail_if_streamed(_request):
-        nonlocal stream_called
-        stream_called = True
-        raise AssertionError("declared oversized body must not be consumed")
-        yield b""
-
-    monkeypatch.setattr(Request, "stream", fail_if_streamed)
-    server = CodeExecutionServer(
-        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
-        auth_config=create_noop_auth_config(),
-        working_dir=tmp_path,
-    )
-    app = server.mcp.http_app(transport="streamable-http")
-    server._add_custom_endpoints(app)
-
-    with TestClient(app) as client:
-        response = client.post(
-            "/object-transfer/receive",
-            content=b"x",
-            headers={"Content-Length": str(MAX_TRANSFER_BODY_BYTES + 1)},
-        )
-
-    assert response.status_code == 413
-    assert not stream_called
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize("failure_point", ["lstat", "open", "fstat"])
-def test_receive_endpoint_cleans_private_stage_when_initialization_fails(tmp_path, monkeypatch, failure_point):
+def test_receive_endpoint_cleans_private_stage_when_initialization_fails(
+    tmp_path, monkeypatch, failure_point, browser_guard_receive_case
+):
     from starlette.testclient import TestClient
 
-    from ..auth import create_noop_auth_config
-    from ..code_execution_models import ServerConfig
-    from ..server import CodeExecutionServer
     from .. import server as server_module
 
     created: list[Path] = []
@@ -1011,16 +967,14 @@ def test_receive_endpoint_cleans_private_stage_when_initialization_fails(tmp_pat
     monkeypatch.setattr(Path, "lstat", fail_lstat)
     monkeypatch.setattr(server_module.os, "open", fail_open)
     monkeypatch.setattr(server_module.os, "fstat", fail_fstat)
-    server = CodeExecutionServer(
-        server_config=ServerConfig(name="test", type="uv", description="Test", dependency_file="# Test"),
-        auth_config=create_noop_auth_config(),
-        working_dir=tmp_path,
-    )
+    server, body, headers = browser_guard_receive_case
     app = server.mcp.http_app(transport="streamable-http")
     server._add_custom_endpoints(app)
+    for middleware, kwargs in server._create_middleware():
+        app.add_middleware(middleware, **kwargs)
 
-    with TestClient(app, raise_server_exceptions=False) as client:
-        response = client.post("/object-transfer/receive", content=b'{"variable_name":"value","data":""}')
+    with TestClient(app, base_url="http://localhost", raise_server_exceptions=False) as client:
+        response = client.post("/object-transfer/receive", content=body, headers=headers)
 
     assert response.status_code == 500
     assert len(created) == 1
@@ -1029,7 +983,7 @@ def test_receive_endpoint_cleans_private_stage_when_initialization_fails(tmp_pat
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_legacy_receiver_disconnect_cleans_partial(tmp_path):
+async def test_streaming_receiver_disconnect_cleans_partial(tmp_path):
     from starlette.requests import ClientDisconnect
 
     destination = tmp_path / "received.pkl"
@@ -1039,9 +993,11 @@ async def test_legacy_receiver_disconnect_cleans_partial(tmp_path):
         raise ClientDisconnect()
 
     with pytest.raises(ClientDisconnect):
-        await receive_legacy_streaming_transfer(
+        await receive_streaming_transfer(
             disconnected_body(),
             destination,
+            expected_size=1,
+            expected_sha256=hashlib.sha256(b"a").hexdigest(),
             options=TransferOptions(),
             context=RequestContext(),
         )
@@ -1053,6 +1009,64 @@ async def test_legacy_receiver_disconnect_cleans_partial(tmp_path):
 # ---------------------------------------------------------------------------
 # ServerPublisher tests
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session_id", ["", "session-1"], ids=["automatic-session", "explicit-session"])
+async def test_v2_publisher_round_trips_through_receive_endpoint(
+    browser_guard_receive_case, tmp_path, monkeypatch, session_id
+):
+    from unittest.mock import AsyncMock
+
+    import httpx
+
+    from agora_workbench.code_execution.data_access.publishers import ServerPublisher
+
+    server, _body, _headers = browser_guard_receive_case
+    namespace = {}
+
+    async def load_in_kernel(*, code, **_kwargs):
+        exec(code, namespace)
+        return "", "", True, [], []
+
+    server.session_manager.execute_code_for_session = AsyncMock(side_effect=load_in_kernel)
+    app = server.mcp.http_app(transport="streamable-http")
+    server._add_custom_endpoints(app)
+    for middleware, kwargs in server._create_middleware():
+        app.add_middleware(middleware, **kwargs)
+
+    expected = {"values": list(range(10)), "label": "round trip"}
+    source = tmp_path / "source.pkl"
+    source.write_bytes(ObjectSerializer.serialize(expected))
+    publisher = ServerPublisher(server_name="test", target_url="http://127.0.0.1")
+    publisher._user_token = "test-token"
+    publisher._source_server = "source"
+    publisher._transfer_id = "roundtrip-1"
+    client_class = httpx.AsyncClient
+
+    def in_process_client(**kwargs):
+        return client_class(transport=httpx.ASGITransport(app=app), **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", in_process_client)
+    async with app.router.lifespan_context(app):
+        result = await publisher.publish(
+            local_path=source,
+            name="received",
+            session_id=session_id,
+            options=TransferOptions(chunk_size=7),
+        )
+
+    assert namespace["received"] == expected
+    assert "Injected 'received' into test kernel" in result
+    server.session_manager.execute_code_for_session.assert_awaited_once()
+    if session_id:
+        server.session_manager.list_sessions.assert_not_called()
+    else:
+        server.session_manager.list_sessions.assert_called_once()
+    activity = server.activity_publisher.publish_nowait.call_args.args[0]
+    assert activity["source_server"] == "source"
+    assert activity["transfer_id"] == "roundtrip-1"
 
 
 class TestServerPublisher:
