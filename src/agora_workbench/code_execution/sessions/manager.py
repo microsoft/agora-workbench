@@ -2518,6 +2518,53 @@ class SessionManager:
         finally:
             await resource_operation.__aexit__(None, None, None)
 
+    async def get_compiler_flags_for_session(self, session_id: str) -> int:
+        """Read an idle kernel's compiler state without running submitted code."""
+        async with self.session_resource_operation(session_id):
+            async with self._kernel_execution_lock(session_id):
+                running_job_id = self._get_running_job_for_session(session_id)
+                if running_job_id:
+                    raise ValueError(f"Session busy — job {running_job_id} is still running")
+                kernel = self._kernels.get(session_id)
+                if kernel is None or not await self._kernel_process_is_alive(kernel[0]):
+                    return 0
+                _, kc = kernel
+                msg_id = kc.execute(
+                    "",
+                    silent=True,
+                    store_history=False,
+                    allow_stdin=False,
+                    user_expressions={"compiler_flags": "__import__('IPython').get_ipython().compile.flags"},
+                )
+                try:
+                    async with asyncio.timeout(_EXECUTE_REPLY_TIMEOUT_S):
+                        while True:
+                            message = await kc.get_iopub_msg(timeout=_EXECUTE_REPLY_TIMEOUT_S)
+                            if (
+                                message.get("parent_header", {}).get("msg_id") == msg_id
+                                and message.get("msg_type") == "status"
+                                and message.get("content", {}).get("execution_state") == "idle"
+                            ):
+                                break
+                        reply = await _get_execute_reply(kc, msg_id)
+                except (queue.Empty, TimeoutError) as exc:
+                    raise ValueError("Unable to read the execution kernel's compiler state.") from exc
+                if reply is None or _execute_reply_failure(reply) is not None:
+                    raise ValueError("Unable to read the execution kernel's compiler state.")
+                expression = reply.get("user_expressions", {}).get("compiler_flags", {})
+                text = expression.get("data", {}).get("text/plain", "")
+                if (
+                    expression.get("status") != "ok"
+                    or not isinstance(text, str)
+                    or len(text) > 10
+                    or not text.isdecimal()
+                ):
+                    raise ValueError("Invalid execution kernel compiler state.")
+                flags = int(text)
+                if flags > 0x7FFFFFFF:
+                    raise ValueError("Invalid execution kernel compiler state.")
+                return flags
+
     async def execute_code_for_session(
         self, session_id: str, code: str, timeout: float, working_dir: Optional[str] = None
     ) -> Tuple[str, str, bool, list[dict], list[dict]]:

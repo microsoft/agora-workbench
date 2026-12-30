@@ -1,5 +1,6 @@
 """Tests for code validation / filesystem screening in CodeExecutionServer."""
 
+import __future__
 import ast
 import asyncio
 import json
@@ -54,6 +55,22 @@ class TestBasicValidation:
         ok, msg = server.validate_code('print("hello")')
         assert ok is True
         assert msg is None
+
+    def test_future_flags_do_not_skip_compilation(self):
+        flags = __future__.barry_as_FLUFL.compiler_flag | ast.PyCF_ONLY_AST
+        tree = syntax_validation.parse_code("assert 1 <> 2", future_flags=flags)
+        assert isinstance(tree, ast.Module)
+        with pytest.raises(SyntaxError, match="outside function"):
+            syntax_validation.parse_code("return 1", future_flags=flags)
+
+    def test_future_flags_preserve_target_version(self):
+        python = shutil.which("python3.11")
+        if python is None:
+            pytest.skip("Python 3.11 is not installed")
+        with pytest.raises(SyntaxError):
+            syntax_validation.parse_code(
+                "type Alias = int\nassert 1 <> 2", python, __future__.barry_as_FLUFL.compiler_flag
+            )
 
     def test_large_hex_integer_accepted(self, server):
         code = "value = 0x" + "f" * 4096
@@ -539,6 +556,21 @@ class TestPublicExecutionValidation:
         assert payload["success"] is True
         session.data_manager.get_cache_path.assert_awaited_once_with("<blob>example</blob>")
         assert "<blob>example</blob>" not in kernel.await_args.kwargs["code"]
+
+    async def test_session_future_grammar_resolves_assets(self, server, public_execution, monkeypatch):
+        flags = __future__.barry_as_FLUFL.compiler_flag
+        monkeypatch.setattr(server.session_manager, "get_compiler_flags_for_session", AsyncMock(return_value=flags))
+        execute, session, kernel = public_execution
+
+        payload = json.loads(await execute(None, "assert 1 <> 2\npath = '<blob>example</blob>'"))
+
+        assert payload["success"] is True, payload.get("error")
+        session.data_manager.get_cache_path.assert_awaited_once_with("<blob>example</blob>")
+        assert "<blob>example</blob>" not in kernel.await_args.kwargs["code"]
+        assert "1 <> 2" in kernel.await_args.kwargs["code"]
+        ok, error = server.validate_code("assert 1 <> 2")
+        assert ok is False
+        assert "SyntaxError" in error
 
     @pytest.mark.parametrize(
         "code",

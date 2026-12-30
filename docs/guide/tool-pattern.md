@@ -134,6 +134,11 @@ def parse_molecule(smiles: str) -> dict:
     ranges needed for replacements, including literals inside f-string expressions,
     are recovered inside the same limited worker. Unknown AST node kinds reuse a
     fallback class within each decode rather than allocating one class per node.
+    Follow-up executions use the current kernel's active `__future__` flags;
+    these are read with a bounded, silent request without executing submitted
+    code, and do not carry over to another session or a restarted kernel. Only
+    target-supported future flags are forwarded to the bounded parser, not
+    unrelated IPython compiler options.
     Async execution runs validation in a worker thread so interpreter checks do
     not block the server's event loop. This is static policy screening, not an
     operating-system sandbox.

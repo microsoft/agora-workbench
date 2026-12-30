@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 from collections import deque
+from contextvars import ContextVar
 from typing import Any, Awaitable, Callable, Iterable, Optional, TYPE_CHECKING
 
 from fastapi import HTTPException
@@ -25,7 +26,7 @@ from .code_extraction import (
     insert_asset_preamble,
     replace_literals_in_source,
 )
-from .sessions import get_current_user_identity, set_current_session
+from .sessions import get_current_session_id, get_current_user_identity, set_current_session
 from .syntax_validation import parse_code
 
 if TYPE_CHECKING:
@@ -34,6 +35,7 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 
 _MAX_AGENT_FAILED_TOOL_CALLS = 8
+_VALIDATION_FUTURE_FLAGS: ContextVar[int] = ContextVar("validation_future_flags", default=0)
 
 
 # block file system calls that agent might use to cross session isolation boundary
@@ -307,11 +309,37 @@ def _absolute_path_error(val: str, allowed_prefixes: "tuple[str, ...]") -> str:
     )
 
 
+async def _run_validation(server: "CodeExecutionServer", validate: Callable, *args):
+    """Snapshot kernel grammar without changing synchronous subclass hooks."""
+    session_id = get_current_session_id()
+    flags = 0
+    if session_id is not None:
+        try:
+            flags = await server.session_manager.get_compiler_flags_for_session(session_id)
+        except ValueError:
+            raise
+        except Exception as exc:
+            LOGGER.warning("Unable to read kernel compiler state", exc_info=True)
+            raise ValueError("Unable to read the execution kernel's compiler state.") from exc
+    token = _VALIDATION_FUTURE_FLAGS.set(flags)
+    try:
+        return await asyncio.to_thread(validate, *args)
+    finally:
+        _VALIDATION_FUTURE_FLAGS.reset(token)
+
+
+async def validate_code_async(server: "CodeExecutionServer", code: str) -> tuple[bool, Optional[str]]:
+    try:
+        return await _run_validation(server, server.validate_code, code)
+    except ValueError as exc:
+        return False, str(exc)
+
+
 def _parse_code_for_validation(server: "CodeExecutionServer", code: str) -> ast.Module:
     if not code or not code.strip():
         raise ValueError("Code cannot be empty")
     try:
-        return parse_code(code, server._python_executable)
+        return parse_code(code, server._python_executable, _VALIDATION_FUTURE_FLAGS.get())
     except SyntaxError as exc:
         raise ValueError(
             f"Code must be valid Python. SyntaxError: {exc}. IPython magics and shell escapes are not supported."
@@ -1579,7 +1607,7 @@ def build_tool(server: "CodeExecutionServer") -> "Callable[..., Awaitable[str]]"
             # Single-pass extraction: refs is the deduplicated list,
             # all_occurrences maps each value to every matching AST node,
             # code_names is the set of all identifiers in user code.
-            tree = await asyncio.to_thread(_parse_code_for_validation, server, code)
+            tree = await _run_validation(server, _parse_code_for_validation, server, code)
             refs, all_occurrences, code_names = await asyncio.to_thread(extract_references, tree)
 
             preamble_lines: list[str] = []

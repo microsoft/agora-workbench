@@ -141,6 +141,85 @@ async def test_public_asset_resolution_preserves_future_annotations(test_server,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("execution_mode", ["sync", "async_only", "adaptive"])
+@pytest.mark.parametrize("first_fails", [False, True])
+async def test_public_execution_preserves_session_future_grammar(test_server, monkeypatch, execution_mode, first_fails):
+    monkeypatch.setattr(test_server.server_config, "execution_mode", execution_mode)
+    monkeypatch.setattr(test_server.server_config, "promotion_threshold_s", 0.01)
+    session_id = test_server.session_manager.create_session(
+        data={},
+        user_identity="test-user-oid@test-tenant-id",
+        user_token="fresh-token",
+        token_claims={"oid": "test-user-oid", "tid": "test-tenant-id"},
+    )
+    fresh_id = None
+    execute = execution_defaults.build_tool(test_server)
+
+    async def submit(code, execution_session_id=session_id):
+        set_current_user_identity("test-user-oid@test-tenant-id")
+        set_current_request_token("fresh-token")
+        set_current_token_claims({"oid": "test-user-oid", "tid": "test-tenant-id"})
+        payload = json.loads(
+            await execute(
+                ctx=SimpleNamespace(session_id=None),
+                execution_session_id=execution_session_id,
+                code=code,
+                timeout=10,
+            )
+        )
+        if "job_id" in payload:
+            payload = await test_server.session_manager.await_background_job(payload["job_id"])
+        return payload
+
+    try:
+        initial_code = "from __future__ import barry_as_FLUFL"
+        if first_fails:
+            initial_code += "\nraise ValueError('expected')"
+        initial = await submit(initial_code)
+        assert initial["success"] is not first_fails, initial.get("error")
+        native = await test_server.session_manager.execute_code_for_session(session_id, "print(1 <> 2)", timeout=10)
+        assert native[2] is True, native[1]
+        assert native[0].strip() == "True"
+
+        follow_up = await submit("print(1 <> 2)")
+        assert follow_up["success"] is True, follow_up.get("error")
+        assert follow_up["stdout"].strip() == "True"
+
+        blocked = await submit("assert 1 <> 2\nimport os\nos.listdir('.')")
+        assert blocked["success"] is False
+        assert "not allowed" in blocked["error"]
+        incompatible = await submit("print(1 != 2)")
+        assert incompatible["success"] is False
+        assert "SyntaxError" in incompatible["error"]
+
+        fresh_id = test_server.session_manager.create_session(
+            data={},
+            user_identity="test-user-oid@test-tenant-id",
+            user_token="fresh-token",
+            token_claims={"oid": "test-user-oid", "tid": "test-tenant-id"},
+        )
+        fresh = await submit("print(1 <> 2)", fresh_id)
+        assert fresh["success"] is False
+        assert "SyntaxError" in fresh["error"]
+
+        await test_server.session_manager._shutdown_kernel(session_id)
+        restarted = await submit("print(1 <> 2)")
+        assert restarted["success"] is False
+        assert "SyntaxError" in restarted["error"]
+        normal = await submit("print(1 != 2)")
+        assert normal["success"] is True, normal.get("error")
+        assert normal["stdout"].strip() == "True"
+    finally:
+        set_current_session(None)
+        set_current_user_identity(None)
+        set_current_request_token(None)
+        set_current_token_claims(None)
+        await test_server.session_manager.aclose_session(session_id)
+        if fresh_id is not None:
+            await test_server.session_manager.aclose_session(fresh_id)
+
+
+@pytest.mark.asyncio
 async def test_execute_code_holds_session_resources_through_asset_resolution(test_server, tmp_path):
     session_id = test_server.session_manager.create_session(
         data={},

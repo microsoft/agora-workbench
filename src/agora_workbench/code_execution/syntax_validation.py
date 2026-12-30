@@ -4,6 +4,7 @@ This file is also run directly by kernel interpreters, so it must remain
 stdlib-only and compatible with Python 3.6+.
 """
 
+import __future__
 import ast
 import json
 import subprocess
@@ -24,9 +25,23 @@ def _limit_validation_memory(budget):
     resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
 
 
-def _parse_and_compile(code):
-    tree = ast.parse(code)
-    compile(tree, "<unknown>", "exec", flags=getattr(ast, "PyCF_ALLOW_TOP_LEVEL_AWAIT", 0), dont_inherit=True)
+def _parse_and_compile(code, future_flags=0):
+    supported_flags = 0
+    for feature in __future__.all_feature_names:
+        supported_flags |= getattr(__future__, feature).compiler_flag
+    future_flags &= supported_flags
+    tree = (
+        compile(code, "<unknown>", "exec", flags=ast.PyCF_ONLY_AST | future_flags, dont_inherit=True)
+        if future_flags
+        else ast.parse(code)
+    )
+    compile(
+        tree,
+        "<unknown>",
+        "exec",
+        flags=future_flags | getattr(ast, "PyCF_ALLOW_TOP_LEVEL_AWAIT", 0),
+        dont_inherit=True,
+    )
     if tree.body and getattr(tree.body[0], "end_lineno", None) is None:
         _add_legacy_end_locations(tree, code)
     return tree
@@ -242,11 +257,18 @@ def _decode_tree(value):
     return decode(root)
 
 
-def parse_code(code: str, python_executable=None) -> ast.Module:
-    """Return a policy-walkable AST compiled by the configured interpreter."""
+def parse_code(code: str, python_executable=None, future_flags=0) -> ast.Module:
+    """Return a policy-walkable AST with the target interpreter's active future flags."""
     python_executable = sys.executable if python_executable is None else str(python_executable)
     result = subprocess.run(
-        [python_executable, "-I", "-S", str(Path(__file__).resolve()), str(_VALIDATION_MEMORY_LIMIT_BYTES)],
+        [
+            python_executable,
+            "-I",
+            "-S",
+            str(Path(__file__).resolve()),
+            str(_VALIDATION_MEMORY_LIMIT_BYTES),
+            str(future_flags),
+        ],
         input=code,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -268,7 +290,8 @@ def parse_code(code: str, python_executable=None) -> ast.Module:
 
 
 def _write_validation_response():
-    tree = _parse_and_compile(sys.stdin.buffer.read().decode("utf-8"))
+    future_flags = int(sys.argv[2]) if len(sys.argv) > 2 else 0
+    tree = _parse_and_compile(sys.stdin.buffer.read().decode("utf-8"), future_flags)
     sys.stdout.write(json.dumps({"tree": _encode_tree(tree)}))
 
 

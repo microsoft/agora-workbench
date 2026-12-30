@@ -1342,7 +1342,7 @@ class CodeExecutionServer(BaseMCPServer):
             CodeExecutionResult with stdout, stderr, return value, etc.
         """
         # Validate code
-        is_valid, error_msg = await asyncio.to_thread(self.validate_code, code)
+        is_valid, error_msg = await execution_defaults.validate_code_async(self, code)
         if not is_valid:
             return CodeExecutionResult(success=False, error=error_msg)
 
@@ -1387,7 +1387,7 @@ class CodeExecutionServer(BaseMCPServer):
         Returns:
             Dict with job_id/status/session_id
         """
-        is_valid, error_msg = await asyncio.to_thread(self.validate_code, code)
+        is_valid, error_msg = await execution_defaults.validate_code_async(self, code)
         if not is_valid:
             raise ValueError(error_msg)
 
@@ -1410,7 +1410,7 @@ class CodeExecutionServer(BaseMCPServer):
             dict (job handle with ``promoted=True``) when promoted to background.
         """
         # Validate and preprocess, matching the sync/background paths
-        is_valid, error_msg = await asyncio.to_thread(self.validate_code, code)
+        is_valid, error_msg = await execution_defaults.validate_code_async(self, code)
         if not is_valid:
             return CodeExecutionResult(success=False, error=error_msg)
 
