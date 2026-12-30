@@ -28,7 +28,7 @@ async def parallel_server(tmp_path, monkeypatch):
             auto_build=False,
             build_dir=tmp_path / "build",
         ),
-        auth_config=create_noop_auth_config(),
+        auth_config=create_noop_auth_config(default_user_id="test-user", default_tenant_id="test-tenant"),
         working_dir=tmp_path,
     )
     started = asyncio.Event()

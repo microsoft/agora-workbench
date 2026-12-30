@@ -16,7 +16,7 @@ from typing import Any, cast
 import pytest
 
 from agora_workbench.code_execution import CatalogIntegration, CodeExecutionServer, ServerConfig
-from agora_workbench.code_execution.auth import create_noop_auth_config
+from agora_workbench.code_execution.auth import create_entra_auth_config
 from agora_workbench.code_execution.data_access import manager as manager_module
 from agora_workbench.data_lake import (
     ArtifactMetadata,
@@ -178,7 +178,7 @@ async def test_local_public_surfaces_roundtrip_isolate_and_converge(tmp_path, mo
     )
     server = CodeExecutionServer(
         _server_config(tmp_path),
-        auth_config=create_noop_auth_config(),
+        auth_config=create_entra_auth_config(client_id="test-client-id", tenant_id="tenant"),
         catalog=integration,
     )
     session_manager = server.session_manager

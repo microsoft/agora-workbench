@@ -506,7 +506,7 @@ def _make_server_with_publishers(publishers):
             description="Test environment",
             dependency_file="# empty",
         ),
-        auth_config=create_noop_auth_config(),
+        auth_config=create_noop_auth_config(default_user_id="u", default_tenant_id="t"),
         publishers=publishers,
     )
 
