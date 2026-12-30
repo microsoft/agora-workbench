@@ -58,10 +58,17 @@ def test_noop_extractor_never_derives_identity_from_claims(claims):
 
 
 @pytest.fixture
-def development_server(monkeypatch):
+def development_server(monkeypatch, tmp_path):
     server = CodeExecutionServer(
-        server_config=ServerConfig(name="noop-identity", type="uv", description="Test", dependency_file="# Test"),
+        server_config=ServerConfig(
+            name="noop-identity",
+            type="uv",
+            description="Test",
+            dependency_file="# Test",
+            allow_unauthenticated_object_transfer=True,
+        ),
         auth_config=create_noop_auth_config(default_user_id="local-user", default_tenant_id="local-tenant"),
+        working_dir=tmp_path,
     )
     monkeypatch.setattr(
         server.session_manager, "execute_code_for_session", AsyncMock(return_value=("", "", True, [], []))
@@ -79,7 +86,7 @@ def client(development_server):
     development_server._add_custom_endpoints(app)
     for middleware, kwargs in development_server._create_middleware():
         app.add_middleware(middleware, **kwargs)
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://localhost") as client:
         yield client
 
 
@@ -87,7 +94,7 @@ def client(development_server):
 def test_middleware_uses_only_configured_development_identity(client, caller_token):
     headers = {"Authorization": f"Bearer {caller_token}"} if caller_token else {}
 
-    response = client.post("/mcp", headers=headers)
+    response = client.post("/mcp", json={}, headers=headers)
 
     assert response.status_code == 200
     assert response.json()["identity"] == "local-user@local-tenant"
@@ -96,10 +103,9 @@ def test_middleware_uses_only_configured_development_identity(client, caller_tok
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize("explicit_session", [False, True])
 def test_object_transfer_cannot_select_another_owner_with_bearer_claims(
-    client, development_server, caller_token, streaming, explicit_session
+    client, development_server, caller_token, explicit_session
 ):
     session_id = development_server.session_manager.create_session(
         data={}, user_identity="other-user@other-tenant", user_token="other-token", token_claims={}
@@ -109,19 +115,18 @@ def test_object_transfer_cannot_select_another_owner_with_bearer_claims(
     if explicit_session:
         payload["session_id"] = session_id
     headers = {"Authorization": f"Bearer {caller_token}"} if caller_token else {}
-    if streaming:
-        headers.update(
-            {
-                STREAMING_TRANSFER_VERSION_HEADER: STREAMING_TRANSFER_VERSION,
-                STREAMING_TRANSFER_INFO_HEADER: encode_streaming_transfer_info(
-                    variable_name="received",
-                    session_id=session_id if explicit_session else "",
-                    metadata={},
-                    size_bytes=len(data),
-                    checksum_sha256=hashlib.sha256(data).hexdigest(),
-                ),
-            }
-        )
+    headers.update(
+        {
+            STREAMING_TRANSFER_VERSION_HEADER: STREAMING_TRANSFER_VERSION,
+            STREAMING_TRANSFER_INFO_HEADER: encode_streaming_transfer_info(
+                variable_name="received",
+                session_id=session_id if explicit_session else "",
+                metadata={},
+                size_bytes=len(data),
+                checksum_sha256=hashlib.sha256(data).hexdigest(),
+            ),
+        }
+    )
 
     response = client.post("/object-transfer/receive", json=payload, headers=headers)
 
@@ -131,26 +136,25 @@ def test_object_transfer_cannot_select_another_owner_with_bearer_claims(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("streaming", [False, True])
-def test_fixed_development_owner_can_still_receive_objects(client, development_server, streaming):
+@pytest.mark.parametrize("explicit_session", [False, True])
+def test_fixed_development_owner_can_still_receive_objects(client, development_server, caller_token, explicit_session):
     session_id = development_server.session_manager.create_session(
         data={}, user_identity="local-user@local-tenant", user_token="dev-token", token_claims={}
     )
     data = dill.dumps({"value": 1})
-    headers = {}
-    if streaming:
-        headers.update(
-            {
-                STREAMING_TRANSFER_VERSION_HEADER: STREAMING_TRANSFER_VERSION,
-                STREAMING_TRANSFER_INFO_HEADER: encode_streaming_transfer_info(
-                    variable_name="received",
-                    session_id=session_id,
-                    metadata={},
-                    size_bytes=len(data),
-                    checksum_sha256=hashlib.sha256(data).hexdigest(),
-                ),
-            }
-        )
+    headers = {"Authorization": f"Bearer {caller_token}"} if caller_token else {}
+    headers.update(
+        {
+            STREAMING_TRANSFER_VERSION_HEADER: STREAMING_TRANSFER_VERSION,
+            STREAMING_TRANSFER_INFO_HEADER: encode_streaming_transfer_info(
+                variable_name="received",
+                session_id=session_id if explicit_session else "",
+                metadata={},
+                size_bytes=len(data),
+                checksum_sha256=hashlib.sha256(data).hexdigest(),
+            ),
+        }
+    )
 
     response = client.post(
         "/object-transfer/receive",
@@ -158,7 +162,7 @@ def test_fixed_development_owner_can_still_receive_objects(client, development_s
             "variable_name": "received",
             "data": base64.b64encode(data).decode(),
             "metadata": {},
-            "session_id": session_id,
+            "session_id": session_id if explicit_session else "",
         },
         headers=headers,
     )

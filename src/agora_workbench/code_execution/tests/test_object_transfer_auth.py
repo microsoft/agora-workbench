@@ -16,7 +16,7 @@ from starlette.requests import Request
 from starlette.testclient import TestClient
 
 from .. import CodeExecutionServer, ServerConfig
-from ..auth import AuthConfig, NoOpIdentityExtractor, TokenValidator, create_noop_auth_config
+from ..auth import AuthConfig, EntraIdentityExtractor, TokenValidator, create_noop_auth_config
 from ..auth.base import TokenValidationError
 from ..object_transfer import (
     STREAMING_TRANSFER_INFO_HEADER,
@@ -58,7 +58,7 @@ class _ValidatingTokens(TokenValidator):
 
 
 def _validating_auth():
-    return AuthConfig(token_validator=_ValidatingTokens(), identity_extractor=NoOpIdentityExtractor())
+    return AuthConfig(token_validator=_ValidatingTokens(), identity_extractor=EntraIdentityExtractor())
 
 
 def _server(tmp_path, auth_config, *, allow_unauthenticated=False):

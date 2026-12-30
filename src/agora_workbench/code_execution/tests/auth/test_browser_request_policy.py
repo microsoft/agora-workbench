@@ -17,7 +17,7 @@ from starlette.testclient import TestClient
 from agora_workbench.code_execution import CodeExecutionServer, ServerConfig
 from agora_workbench.code_execution.auth import (
     AuthConfig,
-    NoOpIdentityExtractor,
+    EntraIdentityExtractor,
     TokenValidationError,
     TokenValidator,
     create_noop_auth_config,
@@ -115,7 +115,7 @@ def test_programmatic_and_explicit_browser_clients_remain_supported(server, requ
 def test_validating_auth_allows_an_explicit_cross_origin_browser(server):
     server.auth_config = AuthConfig(
         token_validator=FixedTokenValidator(),
-        identity_extractor=NoOpIdentityExtractor(),
+        identity_extractor=EntraIdentityExtractor(),
         allowed_origins=("https://trusted.example",),
     )
     app, handler = _test_app(server)
@@ -276,7 +276,7 @@ def test_noop_browser_transfer_is_rejected_before_body_staging_or_kernel_access(
     ],
 )
 def test_transfer_requires_one_json_content_type_before_processing(make_server, monkeypatch, content_types):
-    server = make_server(AuthConfig(token_validator=FixedTokenValidator(), identity_extractor=NoOpIdentityExtractor()))
+    server = make_server(AuthConfig(token_validator=FixedTokenValidator(), identity_extractor=EntraIdentityExtractor()))
     app = _transfer_app(server)
     stream = MagicMock(side_effect=AssertionError("Must not read the body"))
     monkeypatch.setattr(Request, "stream", stream)
@@ -306,7 +306,7 @@ def test_json_transfer_preserves_native_clients_and_rejects_browser_origins(
     server = make_server(
         AuthConfig(
             token_validator=FixedTokenValidator(),
-            identity_extractor=NoOpIdentityExtractor(),
+            identity_extractor=EntraIdentityExtractor(),
             allowed_origins=("https://trusted.example",),
         )
     )
