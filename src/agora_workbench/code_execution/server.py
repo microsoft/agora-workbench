@@ -352,6 +352,7 @@ class CodeExecutionServer(BaseMCPServer):
 
         self.working_dir = working_dir
         self._python_executable: Optional[Path] = None
+        self._environment_init_lock = asyncio.Lock()
         self._environment_ready = False
         self._kernel_wildcard_exports: dict[str, set[str]] = {}
 
@@ -482,39 +483,40 @@ class CodeExecutionServer(BaseMCPServer):
     # ========================================================================
 
     async def _ensure_environment(self):
-        """Ensure the Python environment exists, build if necessary."""
-        if self._environment_ready:
-            return
+        """Initialize interpreter, metadata and assets once; interrupted attempts can retry."""
+        async with self._environment_init_lock:
+            if self._environment_ready:
+                return
 
-        config = self.server_config
+            config = self.server_config
 
-        expected_python = config.get_python_path()
-        build_marker = config.get_build_dir() / ".env_build_complete"
-        environment_complete = expected_python.exists() and (config.type != "uv" or build_marker.exists())
-        if environment_complete:
-            self._python_executable = expected_python
+            expected_python = config.get_python_path()
+            build_marker = config.get_build_dir() / ".env_build_complete"
+            environment_complete = expected_python.exists() and (config.type != "uv" or build_marker.exists())
+            if environment_complete:
+                self._python_executable = expected_python
+                LOGGER.info(f"Found existing environment: {self._python_executable}")
+            elif config.auto_build:
+                # Build environment if auto_build is enabled
+                LOGGER.info(f"Building {config.type} environment: {config.name}")
+                await self._build_environment(config)
+                self._python_executable = config.get_python_path()
+                LOGGER.info(f"Environment built successfully: {self._python_executable}")
+            else:
+                raise RuntimeError(
+                    f"Python environment not found or incomplete at {expected_python} and auto_build is disabled. "
+                    f"Either build the environment manually or set auto_build=True in ServerConfig."
+                )
+
+            wildcard_exports = (
+                await asyncio.to_thread(execution_defaults._read_kernel_wildcard_exports, str(self._python_executable))
+            ) or {}
+
+            # Provision large assets before declaring the environment ready.
+            if config.assets and config.auto_provision:
+                await asset_provisioner.provision_assets(config)
+            self._kernel_wildcard_exports = wildcard_exports
             self._environment_ready = True
-            LOGGER.info(f"Found existing environment: {self._python_executable}")
-        elif config.auto_build:
-            # Build environment if auto_build is enabled
-            LOGGER.info(f"Building {config.type} environment: {config.name}")
-            await self._build_environment(config)
-            self._python_executable = config.get_python_path()
-            self._environment_ready = True
-            LOGGER.info(f"Environment built successfully: {self._python_executable}")
-        else:
-            raise RuntimeError(
-                f"Python environment not found or incomplete at {expected_python} and auto_build is disabled. "
-                f"Either build the environment manually or set auto_build=True in ServerConfig."
-            )
-
-        self._kernel_wildcard_exports = (
-            await asyncio.to_thread(execution_defaults._read_kernel_wildcard_exports, str(self._python_executable))
-        ) or {}
-
-        # Provision large assets (model weights, data files) after env is ready
-        if config.assets and config.auto_provision:
-            await asset_provisioner.provision_assets(config)
 
     async def _build_environment(self, config: ServerConfig):
         """Build the Python environment based on config."""

@@ -395,7 +395,10 @@ builtin value can establish a fresh data proof after a wildcard import. Wildcard
 exports come from the configured kernel interpreter, not the server's Python.
 They are prepared off the event loop during environment initialization;
 validation only reads the prepared table and remains conservative when it is
-unavailable. Relative imports do not earn standard-library proofs. Same-cell
+unavailable. Concurrent warm/startup calls share serialized initialization;
+readiness is published only after metadata probing and asset provisioning
+finish. Cancelled or failed attempts leave initialization retryable.
+Relative imports do not earn standard-library proofs. Same-cell
 scope-proven local functions and lambdas retain their bare-call compatibility.
 
 For domain operations such as `frame.rename(...)` whose receiver cannot be

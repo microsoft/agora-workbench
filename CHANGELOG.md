@@ -25,7 +25,8 @@ changes that require action from existing users. Each entry there states who is 
   while preserving supported local helpers, lexical receiver bindings,
   fixed literal unpacking, non-filesystem operations, and legacy kernel startup.
   Configured-interpreter metadata is prepared without blocking validation,
-  and startup failures retain their diagnostic details
+  concurrent initialization waits for metadata and assets to finish and can
+  retry interrupted attempts, and startup failures retain their diagnostic details
   ([#442](https://github.com/microsoft/agora-workbench/pull/442)).
 
 ## [0.4.5] - 2026-11-10
