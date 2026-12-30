@@ -631,6 +631,63 @@ class TestLocalAssetPolicy:
                 await manager.aclose()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("close_parent", [False, True])
+    @pytest.mark.parametrize("outside_parent_roots", [False, True])
+    async def test_child_task_retains_inherited_root_constraints_after_download(
+        self, tmp_path, close_parent, outside_parent_roots
+    ):
+        approved = tmp_path / "approved"
+        approved.mkdir()
+        source = approved / "source.bin"
+        source.write_bytes(b"approved")
+        outside = tmp_path / "outside.bin"
+        outside.write_bytes(b"outside")
+        child_source = outside if outside_parent_roots else source
+        release = asyncio.Event()
+        child = None
+
+        async def read_after_download():
+            await release.wait()
+            fresh_manager = DataLakeDataManager(allowed_local_roots=[str(tmp_path)])
+            try:
+                cached = await fresh_manager.get_cache_path(f"<local>{child_source}</local>")
+                return cached.read_bytes()
+            finally:
+                await fresh_manager.aclose()
+
+        class SpawningFetcher(LocalFileFetcher):
+            async def fetch_to_file_result(self, qualified_name, dest_path, *, options=None, context=None):
+                nonlocal child
+                child = asyncio.create_task(read_after_download())
+                return await super().fetch_to_file_result(qualified_name, dest_path, options=options, context=context)
+
+        manager = DataLakeDataManager(
+            allowed_local_roots=[str(approved)],
+            extra_fetchers=[SpawningFetcher(allowed_roots=[str(tmp_path)])],
+        )
+        try:
+            cached = await manager.get_cache_path(f"<local>{source}</local>")
+            assert cached.read_bytes() == b"approved"
+            assert child is not None
+            if close_parent:
+                await manager.aclose()
+            release.set()
+            if close_parent or outside_parent_roots:
+                message = "closed" if close_parent else "outside allowed roots"
+                with pytest.raises(PermissionError, match=message):
+                    await asyncio.wait_for(child, timeout=5)
+            else:
+                assert await asyncio.wait_for(child, timeout=5) == b"approved"
+            assert await read_after_download() == child_source.read_bytes()
+        finally:
+            release.set()
+            if child is not None:
+                if not child.done():
+                    child.cancel()
+                await asyncio.gather(child, return_exceptions=True)
+            await manager.aclose()
+
+    @pytest.mark.asyncio
     async def test_custom_uri_locator_retains_fetcher_dispatch_with_empty_roots(self):
         locator = "custom://catalog.csv"
         fetcher = RecordingFetcher(b"custom")

@@ -554,6 +554,7 @@ class LocalFileFetcher(AssetFetcher):
                 If ``None`` or empty, local file access is disabled.
         """
         super().__init__(credential=None)
+        self._closed = False
         self._allowed_roots: list[Path] = [Path(r).resolve() for r in (allowed_roots or [])]
         self._allowed_root_fds: list[int] = []
         self._allowed_root_identities: list[tuple[int, int]] = []
@@ -580,6 +581,7 @@ class LocalFileFetcher(AssetFetcher):
 
     def _close_root_descriptors(self) -> None:
         """Idempotently release retained allowed-root descriptors."""
+        self._closed = True
         descriptors = tuple(getattr(self, "_allowed_root_fds", ()))
         self._allowed_root_fds = []
         self._allowed_root_identities = []
@@ -791,6 +793,8 @@ class LocalFileFetcher(AssetFetcher):
 
     def _open_checked(self, qualified_name: str, *, allow_reserved: bool = False) -> tuple[Path, int]:
         """Open a contained regular file without following path-component symlinks."""
+        if self._closed:
+            raise PermissionError("Local file fetcher is closed; retained-root authorization is unavailable.")
         if self._allowed_roots and os.name != "posix":
             raise UnsupportedOperationError(
                 "Secure allowed-root local fetching requires POSIX descriptor-relative path operations.",

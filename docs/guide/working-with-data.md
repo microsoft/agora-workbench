@@ -141,7 +141,11 @@ Custom fetchers keep their priority and receive the original locator unchanged.
 When they use `LocalFileFetcher`'s inherited file-opening path, the manager's
 retained-root policy also checks the opened source descriptor, in addition to
 the fetcher's own roots. This policy is task-scoped and does not change public
-fetcher method signatures. Custom implementations that perform their own I/O
+fetcher method signatures. Child tasks inherit these root restrictions, even
+when they create another manager. Finish their local reads before closing the
+originating manager: an inherited policy whose owner has closed fails with
+`PermissionError`, rather than dropping its restrictions or reopening its roots.
+Custom implementations that perform their own I/O
 remain trusted server code responsible for their own confinement; these checks
 are not an arbitrary-Python sandbox.
 

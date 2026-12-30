@@ -70,6 +70,23 @@ class TestLocalFileFetcherFetch:
         assert data == b"hello"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["fetch", "fetch_to_file"])
+    async def test_fetch_after_close_fails_with_a_lifecycle_error(self, tmp_path, method):
+        source = tmp_path / "source.bin"
+        source.write_bytes(b"approved")
+        destination = tmp_path / "destination.bin"
+        fetcher = LocalFileFetcher(allowed_roots=[str(tmp_path)])
+        await fetcher.close()
+
+        with pytest.raises(PermissionError, match="closed"):
+            if method == "fetch":
+                await fetcher.fetch(str(source))
+            else:
+                await fetcher.fetch_to_file(str(source), destination)
+
+        assert not destination.exists()
+
+    @pytest.mark.asyncio
     async def test_fetch_raises_for_missing_file(self, tmp_path):
         fetcher = LocalFileFetcher(allowed_roots=[str(tmp_path)])
         with pytest.raises(FileNotFoundError, match="Local file not found"):
